@@ -36,6 +36,7 @@ from app.first_frames import (
     SOURCE_OPENING_RECONSTRUCTION_MODE,
     confirm_first_frame,
     current_first_frame_candidates,
+    quality_retry_prompt,
 )
 from app.generation import (
     PromptCompileRequest,
@@ -67,6 +68,20 @@ logger = logging.getLogger(__name__)
 FIRST_FRAME_QUANTITY = 3
 # 付费预算内全部未通过质检后，平台承担再生成一轮的上限（不向客户预占）。
 FIRST_FRAME_FREE_REGENERATION_QUANTITY = 3
+# 「只换头 / 未换装 / 全身重构不足 / 保留原身体」是结构性问题：同一提示词再出一张
+# 大概率还是同样的结果（2026-12-30 生产上一条任务连出 4 张同因候选，客户的付费
+# 预算 7 分钟内耗尽后仍要人工选图）。连续两张同因就不再花第 3 张付费与平台额度，
+# 带着已有候选转人工。身份相似度处于复核带（IDENTITY_REVIEW）的候选不计入——
+# 那类重试有相当概率通过，保留原有预算。
+_STRUCTURAL_FIRST_FRAME_ISSUES = frozenset(
+    {
+        "HEAD_ONLY_REPLACEMENT",
+        "OUTFIT_MISMATCH",
+        "FULL_PERSON_RECONSTRUCTION_INCOMPLETE",
+        "ORIGINAL_BODY_RETAINED",
+    }
+)
+FIRST_FRAME_STRUCTURAL_REJECTION_LIMIT = 2
 # 首帧任务停在「提交结果待核对」时的观察上限：留给管理员核对回执，核对通过后
 # 任务自行续跑、流水线照常推进；超时就不再让一条停住的任务拖住整条复刻。
 FIRST_FRAME_UNCERTAIN_GRACE_SECONDS = 2 * 3600
@@ -1199,11 +1214,18 @@ def _enqueue_first_frame_candidate(
     first_frame: dict[str, object],
     *,
     actor: CurrentUser,
+    issue_codes: list[str] | None = None,
 ) -> StageResult:
     """入队下一张首帧候选。
 
     总价授权链路逐张入队（首张通过即停）；付费预算内全部未通过后，平台承担
     再生成一轮（不向客户预占）。存量二次确认链路沿用一次三张。
+
+    ``issue_codes`` 是上一张候选的质检问题：传入时下一张提示词带上对应的修正
+    要求。它经 ``enqueue_first_frame_task`` 的 ``prompt`` 通道以「用户补充要求」拼在
+    服务端模板之后，请求哈希随之变化，不会被当成失败前驱的重放。造型已 authored
+    的场景形象 / 替换场景模式会忽略自由文本——那两种模式的模板本身已写明不能
+    只换脸，这里不再另开通道。
     """
     shot_version = detail.get("shotCardVersionId")
     if not isinstance(shot_version, str):
@@ -1249,12 +1271,18 @@ def _enqueue_first_frame_candidate(
         attempt = f"{rp.STAGE_FIRST_FRAME}:candidates"
         if authorized:
             attempt += f":{paid + free}"
+        # 此前 quality_retry_prompt 写好了却从未接入，重试全是同一提示词的盲重试。
+        prompt = (
+            quality_retry_prompt("", issue_codes, paid + free + 1).strip() or None
+            if issue_codes
+            else None
+        )
         task = enqueue_first_frame_task(
             conn,
             actor=actor,
             project_id=lease.project_id,
             model=_FIRST_FRAME_MODEL,
-            prompt=None,
+            prompt=prompt,
             quantity=1 if authorized else FIRST_FRAME_QUANTITY,
             character_version_id=character_version_id,
             character_reference_selection_id=reference_selection_id,
@@ -1329,11 +1357,20 @@ def _decide_authorized_first_frame(
     （失败任务已释放该张预占，不会重复收费）；预算内全部未通过后由平台承担
     再生成一轮；仍不过转人工从候选池选图——「候选未通过质检」不再直接判成
     整条复刻失败（2026-12-04 生产上两位客户即因此全败且被照常扣费）。
+
+    两处止损（2026-12-30）：下一张提示词带上上一张的质检问题；结构性问题连续
+    两张同因即提前转人工；平台承担的那张遇可重试失败（上游回报成功但没有图）
+    补发一张，不再直接转人工。
     """
     paid = _candidate_task_counter(first_frame, "paidCandidateTasks")
     free = _candidate_task_counter(first_frame, "freeCandidateTasks")
     if status != "SUCCEEDED":
         if first_frame.get("candidateTaskCompensated") is True:
+            if bool(task["retryable"]) and first_frame.get("compensatedRetried") is not True:
+                # 这一张没有产出任何候选，补发一次仍在平台额度内；只补一次，上游
+                # 持续故障时不会无限投入（补发后 free 计数超出预算即转人工）。
+                first_frame["compensatedRetried"] = True
+                return _enqueue_first_frame_candidate(conn, lease, detail, first_frame, actor=actor)
             # 平台承担的这一张没出图：不再追加投入，带着已有候选转人工。
             return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
         if bool(task["retryable"]) and paid < FIRST_FRAME_QUANTITY:
@@ -1386,11 +1423,35 @@ def _decide_authorized_first_frame(
         return _advance_with_first_frame_selection(
             conn, lease, detail, first_frame, selection=selection, asset_id=chosen_asset_id
         )
+    issue_codes = _last_candidate_issue_codes(payload.get("candidates"))
+    structural = _candidate_task_counter(first_frame, "structuralRejections")
+    structural = structural + 1 if _STRUCTURAL_FIRST_FRAME_ISSUES.intersection(issue_codes) else 0
+    first_frame["structuralRejections"] = structural
+    first_frame["lastIssueCodes"] = issue_codes
     compensated = paid >= FIRST_FRAME_QUANTITY
     budget = FIRST_FRAME_FREE_REGENERATION_QUANTITY if compensated else FIRST_FRAME_QUANTITY
     if (free if compensated else paid) >= budget:
+        _save_stage_detail(conn, lease.id, detail)
         return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
-    return _enqueue_first_frame_candidate(conn, lease, detail, first_frame, actor=actor)
+    if structural >= FIRST_FRAME_STRUCTURAL_REJECTION_LIMIT:
+        first_frame["autoRetryStopped"] = "STRUCTURAL_QUALITY_FAILURE"
+        _save_stage_detail(conn, lease.id, detail)
+        return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
+    return _enqueue_first_frame_candidate(
+        conn, lease, detail, first_frame, actor=actor, issue_codes=issue_codes
+    )
+
+
+def _last_candidate_issue_codes(candidates: object) -> list[str]:
+    """本张候选的质检问题码。候选池按时间结转，最后一张就是刚完成的这张。"""
+    if not isinstance(candidates, list) or not candidates:
+        return []
+    latest = candidates[-1]
+    quality = latest.get("quality") if isinstance(latest, dict) else None
+    codes = quality.get("issue_codes") if isinstance(quality, dict) else None
+    if not isinstance(codes, list):
+        return []
+    return [str(code) for code in codes if isinstance(code, str) and code]
 
 
 def _candidate_task_counter(first_frame: dict[str, object], key: str) -> int:
@@ -2003,7 +2064,8 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
                 f"jsonb_set({inner}, '{{firstFrame}}', "
                 "(COALESCE(stage_detail, '{}'::jsonb) #> '{firstFrame}') "
                 "- 'candidateTaskId' - 'sourceFrameTaskId' - 'sourceFrameFallbackTaskId' "
-                "- 'review', true)"
+                "- 'review' - 'structuralRejections' - 'lastIssueCodes' - 'autoRetryStopped' "
+                "- 'compensatedRetried', true)"
             )
         for column in clear_columns:
             sets.append(f"{column} = NULL")

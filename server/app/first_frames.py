@@ -1834,6 +1834,7 @@ def quality_retry_prompt(base_prompt: str, issue_codes: list[str], attempt: int)
     guidance = {
         "PERSON_COUNT_INVALID": "保持源画面的人数，不得新增、复制或删除人物。",
         "IDENTITY_MISMATCH": "人物身份必须严格遵循角色参考图，修正脸型、五官和发型漂移。",
+        "IDENTITY_REVIEW": "人物身份特征需更贴近角色参考图：修正脸型、五官和发型的差异。",
         "FULL_PERSON_RECONSTRUCTION_INCOMPLETE": (
             "只重构目标人物的全部可见区域，确保头、颈、身体、服装、手脚属于同一人物。"
         ),
@@ -1853,6 +1854,9 @@ def quality_retry_prompt(base_prompt: str, issue_codes: list[str], attempt: int)
     }
     unique_codes = list(dict.fromkeys(issue_codes))
     corrections = "\n".join(f"- {guidance[code]}" for code in unique_codes if code in guidance)
+    if not corrections:
+        # 没有任何可执行的修正要求就原样返回，不给模型留一条空白的「必须修正以下问题」。
+        return base_prompt
     return f"{base_prompt}\n\n自动质检未通过，第 {attempt} 次生成必须修正以下问题：\n{corrections}"
 
 
