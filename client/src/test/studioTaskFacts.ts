@@ -51,7 +51,11 @@ export function replicaFixture(task: StudioTask): ReplicaPipelineListItem {
     projectId: task.projectId,
     title: task.title,
     sourceTitle: task.title,
-    platform: task.sourceLabel === "视频号" ? "wechat_channels" : "douyin",
+    platform:
+      task.sourcePlatform ??
+      (task.sourceLabel === "视频号" ? "wechat_channels" : "douyin"),
+    videoId: task.sourceVideoId ?? task.sourceAssetId ?? null,
+    durationSeconds: task.durationSeconds,
     coverUrl: task.poster,
     status:
       task.status === "completed"

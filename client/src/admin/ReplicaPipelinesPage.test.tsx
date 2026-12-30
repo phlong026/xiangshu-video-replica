@@ -105,7 +105,7 @@ describe("ReplicaPipelinesPage", () => {
     expect(await screen.findByText("等客户选首帧的复刻")).toBeInTheDocument();
     expect(screen.getByText("待客户选首帧")).toBeInTheDocument();
     expect(
-      screen.getByText("付费 3 · 平台 2 · 结构性否决 2 · 已停自动重试"),
+      screen.getByText("付费 3 · 平台 2 · 连续结构性否决 2 张 · 已停自动重试"),
     ).toBeInTheDocument();
     // 三小时前起算；测试环境的时钟是冻结的，整除与否取决于执行耗时。
     expect(

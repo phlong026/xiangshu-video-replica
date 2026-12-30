@@ -240,6 +240,10 @@ export type StudioTask = {
   sourceLabel?: string;
   durationSeconds?: number | null;
   sourceAssetId?: string;
+  /** 复刻来源的平台与原视频号（本地上传时只有 sourceAssetId）：任务详情内嵌的
+   * 处理卡片按来源找回在途的复刻任务。 */
+  sourcePlatform?: string;
+  sourceVideoId?: string;
   sourceFrameAssetId?: string;
   feeSummary?: ReplicaPipelineStatus["feeSummary"];
   failure?: ReplicaPipelineStatus["failure"];

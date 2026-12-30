@@ -84,8 +84,9 @@ function firstFrameLabel(item: AdminReplicaPipelineItem): string {
   const { paidCandidateTasks: paid, freeCandidateTasks: free } = frame;
   if (!paid && !free) return "—";
   const parts = [`付费 ${paid} · 平台 ${free}`];
+  // 当前连续命中 structuralRejections 张（遇复核带或通过即归零），不是累计数。
   if (frame.structuralRejections)
-    parts.push(`结构性否决 ${frame.structuralRejections}`);
+    parts.push(`连续结构性否决 ${frame.structuralRejections} 张`);
   if (frame.autoRetryStopped) parts.push("已停自动重试");
   return parts.join(" · ");
 }

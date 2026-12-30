@@ -674,6 +674,7 @@ function ReplicaPipelineControl({
   onHandled,
   presentation = "default",
   secondaryAction,
+  embedded = false,
 }: {
   video: ReplicaSource;
   uploadedSource?: {
@@ -686,6 +687,8 @@ function ReplicaPipelineControl({
   onHandled: () => void;
   presentation?: "default" | "detail";
   secondaryAction?: ReactNode;
+  /** 嵌在任务详情里：客户已经在任务页，不再给「查看任务进度」的回跳。 */
+  embedded?: boolean;
 }) {
   const { notify, user, state, readDraft, navigate, refresh } = useStudio();
   const sourcePlatform = uploadedSource ? "upload" : video.platformKey;
@@ -1328,13 +1331,15 @@ function ReplicaPipelineControl({
   const frameQualityById = new Map(
     frameQuality.map((candidate) => [candidate.assetId, candidate]),
   );
+  // 口径：分母是「已质检」的张数（没检查过的不算）；早停看的是连续出现结构性
+  // 问题，不要求同一个问题码（评审 F15）。
   const frameQualityNote =
     !reviewInputsChanged &&
     (status?.firstFrame?.checkedCount ?? 0) > 0 &&
     status?.firstFrame?.passedCount === 0
-      ? `自动生成了 ${status.firstFrame.checkedCount} 张候选，均未通过自动质检。你可以直接选定一张继续，或打开原项目重新生成。${
+      ? `已质检 ${status.firstFrame.checkedCount} 张候选，均未通过自动质检。你可以直接选定一张继续，或打开原项目重新生成。${
           status.firstFrame.autoRetryStopped
-            ? "自动重试已暂停：连续出现同样的问题，继续生成大概率还是不过。"
+            ? "自动重试已暂停：连续出现结构性问题，继续生成大概率还是不过。"
             : ""
         }`
       : undefined;
@@ -1496,7 +1501,7 @@ function ReplicaPipelineControl({
         <p role="alert">复刻进度暂未同步，正在自动核对原任务。请勿重新提交。</p>
       )}
       {reviewLabel && <p>已保留原任务，核对期间无需重复提交。</p>}
-      {pipelineId && (
+      {pipelineId && !embedded && (
         <Button variant="quiet" onClick={() => navigate("tasks")}>
           查看任务进度
         </Button>
@@ -2770,6 +2775,7 @@ export function AdaptiveReplicaControl({
   uploadedSource,
   presentation = "default",
   secondaryAction,
+  embedded = false,
 }: {
   video: ReplicaSource;
   uploadedSource?: {
@@ -2779,6 +2785,7 @@ export function AdaptiveReplicaControl({
   };
   presentation?: "default" | "detail";
   secondaryAction?: ReactNode;
+  embedded?: boolean;
 }) {
   const { state, user, patchState, notify } = useStudio();
   const [guide, setGuide] = useState<"first" | "manual" | null>(null);
@@ -2872,6 +2879,7 @@ export function AdaptiveReplicaControl({
             requested={requested}
             onRequest={onRequest}
             onHandled={() => setRequested(false)}
+            embedded={embedded}
           />
         ))}
       {presentation === "detail" && !canStart && (

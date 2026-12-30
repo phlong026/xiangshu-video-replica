@@ -65,8 +65,16 @@ export function AlertRuleEditor({
         recipient_user_id: null,
       },
   );
+  // 本编辑器不认识的类别（更新的服务端写入的）原样保留：策略数组是整体覆盖
+  // 提交，只提交自己认识的行会把它们抹掉（评审 F11）。
+  const unknownPolicies = (policies ?? []).filter(
+    (p) => !Object.hasOwn(ALERT_LABELS, p.key),
+  );
   function patchPolicy(key: string, value: Partial<AlertNotificationPolicy>) {
-    onPolicies(effective.map((p) => (p.key === key ? { ...p, ...value } : p)));
+    onPolicies([
+      ...effective.map((p) => (p.key === key ? { ...p, ...value } : p)),
+      ...unknownPolicies,
+    ]);
   }
   function patchRule(index: number, value: Partial<AlertFailureRule>) {
     onRules(

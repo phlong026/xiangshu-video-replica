@@ -1007,6 +1007,11 @@ function replicaTask(pipeline: ReplicaFact): StudioTask {
         : pipeline.platform === "upload"
           ? (pipeline.videoId ?? undefined)
           : undefined,
+    sourcePlatform: pipeline.platform,
+    sourceVideoId:
+      pipeline.platform === "upload"
+        ? undefined
+        : (pipeline.videoId ?? undefined),
     sourceFrameAssetId:
       pipeline.projectId === null ? undefined : pipeline.sourceFrameAssetId,
     firstFrame: pipeline.firstFrame

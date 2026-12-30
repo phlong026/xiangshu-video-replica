@@ -61,6 +61,37 @@ it("edits category routes and independent code thresholds without changing recip
   ]);
 });
 
+it("保存时保留本编辑器不认识的告警类别，不把它们从策略数组里抹掉", () => {
+  // 策略数组整体覆盖提交：更新的服务端写入的类别要原样带回去（评审 F11）。
+  const policies = vi.fn();
+  const future = {
+    key: "some_future_alert",
+    enabled: false,
+    threshold_count: 3,
+    window_minutes: 60,
+    channel: "email",
+    recipient_user_id: "oncall",
+  };
+  render(
+    <AlertRuleEditor
+      candidates={[]}
+      policies={[future] as unknown as api.AlertNotificationPolicy[]}
+      onPolicies={policies}
+      onRules={vi.fn()}
+    />,
+  );
+  fireEvent.change(screen.getByLabelText("高敏操作数量阈值"), {
+    target: { value: "3" },
+  });
+  const changed = policies.mock.calls[0][0];
+  expect(
+    changed.find(
+      (p: api.AlertNotificationPolicy) => String(p.key) === "some_future_alert",
+    ),
+  ).toEqual(future);
+  expect(changed).toHaveLength(10);
+});
+
 it("lets the on-call pause or reroute the balance alert without a count threshold", () => {
   const policies = vi.fn();
   render(

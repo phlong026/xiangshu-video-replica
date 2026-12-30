@@ -7019,7 +7019,7 @@ describe("全自动复刻入口（M8 v1）", () => {
     }));
     render(<ViralDetailPage />);
     expect(
-      await screen.findByText(/自动生成了 2 张候选，均未通过自动质检/),
+      await screen.findByText(/已质检 2 张候选，均未通过自动质检/),
     ).toBeInTheDocument();
     expect(screen.getByText(/自动重试已暂停/)).toBeInTheDocument();
     expect(

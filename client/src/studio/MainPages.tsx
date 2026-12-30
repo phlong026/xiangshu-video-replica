@@ -69,6 +69,7 @@ import {
   taskBackendId,
   taskHasDeliverable,
   taskIsActive,
+  taskNeedsCustomer,
   taskNeedsRefresh,
 } from "./taskResults";
 import type {
@@ -145,7 +146,7 @@ const statusIcons: Record<StudioTask["status"], string> = {
 };
 
 /** 一键复刻里轮到客户操作的三种等待：机器已停，客户不动就一直等。
- * 状态标签、任务详情的说明与入口文案共用这一份。 */
+ * 状态标签与任务详情的说明共用这一份。 */
 const pendingActionCopy: Record<
   NonNullable<StudioTask["pendingAction"]>,
   { label: string; button: string; hint: string }
@@ -153,12 +154,12 @@ const pendingActionCopy: Record<
   first_frame_choice: {
     label: "待你选择首帧",
     button: "去选择首帧",
-    hint: "候选首帧已生成，选定一张后自动继续；处理前任务不会继续，也不会新增扣费。",
+    hint: "候选首帧已生成，在下方选定一张后自动继续；处理前任务不会继续，也不会新增扣费。",
   },
   storyboard_review: {
     label: "待你确认分镜",
     button: "去确认分镜",
-    hint: "分镜一致性校验未通过，在原项目修正并保存后自动继续。",
+    hint: "分镜一致性校验未通过，去原项目修正并保存后自动继续。",
   },
   confirm_quote: {
     label: "待你确认费用",
@@ -166,6 +167,76 @@ const pendingActionCopy: Record<
     hint: "核对本次生成费用并确认后才会开始生成。",
   },
 };
+
+function taskHasFirstFrameCandidates(task: StudioTask) {
+  return Boolean(task.firstFrame?.candidateAssetIds?.length);
+}
+
+/** 等选首帧分两种：候选还在，请客户选定；候选已随人物或源画面变化整体失效，
+ * 没有图可选，只能去原项目重新生成。把后者也说成「选定一张」会把客户引向死路
+ * （评审 F13）；消息中心与超时告警用的是同一口径。 */
+function pendingActionHint(task: StudioTask) {
+  const pending = task.pendingAction;
+  if (!pending) return undefined;
+  if (pending === "first_frame_choice" && !taskHasFirstFrameCandidates(task))
+    return "人物或源画面已更新，之前的候选不再可用。请打开原项目重新生成首帧并选定，选定后自动继续；处理前任务不会继续，也不会新增扣费。";
+  return pendingActionCopy[pending].hint;
+}
+
+function pendingActionButton(task: StudioTask) {
+  if (
+    task.pendingAction === "first_frame_choice" &&
+    !taskHasFirstFrameCandidates(task)
+  )
+    return "去重新生成首帧";
+  return task.pendingAction ? pendingActionCopy[task.pendingAction].button : "";
+}
+
+/** 任务详情内嵌的处理卡片（选首帧 / 确认分镜 / 确认费用都在它上面操作）要按
+ * 来源找回在途的复刻任务：平台来源给平台与原视频号，本地上传给已导入的素材。
+ * 缺来源信息时返回 undefined，调用方退回到只带跳转按钮的入口。 */
+const REPLICA_PLATFORM_KEYS = [
+  "douyin",
+  "wechat_channels",
+  "xiaohongshu",
+] as const;
+
+function taskReplicaSource(task: StudioTask):
+  | {
+      video: ReplicaSource;
+      uploadedSource?: { projectId: string; assetId: string };
+    }
+  | undefined {
+  const durationMs =
+    typeof task.durationSeconds === "number"
+      ? task.durationSeconds * 1000
+      : undefined;
+  if (task.sourcePlatform === "upload") {
+    return task.projectId && task.sourceAssetId
+      ? {
+          video: { id: task.id, title: task.title, durationMs },
+          uploadedSource: {
+            projectId: task.projectId,
+            assetId: task.sourceAssetId,
+          },
+        }
+      : undefined;
+  }
+  const platformKey = REPLICA_PLATFORM_KEYS.find(
+    (key) => key === task.sourcePlatform,
+  );
+  return platformKey && task.sourceVideoId
+    ? {
+        video: {
+          id: task.id,
+          title: task.title,
+          durationMs,
+          platformKey,
+          nativeId: task.sourceVideoId,
+        },
+      }
+    : undefined;
+}
 
 function Status({ task, withIcon }: { task: StudioTask; withIcon?: boolean }) {
   const pending = task.pendingAction;
@@ -465,11 +536,17 @@ function WorkbenchWorks() {
           onClick={() => navigate("tasks")}
         >
           <span>
-            生成中 {active.filter((task) => task.status === "running").length}
+            生成中{" "}
+            {
+              active.filter(
+                (task) => task.status === "running" && !task.pendingAction,
+              ).length
+            }
             {" · "}
             排队 {active.filter((task) => task.status === "queued").length}
-            {active.some((task) => task.status === "uncertain") &&
-              " · 有任务待核对"}
+            {active.some(
+              (task) => task.status === "uncertain" && !task.pendingAction,
+            ) && " · 有任务待核对"}
             {active.some((task) => task.pendingAction) && " · 有任务待你处理"}
           </span>
           {/* 轮到客户操作的排在前面：横幅只放两条，被挤出去就等于没提醒。 */}
@@ -1402,7 +1479,12 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
     for (const task of data.tasks) {
       const state = task.status;
       if (taskIsActive(task)) byStatus.active.push(task);
-      else if (state === "failed" || state === "uncertain")
+      // 轮到客户操作的复刻机器已停：归「待处理」，不占「进行中」。
+      else if (
+        state === "failed" ||
+        state === "uncertain" ||
+        taskNeedsCustomer(task)
+      )
         byStatus.attention.push(task);
       else if (state === "completed" || state === "partial")
         byStatus.completed.push(task);
@@ -2195,7 +2277,18 @@ export function TaskDetailPage() {
   // 不能只认「已完成」，否则已付费的成片在详情页不可见。
   const taskDeliverable = task ? taskHasDeliverable(task) : false;
   const oralLink = !review && (task?.directOralResult || task?.retryAction);
+  // 轮到客户操作时把处理卡片直接嵌进详情：选首帧、确认分镜、确认费用都在这张
+  // 卡片上完成。此前详情按钮跳到的是手动的复刻页，那里没有在途任务的处理入口
+  // （评审 F06）。缺来源信息时退回到只带跳转按钮的入口。
+  const replicaSource =
+    task?.backendKind === "replica_pipeline" &&
+    task.pendingAction &&
+    !review &&
+    !taskDeliverable
+      ? taskReplicaSource(task)
+      : undefined;
   const showFirstFrameComparisonFirst =
+    !replicaSource &&
     task?.backendKind === "replica_pipeline" &&
     !taskDeliverable &&
     // 等客户选首帧时也把候选摆出来：详情页是消息中心与首页横幅的落点。
@@ -2264,8 +2357,9 @@ export function TaskDetailPage() {
   const openReplicaProject = (target: StudioTask) => {
     if (!target.projectId || !target.sourceAssetId) return;
     // 与爆款详情的同名入口同一写法：当前草稿已是这个项目就沿用，否则新建草稿。
-    // 就地改当前草稿会把别的项目已改写的文案和首帧字段带进原项目。复刻页会按
-    // 来源找回在途的复刻任务并显示对应的处理卡片（选首帧 / 确认分镜 / 确认费用）。
+    // 就地改当前草稿会把别的项目已改写的文案和首帧字段带进原项目。复刻页是手动
+    // 工作台，没有在途任务的处理卡片——轮到客户操作的任务在详情里内嵌处理卡片，
+    // 这里只在缺来源信息、卡片嵌不进来时作为兜底入口。
     const projectId = target.projectId;
     const sourceAssetId = target.sourceAssetId;
     navigate("replica", {
@@ -2452,7 +2546,7 @@ export function TaskDetailPage() {
         {task.submissionUncertain
           ? `${task.progressLabel}。已保留原任务，核对期间无需重复提交。`
           : task.pendingAction
-            ? pendingActionCopy[task.pendingAction].hint
+            ? pendingActionHint(task)
             : task.status === "partial"
               ? `本批已有 ${task.deliverableCount ?? 0} 条成片可查看，其余未生成成功，失败部分暂扣的积分会自动退回。`
               : task.status === "uncertain" &&
@@ -2468,6 +2562,14 @@ export function TaskDetailPage() {
           <OralResultLink key={previewContextKey} task={task} />
         ) : showFirstFrameComparisonFirst ? (
           <ReplicaCandidateGallery task={task} />
+        ) : replicaSource ? (
+          <AdaptiveReplicaControl
+            key={`${user.id}:${task.id}`}
+            video={replicaSource.video}
+            uploadedSource={replicaSource.uploadedSource}
+            presentation="detail"
+            embedded
+          />
         ) : (
           <Media
             asset={
@@ -2553,7 +2655,7 @@ export function TaskDetailPage() {
             </Hint>
           </Panel>
         )}
-        {!showFirstFrameComparisonFirst && (
+        {!showFirstFrameComparisonFirst && !replicaSource && (
           <ReplicaCandidateGallery task={task} />
         )}
         {!oralLink && (
@@ -2630,6 +2732,7 @@ export function TaskDetailPage() {
             )}
             <Hint>进入发布管理仅创建发布草稿，不会自动发布。</Hint>
             {task.status === "uncertain" &&
+              !task.pendingAction &&
               !task.retryAction &&
               !deliverySyncLabel && (
                 <Button
@@ -2647,7 +2750,9 @@ export function TaskDetailPage() {
                   核对任务状态
                 </Button>
               )}
-            {task.pendingAction &&
+            {/* 处理卡片已经嵌在详情里时不再给跳转按钮：同一件事只留一个入口。 */}
+            {!replicaSource &&
+              task.pendingAction &&
               task.backendKind === "replica_pipeline" &&
               task.projectId &&
               task.sourceAssetId && (
@@ -2655,7 +2760,7 @@ export function TaskDetailPage() {
                   variant="primary"
                   onClick={() => openReplicaProject(task)}
                 >
-                  {pendingActionCopy[task.pendingAction].button}
+                  {pendingActionButton(task)}
                 </Button>
               )}
             {task.status === "failed" &&
