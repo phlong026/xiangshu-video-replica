@@ -1670,19 +1670,34 @@ def run_pg_worker_once(
             _worker_transaction, worker_id=worker_id, storage=storage
         ):
             yield 1
-        if (replica_lease := claim(rp.acquire_replica_pipeline)) is not None:
+        # 每次按到期顺序重新领取，最多三次就让出其他队列。
+        for _ in range(3):
+            replica_lease = claim(rp.acquire_replica_pipeline)
+            if replica_lease is None:
+                break
             try:
                 with _worker_transaction() as conn:
-                    _drive_replica_pipeline(conn, replica_lease)
+                    outcome = _drive_replica_pipeline(conn, replica_lease)
             except Exception as exc:  # noqa: BLE001 - 编排异常不得拖垮 worker
                 _log_replica_drive_failure(replica_lease, exc)
+                outcome = "failed"
+            if outcome == "waiting":
+                # 退避已落库，继续找其他到期任务，等待本身不触发整轮重扫。
+                continue
             yield 1
+            if outcome != "advanced":
+                break
+            # 先消费新入队的导入、拆解或成片，避免抢先轮询触发退避。
+            if replica_lease.status in (rp.STATUS_IMPORTING, rp.STATUS_COMPOSING) or (
+                replica_lease.status == rp.STATUS_ENQUEUED and replica_lease.platform != "upload"
+            ):
+                break
         if (viral := claim(acquire_viral_import_task)) is not None:
             _run_viral_import(viral, storage)
             yield 1
 
     def cycle() -> Iterator[int]:
-        # 每类任务每轮至多领取一次。只在事务退出后交回计数，达到限额不预领下一项。
+        # 除复刻外每类任务每轮至多领取一次。达到限额不预领下一项。
         prompt_due, pipeline_or_import = _input_work()
         if prompt_due or pipeline_or_import:
             yield from inputs(prompt_due)
