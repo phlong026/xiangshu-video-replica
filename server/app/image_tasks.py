@@ -365,7 +365,7 @@ def _frame_parameters(payload: dict[str, Any]) -> dict[str, Any]:
     for key in ("replace_scene", "compensated"):
         if payload.get(key) is True:
             params[key] = True
-    for key in ("aspect_ratio", "shot_card_version_id", "pipeline_id"):
+    for key in ("aspect_ratio", "shot_card_version_id", "pipeline_id", "retry_guidance"):
         if payload.get(key) is not None:
             params[key] = payload[key]
     return params
@@ -415,6 +415,7 @@ def enqueue_first_frame_task(
     pricing_snapshot: dict[str, Any] | None = None,
     pipeline_id: str | None = None,
     compensated: bool = False,
+    retry_guidance: str | None = None,
 ) -> BusinessRow:
     # Authorization must precede the idempotent replay lookup. Otherwise an
     # unrelated user who guesses a project/key pair can observe another
@@ -449,6 +450,7 @@ def enqueue_first_frame_task(
             "shot_card_version_id": shot_card_version_id,
             "pipeline_id": pipeline_id,
             "compensated": compensated,
+            "retry_guidance": retry_guidance,
         }
     )
     replay = conn.execute(
@@ -493,6 +495,7 @@ def enqueue_first_frame_task(
         aspect_ratio=aspect_ratio,
         replace_scene=replace_scene,
         shot_card_version_id=shot_card_version_id,
+        retry_guidance=retry_guidance,
     )
     request_payload = _frame_request(request_parameters, plan)
     request_hash = canonical_request_hash(request_payload)
@@ -1088,6 +1091,7 @@ def prepare_first_frame_task(
                 str | None, payload.get("character_reference_selection_id")
             ),
             shot_card_version_id=cast(str | None, payload.get("shot_card_version_id")),
+            retry_guidance=cast(str | None, payload.get("retry_guidance")),
         )
     except HTTPException as exc:
         if exc.status_code == 409:

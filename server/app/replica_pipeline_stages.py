@@ -1116,6 +1116,12 @@ def _first_frame_candidates(
         )
     if status in {"PENDING", "RUNNING"}:
         return WAITING
+    if authorized and isinstance(first_frame.get("review"), dict):
+        # 已经带着候选转人工选图（预算用尽 / 结构性早停 / 平台承担那张没出图）：
+        # 之后每轮轮询只等客户确认，不再重跑裁决——重跑会把同一张候选的终态
+        # 再消费一次（结构性否决计数逐轮累加），存量任务还可能因为缺新标记而
+        # 重新入队（评审 F02）。
+        return _request_authorized_first_frame_choice(conn, lease, detail, first_frame)
     if authorized and first_frame.get("reviewRequired") is True:
         # 首帧曾因输入变化失效：旧候选不能再被自动选中，只认客户用当前输入
         # 做出的有效确认。
@@ -1217,17 +1223,20 @@ def _enqueue_first_frame_candidate(
     *,
     actor: CurrentUser,
     issue_codes: list[str] | None = None,
+    reuse_guidance: bool = False,
 ) -> StageResult:
     """入队下一张首帧候选。
 
     总价授权链路逐张入队（首张通过即停）；付费预算内全部未通过后，平台承担
     再生成一轮（不向客户预占）。存量二次确认链路沿用一次三张。
 
-    ``issue_codes`` 是上一张候选的质检问题：传入时下一张提示词带上对应的修正
-    要求。它经 ``enqueue_first_frame_task`` 的 ``prompt`` 通道以「用户补充要求」拼在
-    服务端模板之后，请求哈希随之变化，不会被当成失败前驱的重放。造型已 authored
-    的场景形象 / 替换场景模式会忽略自由文本——那两种模式的模板本身已写明不能
-    只换脸，这里不再另开通道。
+    ``issue_codes`` 是上一张候选的质检问题：传入时本次出图附带对应的修正要求。
+    它走 ``retry_guidance`` 通道——进请求哈希（同一条要求的重试仍能命中失败前驱
+    留下的可恢复候选），但不进候选池绑定：候选池按「同一组输入」结转上一批候选，
+    修正要求若并进用户提示词，带上它的第二张会与第一张断开结转，转人工时客户
+    只能在最新一张里选（评审 F03）。``reuse_guidance`` 用于同一张的技术性重试：
+    原样复用上一次的修正要求，请求哈希不变。本张实际带的要求记在
+    ``candidateGuidance``。
     """
     shot_version = detail.get("shotCardVersionId")
     if not isinstance(shot_version, str):
@@ -1273,18 +1282,21 @@ def _enqueue_first_frame_candidate(
         attempt = f"{rp.STAGE_FIRST_FRAME}:candidates"
         if authorized:
             attempt += f":{paid + free}"
-        # 此前 quality_retry_prompt 写好了却从未接入，重试全是同一提示词的盲重试。
-        prompt = (
-            quality_retry_prompt("", issue_codes, paid + free + 1).strip() or None
-            if issue_codes
-            else None
-        )
+        if reuse_guidance:
+            # 技术性失败后的同一张重试：原样复用上一次的修正要求。
+            previous_guidance = first_frame.get("candidateGuidance")
+            guidance = previous_guidance if isinstance(previous_guidance, str) else None
+        elif issue_codes:
+            # 此前 quality_retry_prompt 写好了却从未接入，重试全是同一提示词的盲重试。
+            guidance = quality_retry_prompt("", issue_codes, paid + free + 1).strip() or None
+        else:
+            guidance = None
         task = enqueue_first_frame_task(
             conn,
             actor=actor,
             project_id=lease.project_id,
             model=_FIRST_FRAME_MODEL,
-            prompt=prompt,
+            prompt=None,
             quantity=1 if authorized else FIRST_FRAME_QUANTITY,
             character_version_id=character_version_id,
             character_reference_selection_id=reference_selection_id,
@@ -1295,6 +1307,7 @@ def _enqueue_first_frame_candidate(
             ),
             pipeline_id=lease.id if authorized else None,
             compensated=compensated,
+            retry_guidance=guidance if authorized else None,
         )
     except rp.ReplicaPipelineError as exc:
         conn.execute("ROLLBACK TO SAVEPOINT replica_first_frame_enqueue")
@@ -1333,6 +1346,7 @@ def _enqueue_first_frame_candidate(
         first_frame["candidateTaskCompensated"] = compensated
         first_frame["paidCandidateTasks"] = paid + (0 if compensated else 1)
         first_frame["freeCandidateTasks"] = free + (1 if compensated else 0)
+        first_frame["candidateGuidance"] = guidance
     _save_stage_detail(conn, lease.id, detail)
     # 引用回填（评审 A-r1#9）：失败出口（_failure_exit_status）靠该列
     # 判断未收口候选任务——只存 stage_detail 会让期限失败直接落 FAILED。
@@ -1360,23 +1374,35 @@ def _decide_authorized_first_frame(
     再生成一轮；仍不过转人工从候选池选图——「候选未通过质检」不再直接判成
     整条复刻失败（2026-12-04 生产上两位客户即因此全败且被照常扣费）。
 
-    两处止损（2026-12-30）：下一张提示词带上上一张的质检问题；结构性问题连续
+    两处止损（2026-12-30）：下一张出图附带上一张的质检修正要求；结构性问题连续
     两张同因即提前转人工；平台承担的那张遇可重试失败（上游回报成功但没有图）
-    补发一张，不再直接转人工。
+    在额度内补发一张，不再直接转人工。
     """
     paid = _candidate_task_counter(first_frame, "paidCandidateTasks")
     free = _candidate_task_counter(first_frame, "freeCandidateTasks")
     if status != "SUCCEEDED":
         if first_frame.get("candidateTaskCompensated") is True:
-            if bool(task["retryable"]) and first_frame.get("compensatedRetried") is not True:
-                # 这一张没有产出任何候选，补发一次仍在平台额度内；只补一次，上游
-                # 持续故障时不会无限投入（补发后 free 计数超出预算即转人工）。
+            if (
+                bool(task["retryable"])
+                and first_frame.get("compensatedRetried") is not True
+                and free < FIRST_FRAME_FREE_REGENERATION_QUANTITY
+            ):
+                # 这一张没有产出任何候选：平台额度还有余量时补发一次，只补一次。
+                # 补发本身要占一张额度，所以额度（含失败的本张）已用满就不再追加，
+                # 带着已有候选转人工——否则第三张首次失败会入队第四张，突破 3+3
+                # （评审 F01）。
                 first_frame["compensatedRetried"] = True
-                return _enqueue_first_frame_candidate(conn, lease, detail, first_frame, actor=actor)
+                return _enqueue_first_frame_candidate(
+                    conn, lease, detail, first_frame, actor=actor, reuse_guidance=True
+                )
             # 平台承担的这一张没出图：不再追加投入，带着已有候选转人工。
             return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
         if bool(task["retryable"]) and paid < FIRST_FRAME_QUANTITY:
-            return _enqueue_first_frame_candidate(conn, lease, detail, first_frame, actor=actor)
+            # 同一张的技术性重试原样复用上一次的修正要求：请求哈希不变，才能命中
+            # 失败前驱留下的可恢复候选检查点（评审 F04）。
+            return _enqueue_first_frame_candidate(
+                conn, lease, detail, first_frame, actor=actor, reuse_guidance=True
+            )
         return _failed(
             str(task["error_code"] or "FIRST_FRAME_FAILED"),
             str(task["error_message_redacted"] or "首帧生成失败。"),
@@ -2091,7 +2117,7 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
                 "(COALESCE(stage_detail, '{}'::jsonb) #> '{firstFrame}') "
                 "- 'candidateTaskId' - 'sourceFrameTaskId' - 'sourceFrameFallbackTaskId' "
                 "- 'review' - 'reviewSince' - 'structuralRejections' - 'lastIssueCodes' "
-                "- 'autoRetryStopped' - 'compensatedRetried', true)"
+                "- 'autoRetryStopped' - 'compensatedRetried' - 'candidateGuidance', true)"
             )
         for column in clear_columns:
             sets.append(f"{column} = NULL")
