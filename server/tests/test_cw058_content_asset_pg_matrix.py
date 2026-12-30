@@ -3349,6 +3349,59 @@ def test_project_list_optional_pagination(lane_env: str, pg: psycopg.Connection)
         app.dependency_overrides.clear()
 
 
+@pytest.mark.parametrize(
+    ("time_a", "time_b", "expected"),
+    [
+        ("2026-12-30 00:00:00+08", "2026-12-29 16:00:01+00", "ref-b"),
+        ("2026-12-29 16:00:01+00", "2026-12-30 00:00:00+08", "ref-a"),
+        ("2026-12-30T00:00:00+08:00", "2026-12-29T16:00:00Z", "ref-b"),  # 同一时刻按 ID 倒序
+        ("2026-12-29 16:00:00+00", "2026-12-29 16:00:01", "ref-b"),  # 旧版无偏移时间按 UTC
+        ("invalid", "2026-12-29 11:00:01-05:00", "ref-b"),
+        ("invalid", "bad", "ref-b"),  # 均无法解析时仍按 ID 倒序
+    ],
+)
+def test_project_and_rewrite_agree_on_latest_reference_video(
+    lane_env: str,
+    pg: psycopg.Connection,
+    bus: BusinessConnection,
+    monkeypatch: pytest.MonkeyPatch,
+    time_a: str,
+    time_b: str,
+    expected: str,
+) -> None:
+    from app.main import app
+    from app.script_rewrite import require_current_script_rewrite_source
+
+    user = actor("employee_1", "employee")
+    monkeypatch.setitem(app.dependency_overrides, get_current_user_short_tx, lambda: user)
+    seed_project(pg, "mixed", user.id)
+    pg.execute("SET TIME ZONE 'Asia/Shanghai'")
+    pg.execute(
+        """INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, created_at)
+           VALUES ('ref-a', 'mixed', 'reference_video', 'fake://bucket/a.mp4', 'a', 10, %s),
+                  ('ref-b', 'mixed', 'video', 'fake://bucket/projects/mixed/uploads/b.mp4',
+                   'b', 10, %s)""",
+        (time_a, time_b),
+    )
+    client = TestClient(app)
+    assert client.get("/api/projects").json()[0]["reference_asset_id"] == expected
+    assert client.get("/api/projects/mixed").json()["reference_asset_id"] == expected
+    require_current_script_rewrite_source(
+        bus, actor=user, project_id="mixed", source_asset_id=expected
+    )
+    outdated = "ref-b" if expected == "ref-a" else "ref-a"
+    with pytest.raises(HTTPException) as stale:
+        require_current_script_rewrite_source(
+            bus, actor=user, project_id="mixed", source_asset_id=outdated
+        )
+    assert stale.value.detail["code"] == "SCRIPT_REWRITE_SOURCE_NOT_FOUND"
+    with pytest.raises(HTTPException) as foreign:
+        require_current_script_rewrite_source(
+            bus, actor=actor("employee_2", "employee"), project_id="mixed", source_asset_id=expected
+        )
+    assert foreign.value.detail["code"] == "SCRIPT_REWRITE_SOURCE_NOT_FOUND"
+
+
 def test_project_read_scope_and_projection_on_real_pg(
     lane_env: str, pg: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1233,6 +1233,30 @@ def _check_reanalysis_reuse(
             with pytest.raises(HTTPException) as replaced:
                 confirm_first_frame(conn, project_id=project_id, actor=user, **request)
             assert replaced.value.detail["code"] == "FIRST_FRAME_CANDIDATES_STALE"
+            # 原片按东八区写入，换片按 UTC 写入。新片晚一微秒，日期文本却小一天。
+            raw.execute(
+                """UPDATE assets SET created_at = CASE WHEN id = 'other-video'
+                       THEN '2026-12-29 16:00:00.000001+00' ELSE '2026-12-30 00:00:00+08' END
+                   WHERE project_id = %s AND id IN (%s, 'other-video')""",
+                (project_id, analysis["asset_id"]),
+            )
+            with pytest.raises(HTTPException) as mixed_zone:
+                confirm_first_frame(conn, project_id=project_id, actor=user, **request)
+            assert mixed_zone.value.detail["code"] == "FIRST_FRAME_CANDIDATES_STALE"
+            with pytest.raises(HTTPException) as blocked:
+                require_confirmed_first_frame(
+                    conn, project_id=project_id, first_frame_asset_id=asset_id
+                )
+            assert blocked.value.detail["code"] == "FIRST_FRAME_CONFIRMATION_REQUIRED"
+            # 同为午夜，东九区比东八区早一小时，原片仍为最新时应能复用。
+            raw.execute(
+                "UPDATE assets SET created_at = '2026-12-30 00:00:00+09' WHERE id = 'other-video'"
+            )
+            reused = confirm_first_frame(conn, project_id=project_id, actor=user, **request)
+            assert reused["id"] == selected.json()["id"]
+            require_confirmed_first_frame(
+                conn, project_id=project_id, first_frame_asset_id=asset_id
+            )
         with raw.transaction(force_rollback=True):
             raw.execute(
                 """INSERT INTO analysis_tasks (id, project_id, asset_id, created_by_user_id,

@@ -207,7 +207,7 @@ def require_current_script_rewrite_source(
                             '%%/projects/' || projects.id || '/uploads/%%'
                     )
                 )
-              ORDER BY candidate.created_at DESC, candidate.id DESC
+              ORDER BY admin_event_time(candidate.created_at) DESC, candidate.id DESC
               LIMIT 1
           )
         """,

@@ -2849,7 +2849,7 @@ def _first_frame_reuse_target(
         or not shot_payload.get("shots")
     ):
         raise stale_first_frame_inputs()
-    # 重新上传过参考视频时，即便新视频尚未拆解，也不能继续使用旧片的确认。
+    # 换片后即使新片尚未拆解，也不能复用旧确认。按实际时间比较，兼容不同连接写入的偏移。
     original = conn.execute(
         """
         SELECT 1 FROM versions
@@ -2859,7 +2859,7 @@ def _first_frame_reuse_target(
               WHERE project_id = %s AND (kind = 'reference_video' OR
                   (kind = 'video'
                    AND storage_uri LIKE '%%/projects/' || project_id || '/uploads/%%'))
-              ORDER BY created_at DESC, id DESC LIMIT 1
+              ORDER BY admin_event_time(created_at) DESC, id DESC LIMIT 1
           )
         """,
         (appearance["source_analysis_version_id"], project_id, analysis["asset_id"], project_id),

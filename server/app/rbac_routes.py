@@ -486,7 +486,7 @@ _PROJECT_STATE = """
                 kind = 'video' AND storage_uri LIKE ('%%/projects/' || p.id || '/uploads/%%')
             )
         )
-        ORDER BY created_at DESC, id DESC LIMIT 1
+        ORDER BY admin_event_time(created_at) DESC, id DESC LIMIT 1
     ) AS ref ON true
     LEFT JOIN LATERAL (
         SELECT id, status, error_message_redacted, retryable FROM analysis_tasks
