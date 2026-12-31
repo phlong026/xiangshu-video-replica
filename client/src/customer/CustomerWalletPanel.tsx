@@ -2,10 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Pagination } from "../admin/ui/Pagination";
 import {
   type CreatedRechargeOrder,
+  type CustomerPricing,
   type CustomerRechargePackage,
   type CustomerWalletLedgerPage,
   customerCloseRechargeOrder,
   customerCreateRechargeOrder,
+  customerGetPricing,
   customerGetRechargeOrder,
   customerGetWallet,
   customerListRechargeOrders,
@@ -30,6 +32,7 @@ import {
 } from "../rechargePackageDisplay";
 import { SUB_ACCOUNT_RECHARGE_NOTICE } from "./accountType";
 import { useCustomerConfirm } from "./CustomerConfirmDialog";
+import { formatUnitYuan } from "./CustomerPricesPage";
 import { LedgerEntryTable } from "./LedgerEntryTable";
 import { HELD_CREDITS_LABEL } from "./ledgerVocabulary";
 import { orderPollDelay, orderPollWithinWindow } from "./orderPolling";
@@ -76,6 +79,9 @@ export function CustomerWalletPanel({
   const { confirm, dialog: confirmDialog } = useCustomerConfirm();
   const [priceQuotes, setPriceQuotes] = useState<GenerationPriceQuote[]>([]);
   const [quoteError, setQuoteError] = useState("");
+  const [servicePricing, setServicePricing] = useState<CustomerPricing | null>(
+    null,
+  );
   const [isTransactionLoading, setIsTransactionLoading] = useState(false);
   const [transactionError, setTransactionError] = useState("");
   const [failedTransactionOffset, setFailedTransactionOffset] = useState<
@@ -295,6 +301,24 @@ export function CustomerWalletPanel({
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    void loadSession()
+      .then((credential) =>
+        credential ? customerGetPricing(credential) : null,
+      )
+      .then((pricing) => {
+        if (active && pricing && Array.isArray(pricing.prices))
+          setServicePricing(pricing);
+      })
+      .catch(() => {
+        // 价目表读取失败不影响充值与账单主流程。
+      });
+    return () => {
+      active = false;
+    };
+  }, [loadSession]);
 
   useEffect(() => {
     setPollingError("");
@@ -551,6 +575,53 @@ export function CustomerWalletPanel({
           <small>按提交档位计费，生成失败全额退回</small>
         </article>
       </div>
+
+      {servicePricing?.prices.some((item) => item.unit_credits > 0) ? (
+        <section
+          className="wallet-section"
+          aria-labelledby="service-prices-title"
+        >
+          <div className="wallet-section__heading">
+            <div>
+              <h2 id="service-prices-title">服务单价</h2>
+              <p>各项功能按实际用量扣除积分，失败任务全额退回。</p>
+            </div>
+          </div>
+          <div className="table-scroll">
+            <table className="internal-table">
+              <thead>
+                <tr>
+                  <th>服务项目</th>
+                  <th>积分单价</th>
+                  <th>参考人民币单价</th>
+                </tr>
+              </thead>
+              <tbody>
+                {servicePricing.prices
+                  .filter((item) => item.unit_credits > 0)
+                  .map((item) => {
+                    const unitYuan = formatUnitYuan(
+                      item.unit_credits,
+                      servicePricing.config?.points_per_yuan ??
+                        wallet.points_per_yuan,
+                    );
+                    return (
+                      <tr key={item.subject}>
+                        <td>{item.name}</td>
+                        <td>
+                          <strong>
+                            {item.unit_credits} 积分 / {item.unit}
+                          </strong>
+                        </td>
+                        <td>{unitYuan ? `${unitYuan} / ${item.unit}` : "—"}</td>
+                      </tr>
+                    );
+                  })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      ) : null}
 
       {isSubAccount ? (
         <section className="wallet-section" aria-labelledby="recharge-title">

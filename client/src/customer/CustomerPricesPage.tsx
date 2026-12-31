@@ -9,6 +9,20 @@ import {
 import { ConsumptionDonut } from "./ConsumptionDonut";
 import { RetryButton } from "./RetryButton";
 
+export function formatUnitYuan(
+  unitCredits: number,
+  pointsPerYuan?: number | null,
+): string | null {
+  if (!pointsPerYuan || pointsPerYuan <= 0 || !Number.isFinite(unitCredits)) {
+    return null;
+  }
+  if (unitCredits === 0) return "免费";
+  const yuan = unitCredits / pointsPerYuan;
+  const formatted = Number(yuan.toFixed(4)).toString();
+  const [intPart, fracPart = ""] = formatted.split(".");
+  return `¥${intPart}.${fracPart.length >= 2 ? fracPart : fracPart.padEnd(2, "0")}`;
+}
+
 export function CustomerPricesPage({
   credential,
 }: {
@@ -122,20 +136,34 @@ export function CustomerPricesPage({
                   <th>接口功能</th>
                   <th>模型 / 规格</th>
                   <th>积分单价</th>
+                  <th>参考人民币单价</th>
                 </tr>
               </thead>
               <tbody>
-                {prices.prices.map((price) => (
-                  <tr key={price.subject}>
-                    <td>{price.name}</td>
-                    <td>{price.specification}</td>
-                    <td>
-                      <strong>
-                        {price.unit_credits} 积分 / {price.unit}
-                      </strong>
-                    </td>
-                  </tr>
-                ))}
+                {prices.prices.map((price) => {
+                  const unitYuan = formatUnitYuan(
+                    price.unit_credits,
+                    prices.config?.points_per_yuan,
+                  );
+                  return (
+                    <tr key={price.subject}>
+                      <td>{price.name}</td>
+                      <td>{price.specification}</td>
+                      <td>
+                        <strong>
+                          {price.unit_credits} 积分 / {price.unit}
+                        </strong>
+                      </td>
+                      <td>
+                        {unitYuan
+                          ? unitYuan === "免费"
+                            ? "免费"
+                            : `${unitYuan} / ${price.unit}`
+                          : "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

@@ -22,7 +22,8 @@ describe("开场帧判定", () => {
     const afterLeadIn = { start_time: 0.6, end_time: 3 };
     expect(isOpeningFrame(0.2, afterLeadIn)).toBe(false);
     expect(isOpeningFrame(0.8, afterLeadIn)).toBe(true);
-    expect(isOpeningFrame(1.2, afterLeadIn)).toBe(false);
+    expect(isOpeningFrame(1.5, afterLeadIn)).toBe(true);
+    expect(isOpeningFrame(1.6, afterLeadIn)).toBe(false);
   });
 
   it("时间窗读不出时按没有时间窗处理", () => {

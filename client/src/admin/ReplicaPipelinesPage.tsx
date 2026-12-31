@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   type AdminReplicaPipelineItem,
   type AdminReplicaPipelines,
+  forceCancelAdminReplicaPipeline,
   listAdminReplicaPipelines,
 } from "../api.admin";
 import { PageBanner } from "./ui/PageBanner";
@@ -9,11 +10,10 @@ import { StatusBadge } from "./ui/StatusBadge";
 import { useAutoRefresh } from "./ui/useAutoRefresh";
 
 /**
- * 管理端「一键复刻任务」：全站编排任务只读列表。
+ * 管理端「一键复刻任务」：全站编排任务监控与异常强终入口。
  *
- * 编排层此前只有客户侧接口，管理端看不到全站任务卡在哪一步、哪天批量
- * 失败、失败集中在哪些阶段。这里按状态筛选与关键词检索展示主任务与
- * 失败码；对应的失败码说明在「告警总览」与失败率报告里。
+ * 按状态筛选与关键词检索展示主任务、待人工动作与失败码；
+ * 对卡死在非终态的任务，管理员可触发受审计保护的强制终止。
  */
 const STATUS_LABELS: Record<string, string> = {
   ENQUEUED: "排队中",
@@ -33,6 +33,20 @@ const STATUS_LABELS: Record<string, string> = {
   CANCELLED: "已放弃",
   EXPIRED: "已过期",
 };
+
+const AWAITING_LABELS: Record<string, string> = {
+  storyboard_review: "待确认分镜",
+  first_frame_choice: "待选首帧",
+  confirm_quote: "待确认费用",
+};
+
+const TERMINAL_STATUSES = new Set([
+  "DELIVERED",
+  "DELIVERED_PARTIAL",
+  "FAILED",
+  "CANCELLED",
+  "EXPIRED",
+]);
 
 const FILTER_STATUSES = [
   "FAILED",
@@ -65,7 +79,7 @@ function ownerLabel(item: AdminReplicaPipelineItem): string {
 }
 
 export function ReplicaPipelinesPage({
-  readOnly: _readOnly = false,
+  readOnly = false,
 }: {
   readOnly?: boolean;
 }) {
@@ -75,6 +89,7 @@ export function ReplicaPipelinesPage({
   const [appliedKeyword, setAppliedKeyword] = useState("");
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   const load = useCallback(async () => {
@@ -96,6 +111,26 @@ export function ReplicaPipelinesPage({
     }
   }, [status, appliedKeyword, offset]);
 
+  const handleForceCancel = async (item: AdminReplicaPipelineItem) => {
+    if (
+      !window.confirm(
+        `确定强制终止复刻任务「${item.title}」（${item.id}）吗？\n终止后将立即释放该客户的在途复刻名额，操作会写入管理员审计日志。`,
+      )
+    ) {
+      return;
+    }
+    try {
+      setCancellingId(item.id);
+      setError("");
+      await forceCancelAdminReplicaPipeline(item.id);
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "强制终止复刻任务失败");
+    } finally {
+      setCancellingId(null);
+    }
+  };
+
   useEffect(() => {
     void load();
   }, [load]);
@@ -116,9 +151,8 @@ export function ReplicaPipelinesPage({
     >
       <header>
         <p className="admin-hint">
-          全站一键复刻主任务的只读视图。失败原因列显示编排层记录的失败码；
-          失败码的处理建议见「告警总览」的失败率报告。任务详情与恢复操作
-          仍走对应任务域（首帧核对、生成记录放弃入口）。
+          全站一键复刻主任务视图。失败原因列显示编排层记录的失败码；
+          对卡死在非终态的任务，管理员可强制终止以释放客户在途名额（写审计日志）。
         </p>
         <button type="button" onClick={() => void load()} disabled={loading}>
           刷新
@@ -192,38 +226,67 @@ export function ReplicaPipelinesPage({
                   <th>阶段</th>
                   <th>失败原因</th>
                   <th>更新时间</th>
+                  {!readOnly ? <th>操作</th> : null}
                 </tr>
               </thead>
               <tbody>
-                {data.items.map((item) => (
-                  <tr key={item.id}>
-                    <td>
-                      <strong>{item.title}</strong>
-                      <small>{item.id}</small>
-                    </td>
-                    <td title={item.ownerUserId}>{ownerLabel(item)}</td>
-                    <td>{item.platform}</td>
-                    <td>
-                      <StatusBadge tone={statusTone(item.status)}>
-                        {STATUS_LABELS[item.status] ?? item.status}
-                      </StatusBadge>
-                    </td>
-                    <td>{item.stage}</td>
-                    <td>
-                      {item.failureCode ? (
-                        <>
-                          <code>{item.failureCode}</code>
-                          {item.failureMessage ? (
-                            <small>{item.failureMessage}</small>
-                          ) : null}
-                        </>
-                      ) : (
-                        "—"
-                      )}
-                    </td>
-                    <td>{item.updatedAt}</td>
-                  </tr>
-                ))}
+                {data.items.map((item) => {
+                  const awaitingLabel = item.awaitingAction
+                    ? (AWAITING_LABELS[item.awaitingAction] ??
+                      item.awaitingAction)
+                    : null;
+                  const canForceCancel =
+                    !readOnly && !TERMINAL_STATUSES.has(item.status);
+                  return (
+                    <tr key={item.id}>
+                      <td>
+                        <strong>{item.title}</strong>
+                        <small>{item.id}</small>
+                      </td>
+                      <td title={item.ownerUserId}>{ownerLabel(item)}</td>
+                      <td>{item.platform}</td>
+                      <td>
+                        <StatusBadge tone={statusTone(item.status)}>
+                          {STATUS_LABELS[item.status] ?? item.status}
+                        </StatusBadge>
+                        {awaitingLabel ? (
+                          <StatusBadge tone="warn">{awaitingLabel}</StatusBadge>
+                        ) : null}
+                      </td>
+                      <td>{item.stage}</td>
+                      <td>
+                        {item.failureCode ? (
+                          <>
+                            <code>{item.failureCode}</code>
+                            {item.failureMessage ? (
+                              <small>{item.failureMessage}</small>
+                            ) : null}
+                          </>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td>{item.updatedAt}</td>
+                      {!readOnly ? (
+                        <td>
+                          {canForceCancel ? (
+                            <button
+                              type="button"
+                              disabled={cancellingId === item.id}
+                              onClick={() => void handleForceCancel(item)}
+                            >
+                              {cancellingId === item.id
+                                ? "终止中…"
+                                : "强制终止"}
+                            </button>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                      ) : null}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}

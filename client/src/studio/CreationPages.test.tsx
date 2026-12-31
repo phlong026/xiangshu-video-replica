@@ -160,7 +160,7 @@ vi.mock("../SourceFrameSelection", () => ({
               source_frame_asset_id: "frame-1.5",
               requested_timestamps_seconds: [0, 1.5, 2.5],
               candidates: [
-                { asset_id: "frame-1.5", timestamp_seconds: 1.5, score: null },
+                { asset_id: "frame-1.5", timestamp_seconds: 2.5, score: null },
               ],
             },
           })
@@ -5804,7 +5804,7 @@ describe("视频复刻（模块①）", () => {
     fireEvent.click(screen.getByText("stub-切换源画面"));
     expect(candidate).not.toHaveAttribute("data-shot-card");
     expect(value.patchDraft).toHaveBeenCalledWith(
-      expect.objectContaining({ sourceFrameTimestampSeconds: 1.5 }),
+      expect.objectContaining({ sourceFrameTimestampSeconds: 2.5 }),
     );
     fireEvent.click(screen.getByText("stub-未知时间源画面"));
     expect(candidate).not.toHaveAttribute("data-shot-card");
@@ -6958,7 +6958,7 @@ describe("视频复刻（模块①）", () => {
     await screen.findByDisplayValue("保存的复刻 Prompt");
     fireEvent.click(screen.getByText("stub-切换源画面"));
     expect(value.patchDraft).toHaveBeenCalledWith(
-      expect.objectContaining({ sourceFrameTimestampSeconds: 1.5 }),
+      expect.objectContaining({ sourceFrameTimestampSeconds: 2.5 }),
     );
     fireEvent.click(screen.getByText("stub-确认置换首帧"));
     expect(screen.getByText("首帧已确认")).toBeVisible();
@@ -7239,7 +7239,7 @@ describe("视频复刻（模块①）", () => {
     const openingAction = "先停顿看向镜头，再继续介绍庭院。";
     value.state.draft = {
       ...value.state.draft,
-      sourceFrameTimestampSeconds: 1.2,
+      sourceFrameTimestampSeconds: 1.6,
       prompt: "草稿中已确认的最终提示词",
       promptEdited: true,
       scriptEdited: true,
@@ -7376,7 +7376,7 @@ describe("视频复刻（模块①）", () => {
     value.state.draft = {
       ...value.state.draft,
       duration: 4,
-      sourceFrameTimestampSeconds: 1.2,
+      sourceFrameTimestampSeconds: 1.6,
       prompt: "草稿中继续修改的最终提示词",
       promptEdited: true,
       scriptEdited: true,
@@ -7437,7 +7437,7 @@ describe("视频复刻（模块①）", () => {
         ...value.state.draft,
         projectId,
         duration: 4,
-        sourceFrameTimestampSeconds: 1.2,
+        sourceFrameTimestampSeconds: 1.6,
         prompt: `${projectId} 保存的正文`,
         promptEdited: true,
         scriptEdited: true,

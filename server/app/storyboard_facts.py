@@ -756,3 +756,95 @@ def storyboard_facts_review_gaps(shots: Sequence[Mapping[str, Any]]) -> list[dic
                 _issue("FACTS_AUDIO_EVIDENCE_MISSING", shot_id, "分段台词缺少当前音轨观察证据。")
             )
     return gaps
+
+
+def auto_reconcile_storyboard_facts(
+    shots: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], bool]:
+    """保守自愈全自动拆解中的结构化事实与文本矛盾：只将冲突枚举降级为 UNKNOWN。
+
+    绝不凭关键词伪造正向运动事实；仅在 LLM 自己的观察文本与它填的 ``NONE``/
+    ``STATIONARY``/``STATIC`` 等枚举值直接打架时，把冲突字段退回 ``UNKNOWN``
+    （或 ``unknown``）并保留原观察文本，由后续一致性和视频生成兜底。
+    返回 ``(新分镜列表, 是否发生修正)``；输入不会被原地修改。
+    """
+    reconciled: list[dict[str, Any]] = []
+    changed = False
+    for raw_shot in shots:
+        shot = copy.deepcopy(dict(raw_shot))
+        try:
+            facts = _read_facts(shot)
+        except ValidationError:
+            reconciled.append(shot)
+            continue
+        if facts is None:
+            reconciled.append(shot)
+            continue
+        shot_changed = False
+        subjects = {s.subject_id: s for s in facts.subjects}
+        for action in facts.actions:
+            subject = subjects.get(action.subject_id)
+            if subject is None or subject.visibility == "OFFSCREEN":
+                continue
+            clauses = [
+                clause
+                for value in (action.description, action.path, action.hand_detail)
+                for clause in _observed_clauses(value)
+            ]
+            moving = any(_TRANSLATION.search(c) for c in clauses)
+            if action.translation == "STATIONARY" and moving:
+                action.translation = "UNKNOWN"
+                shot_changed = True
+            if action.gait == "NONE" and any(_GAIT.search(c) for c in clauses):
+                action.gait = "UNKNOWN"
+                shot_changed = True
+            if action.turning == "NONE" and any(_TURN.search(c) for c in clauses):
+                action.turning = "UNKNOWN"
+                shot_changed = True
+            if action.gesture == "NONE" and any(_GESTURE.search(c) for c in clauses):
+                action.gesture = "UNKNOWN"
+                shot_changed = True
+            if action.translation == "MOVING" and _observed_stationary(
+                action.description + "；" + action.path
+            ):
+                action.translation = "UNKNOWN"
+                shot_changed = True
+            if (
+                action.translation == "STATIONARY"
+                and action.direction
+                in {"toward_camera", "away_from_camera", "left", "right", "lateral"}
+            ) or (action.translation == "MOVING" and action.direction in {"none", "in_place"}):
+                action.direction = "unknown"
+                shot_changed = True
+        camera_text = "；".join(_observed_clauses(facts.camera.detail))
+        camera_moves = bool(
+            re.search(r"推近|拉远|前移|后移|跟拍|跟随|横摇|纵摇|环绕|升镜|降镜|变焦", camera_text)
+        )
+        opposites = {
+            "PUSH_IN": r"拉远|后移",
+            "PULL_BACK": r"推近|前移",
+            "ZOOM_IN": r"变焦拉远|变焦缩小",
+            "ZOOM_OUT": r"变焦推近|变焦放大",
+        }
+        if (
+            (facts.camera.motion == "STATIC" and camera_moves)
+            or (
+                facts.camera.motion not in {"STATIC", "UNKNOWN", "ZOOM_IN", "ZOOM_OUT"}
+                and re.search(r"固定机位|机位固定|无运镜", camera_text)
+                and not camera_moves
+            )
+            or (
+                facts.camera.motion in opposites
+                and re.search(opposites[facts.camera.motion], camera_text)
+            )
+        ):
+            facts.camera.motion = "UNKNOWN"
+            shot_changed = True
+        if shot_changed:
+            shot["facts"] = facts.model_dump()
+            # 同步清理旧的兼容字段，避免投影与 facts 分裂
+            shot["camera_motion"] = CAMERA_MOTION_LABELS[facts.camera.motion]
+            shot["action"] = _actions_description(facts)
+            changed = True
+        reconciled.append(shot)
+    return reconciled, changed

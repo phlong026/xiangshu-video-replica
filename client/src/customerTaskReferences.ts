@@ -1,4 +1,10 @@
-/** Resolve persisted references without caching customer data across sessions. */
+const resolvedReferenceCache = new Map<string, string>();
+
+export function clearCustomerTaskReferenceCache(): void {
+  resolvedReferenceCache.clear();
+}
+
+/** Resolve persisted references with session-scoped caching (cleared on session change). */
 export async function attachCustomerTaskReferences(
   path: string,
   payload: unknown,
@@ -33,12 +39,17 @@ export async function attachCustomerTaskReferences(
     typeof ref === "string" && /^[0-9A-F]{8}$/.test(ref);
   const pending = new Map<string, Promise<string>>();
   const reference = (id: string) => {
+    const cacheKey = `${family}:${id}`;
+    const cached = resolvedReferenceCache.get(cacheKey);
+    if (cached) return Promise.resolve(cached);
     let request = pending.get(id);
     if (!request) {
       request = readReference(family, id)
         .then((result) => {
           if (!validRef(result.short_ref)) throw new Error("Invalid reference");
-          return `错误编号：${result.short_ref}`;
+          const label = `错误编号：${result.short_ref}`;
+          resolvedReferenceCache.set(cacheKey, label);
+          return label;
         })
         .catch(() => `任务编号：${id}`);
       pending.set(id, request);
@@ -64,10 +75,14 @@ export async function attachCustomerTaskReferences(
       const failure = row.failure;
       if (failure && typeof failure === "object" && !Array.isArray(failure)) {
         const failureRow = { ...(failure as Record<string, unknown>) };
+        const inlineRef = row.shortRef ?? row.short_ref;
+        const label = validRef(inlineRef)
+          ? `错误编号：${inlineRef}`
+          : await reference(row.id);
         failureRow.message = `${readableMessage(
           failureRow.message,
           "本次任务未完成，请核对任务状态后重试。",
-        )} ${await reference(row.id)}`;
+        )} ${label}`;
         row.failure = failureRow;
       }
       return row;

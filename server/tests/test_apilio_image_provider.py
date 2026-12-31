@@ -1316,9 +1316,9 @@ def test_automatic_first_frame_uses_the_confirmed_storyboard(monkeypatch):
     [
         (0, 0, None, "FIRST_FRAME_NO_OPENING_PERSON", None),
         (None, 0, None, "FIRST_FRAME_OPENING_UNVERIFIED", None),
-        # 开场容差 1 秒：0.5 秒的画面可以直接用，超过 1 秒的仍然排除。
+        # 开场容差 1.5 秒：0.5 秒的画面可以直接用，超过 1.5 秒的仍然排除。
         (1, 0.5, 1, "", 1),
-        (1, 1.2, 1, "FIRST_FRAME_ALIGNMENT_REQUIRED", None),
+        (1, 1.6, 1, "FIRST_FRAME_ALIGNMENT_REQUIRED", None),
         # 开场这一帧没有人：先补抽一次，补抽到的画面同样没有人时才停下。
         (1, 0, 0, "FIRST_FRAME_ALIGNMENT_REQUIRED", None),
         (1, 0.25, 1, "", 1),

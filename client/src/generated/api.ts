@@ -3670,11 +3670,31 @@ export interface paths {
     };
     /**
      * List Admin Replica Pipelines
-     * @description 全站一键复刻任务（管理端只读列表）：状态筛选 + 关键词检索 + 偏移分页。
+     * @description 全站一键复刻任务（管理端列表）：状态筛选 + 关键词检索 + 偏移分页。
      */
     get: operations["list_admin_replica_pipelines_api_control_replica_pipelines_get"];
     put?: never;
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/replica-pipelines/{pipeline_id}/force-cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Force Cancel Admin Replica Pipeline
+     * @description 强制终止非终态一键复刻任务，释放租约与客户在途名额，并写入管理员审计日志。
+     */
+    post: operations["force_cancel_admin_replica_pipeline_api_control_replica_pipelines__pipeline_id__force_cancel_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -4802,6 +4822,30 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/viral/replica-pipelines/{pipeline_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Read Replica Pipeline
+     * @description 状态查询（owner 本人）：阶段/报价/产物断点/失败原因.
+     */
+    get: operations["read_replica_pipeline_api_viral_replica_pipelines__pipeline_id__get"];
+    put?: never;
+    post?: never;
+    /**
+     * Hide Replica Pipeline
+     * @description 从客户任务列表中隐藏已结束的一键复刻任务（保留审计与计费记录）。
+     */
+    delete: operations["hide_replica_pipeline_api_viral_replica_pipelines__pipeline_id__delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/viral/replica-pipelines/{pipeline_id}/title": {
     parameters: {
       query?: never;
@@ -4834,26 +4878,6 @@ export interface paths {
      * @description 恢复当前视频的未完成任务或上一次可从原项目接手的首帧失败。
      */
     get: operations["find_active_replica_pipeline_api_viral_replica_pipelines_active_get"];
-    put?: never;
-    post?: never;
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/api/viral/replica-pipelines/{pipeline_id}": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    /**
-     * Read Replica Pipeline
-     * @description 状态查询（owner 本人）：阶段/报价/产物断点/失败原因.
-     */
-    get: operations["read_replica_pipeline_api_viral_replica_pipelines__pipeline_id__get"];
     put?: never;
     post?: never;
     delete?: never;
@@ -9630,6 +9654,14 @@ export interface components {
        * @default []
        */
       permissions: string[];
+    };
+    /** AdminForceCancelRequest */
+    AdminForceCancelRequest: {
+      /**
+       * Reason
+       * @default admin_force_cancel
+       */
+      reason: string;
     };
     /**
      * AdminGenerationRetryRequest
@@ -15025,6 +15057,16 @@ export interface components {
       sourceFrameAssetId?: string;
       failure?: components["schemas"]["ReplicaFailure"];
       firstFrame?: components["schemas"]["ReplicaFirstFrame"];
+      /** Shortref */
+      shortRef?: string;
+      /** Awaitingaction */
+      awaitingAction?:
+        | ("storyboard_review" | "first_frame_choice" | "confirm_quote")
+        | null;
+      /** Storyboardissues */
+      storyboardIssues?: {
+        [key: string]: unknown;
+      }[];
       delivery?: components["schemas"]["BatchDelivery"];
       /** Awaitingsince */
       awaitingSince: string | null;
@@ -15278,6 +15320,16 @@ export interface components {
       sourceFrameAssetId?: string;
       failure?: components["schemas"]["ReplicaFailure"];
       firstFrame?: components["schemas"]["ReplicaFirstFrame"];
+      /** Shortref */
+      shortRef?: string;
+      /** Awaitingaction */
+      awaitingAction?:
+        | ("storyboard_review" | "first_frame_choice" | "confirm_quote")
+        | null;
+      /** Storyboardissues */
+      storyboardIssues?: {
+        [key: string]: unknown;
+      }[];
     };
     /** ReplicaTotalQuoteRequest */
     ReplicaTotalQuoteRequest: {
@@ -26085,6 +26137,45 @@ export interface operations {
       };
     };
   };
+  force_cancel_admin_replica_pipeline_api_control_replica_pipelines__pipeline_id__force_cancel_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        pipeline_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json":
+          | components["schemas"]["AdminForceCancelRequest"]
+          | null;
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   read_analysis_parse_stats_api_control_analysis_parse_stats_get: {
     parameters: {
       query?: never;
@@ -28163,6 +28254,75 @@ export interface operations {
       };
     };
   };
+  read_replica_pipeline_api_viral_replica_pipelines__pipeline_id__get: {
+    parameters: {
+      query?: {
+        include_delivery?: boolean;
+      };
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path: {
+        pipeline_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ReplicaDetail"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  hide_replica_pipeline_api_viral_replica_pipelines__pipeline_id__delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        pipeline_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: boolean;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   rename_replica_pipeline_api_viral_replica_pipelines__pipeline_id__title_patch: {
     parameters: {
       query?: never;
@@ -28225,42 +28385,6 @@ export interface operations {
           "application/json": {
             [key: string]: unknown;
           };
-        };
-      };
-      /** @description Validation Error */
-      422: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["HTTPValidationError"];
-        };
-      };
-    };
-  };
-  read_replica_pipeline_api_viral_replica_pipelines__pipeline_id__get: {
-    parameters: {
-      query?: {
-        include_delivery?: boolean;
-      };
-      header?: {
-        "X-Dev-User-Id"?: string | null;
-        Authorization?: string | null;
-      };
-      path: {
-        pipeline_id: string;
-      };
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Successful Response */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["ReplicaDetail"];
         };
       };
       /** @description Validation Error */

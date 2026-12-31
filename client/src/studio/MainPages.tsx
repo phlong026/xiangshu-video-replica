@@ -11,6 +11,8 @@ import { createPortal } from "react-dom";
 import {
   archiveGenerationTask,
   type CustomerProfile,
+  cancelReplicaPipeline,
+  confirmFirstFrame,
   createGenerationResultPreviewUrl,
   createGenerationTaskPreviewUrl,
   customerVisibleErrorMessage,
@@ -66,6 +68,7 @@ import {
 import {
   isGenerationTask,
   replicaDeliverySyncLabel,
+  replicaStopsPolling,
   taskBackendId,
   taskHasDeliverable,
   taskIsActive,
@@ -1274,9 +1277,11 @@ const TaskRow = memo(function TaskRow({
               {taskHasDeliverable(task) ? "查看结果" : "查看详情"}
             </Button>
           )}
-          {/* 两类任务都有账号级隐藏接口：仅从列表移除，不取消任务。 */}
+          {/* 三类任务都有账号级隐藏接口：仅从列表移除，不取消任务。 */}
           {(task.backendKind === "generation_batch" ||
-            task.backendKind === "oral_task") &&
+            task.backendKind === "oral_task" ||
+            (task.backendKind === "replica_pipeline" &&
+              replicaStopsPolling(task.backendStatus ?? ""))) &&
             !editor && (
               <Button
                 variant="quiet"
@@ -1712,6 +1717,8 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
 }
 
 function ReplicaCandidateGallery({ task }: { task: StudioTask }) {
+  const { notify, refresh, review, user } = useStudio();
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const assetIds =
     task.firstFrame?.candidateAssetIds ?? EMPTY_REPLICA_ASSET_IDS;
   const previewAssetIds = useMemo(
@@ -1754,6 +1761,40 @@ function ReplicaCandidateGallery({ task }: { task: StudioTask }) {
       active = false;
     };
   }, [previewAssetIds]);
+  const canChoose =
+    !review &&
+    user.role !== "auditor" &&
+    task.awaitingAction === "first_frame_choice" &&
+    Boolean(task.projectId) &&
+    Boolean(task.firstFrame?.candidatesVersionId);
+  const chooseCandidate = async (assetId: string) => {
+    if (!task.projectId || !task.firstFrame?.candidatesVersionId) return;
+    setBusyAction(assetId);
+    try {
+      await confirmFirstFrame(task.projectId, assetId, {
+        candidatesVersionId: task.firstFrame.candidatesVersionId,
+        allowUnverified: true,
+      });
+      notify("已选定首帧，复刻任务将继续推进。");
+      refresh();
+    } catch (cause) {
+      notify(customerVisibleErrorMessage(cause, "确认首帧失败，请稍后重试。"));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+  const abandonPipeline = async () => {
+    setBusyAction("cancel");
+    try {
+      await cancelReplicaPipeline(task.id);
+      notify("已放弃本次复刻任务。");
+      refresh();
+    } catch (cause) {
+      notify(customerVisibleErrorMessage(cause, "放弃复刻失败，请稍后重试。"));
+    } finally {
+      setBusyAction(null);
+    }
+  };
   if (!previewAssetIds.length) return null;
   return (
     <Panel>
@@ -1800,10 +1841,30 @@ function ReplicaCandidateGallery({ task }: { task: StudioTask }) {
                   {candidate.issues.join("、")}
                 </small>
               ) : null}
+              {canChoose && (
+                <Button
+                  variant="primary"
+                  disabled={busyAction !== null}
+                  onClick={() => void chooseCandidate(assetId)}
+                >
+                  {busyAction === assetId ? "确认中…" : "使用此候选并继续"}
+                </Button>
+              )}
             </div>
           );
         })}
       </div>
+      {canChoose && (
+        <div className="studio-result-actions">
+          <Button
+            variant="quiet"
+            disabled={busyAction !== null}
+            onClick={() => void abandonPipeline()}
+          >
+            {busyAction === "cancel" ? "放弃中…" : "放弃复刻"}
+          </Button>
+        </div>
+      )}
     </Panel>
   );
 }
@@ -1813,6 +1874,7 @@ function replicaDetailRevision(task?: StudioTask) {
   if (task?.backendKind !== "replica_pipeline") return undefined;
   return JSON.stringify([
     task.backendStatus,
+    task.awaitingAction,
     task.projectId,
     task.batchId,
     task.firstFrame?.checkedCount,
@@ -2589,7 +2651,9 @@ export function TaskDetailPage() {
                   核对任务状态
                 </Button>
               )}
-            {task.status === "failed" &&
+            {(task.status === "failed" ||
+              task.awaitingAction === "storyboard_review" ||
+              task.awaitingAction === "first_frame_choice") &&
               task.backendKind === "replica_pipeline" &&
               task.projectId &&
               task.sourceAssetId && (

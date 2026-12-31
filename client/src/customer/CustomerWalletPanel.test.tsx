@@ -1299,4 +1299,68 @@ describe("CustomerWalletPanel", () => {
     // 自定义金额不带 package_id：按基础汇率到账，不享受套餐赠送/权益。
     expect(createCall?.[1]?.body).toBe(JSON.stringify({ amount_fen: 10000 }));
   });
+
+  it("在钱包面板展示启用服务的积分单价与参考人民币单价", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/customer/wallet")) {
+          return jsonResponse({ ...wallet, points_per_yuan: 10 });
+        }
+        if (url.includes("/api/customer/pricing")) {
+          return jsonResponse({
+            version: 3,
+            configured: true,
+            config: { points_per_yuan: 10 },
+            recharge_rounding: "向下取整",
+            prices: [
+              {
+                subject: "rewrite",
+                name: "文案改写",
+                specification: "按实际用量逐项扣分",
+                unit: "次",
+                unit_credits: 6,
+                configurable: true,
+              },
+              {
+                subject: "asr",
+                name: "语音转写",
+                specification: "按实际用量逐项扣分",
+                unit: "秒",
+                unit_credits: 0.1,
+                configurable: true,
+              },
+              {
+                subject: "viral_statistics",
+                name: "爆款视频互动统计",
+                specification: "平台承担，用户不扣分",
+                unit: "次",
+                unit_credits: 0,
+                configurable: true,
+              },
+            ],
+          });
+        }
+        if (url.includes("/api/customer/recharge-packages")) {
+          return jsonResponse({ items: [] });
+        }
+        return jsonResponse({ items: [], total: 0, limit: 20, offset: 0 });
+      }),
+    );
+
+    render(
+      <CustomerWalletPanel store={fakeStore()} onSessionExpired={vi.fn()} />,
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "服务单价" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("文案改写")).toBeInTheDocument();
+    expect(screen.getByText("6 积分 / 次")).toBeInTheDocument();
+    expect(screen.getByText("¥0.60 / 次")).toBeInTheDocument();
+    expect(screen.getByText("0.1 积分 / 秒")).toBeInTheDocument();
+    expect(screen.getByText("¥0.01 / 秒")).toBeInTheDocument();
+    expect(screen.queryByText("爆款视频互动统计")).not.toBeInTheDocument();
+  });
 });

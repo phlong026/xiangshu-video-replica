@@ -833,7 +833,10 @@ class ApilioImageProvider:
             )
         if status == "SUCCESS":
             return self._parse_response(
-                json.dumps(data.get("data")).encode(), output_count=output_count
+                json.dumps(data.get("data")).encode(),
+                output_count=output_count,
+                endpoint="images/output/poll",
+                method="GET",
             )
         if status not in {"NOT_START", "SUBMITTED", "IN_PROGRESS"}:
             raise ImageProviderFailed("Apilio returned an unknown task status")
@@ -868,9 +871,21 @@ class ApilioImageProvider:
             },
             body=body,
         )
-        return self._parse_response(raw_body, output_count=output_count)
+        return self._parse_response(
+            raw_body,
+            output_count=output_count,
+            endpoint=APILIO_IMAGE_EDIT_PATH,
+            method="POST",
+        )
 
-    def _parse_response(self, raw_body: bytes, *, output_count: int) -> list[GeneratedImage]:
+    def _parse_response(
+        self,
+        raw_body: bytes,
+        *,
+        output_count: int,
+        endpoint: str = APILIO_IMAGE_EDIT_PATH,
+        method: str = "POST",
+    ) -> list[GeneratedImage]:
         try:
             return self._parse_success_payload(raw_body, output_count=output_count)
         except RetryableImageProviderFailed:
@@ -878,6 +893,17 @@ class ApilioImageProvider:
             # 不算「结果不可用」，留给任务层按回执续查。
             raise
         except ImageProviderFailed as exc:
+            # 记录 HTTP 200 但响应体无可用图像的解析失败，避免排障盲区。
+            record_external_call(
+                provider="apilio",
+                endpoint=endpoint,
+                method=method,
+                outcome="PARSE_ERROR",
+                http_status=200,
+                latency_ms=0,
+                error_message=str(exc),
+                response_body=raw_body,
+            )
             # 走到这里上游已报成功：拿不到能用的图就只能重新提交，标记出来让任务层
             # 据此处理。轮询状态读不出之类的失败不经过这里，回执照旧保留。
             raise ImageProviderResultUnusable(str(exc)) from exc
@@ -1936,6 +1962,8 @@ def prepare_first_frame_generation(
     aspect_ratio: str | None = None,
     replace_scene: bool = False,
     shot_card_version_id: str | None = None,
+    quality_issue_codes: list[str] | None = None,
+    quality_attempt: int = 1,
 ) -> FirstFrameGenerationPlan:
     require_not_auditor(
         conn,
@@ -2022,6 +2050,8 @@ def prepare_first_frame_generation(
         reference_roles=character_inputs.reference_asset_roles,
         project_appearance=project_appearance,
         replace_scene=replace_scene,
+        quality_issue_codes=quality_issue_codes,
+        quality_attempt=quality_attempt,
     )
 
     return FirstFrameGenerationPlan(
@@ -2332,6 +2362,11 @@ def persist_project_character_appearance(
     )
 
 
+_QUALITY_RETRY_SUFFIX_RE = re.compile(
+    r"\n\n自动质检未通过，第 \d+ 次生成必须修正以下问题：\n(?:(?:- [^\n]*)(?:\n|$))*$"
+)
+
+
 def _first_frame_pool_binding(payload: object) -> tuple[object, ...] | None:
     """Input identity of a candidates payload; ``None`` for legacy shapes.
 
@@ -2354,6 +2389,10 @@ def _first_frame_pool_binding(payload: object) -> tuple[object, ...] | None:
         "prompt",
     ):
         value: object = payload.get(key)
+        if key == "prompt" and isinstance(value, str):
+            # Server-owned quality retry guidance changes across attempts for the
+            # same bound inputs and must not reset the accumulated candidate pool.
+            value = _QUALITY_RETRY_SUFFIX_RE.sub("", value)
         if isinstance(value, (list, dict)):
             value = json.dumps(value, sort_keys=True, ensure_ascii=False)
         parts.append(value)
@@ -3294,6 +3333,28 @@ def generate_scene_async(
     raise RetryableImageProviderFailed("Apilio task polling timed out; receipt retained")
 
 
+_SOURCE_WORKWEAR_CLAUSE_RE = re.compile(
+    r"(?:头戴|佩戴|戴着|戴|身着|身穿|穿着|穿|披着|套着)?"
+    r"(?:(?:红色|黄色|白色|蓝色|橙色|绿色|灰色|黑色|荧光[绿黄橙]?|亮[黄橙绿]?|橙黄|荧光色)[的]?)?"
+    r"(?:安全帽|工程帽|工地帽|防砸帽|反光背心|荧光背心|安全背心|反光马甲|荧光马甲|安全马甲|反光服|荧光服)"
+    r"[的]?"
+)
+
+
+def _strip_source_workwear_descriptors(subject: str) -> str:
+    stripped = _SOURCE_WORKWEAR_CLAUSE_RE.sub("", subject)
+    stripped = re.sub(r"[、，,；;\s]+", " ", stripped).strip(" 、，,；;的")
+    return stripped or "画面中的主要人物"
+
+
+def _apply_quality_retry(
+    prompt: str, quality_issue_codes: list[str] | None, quality_attempt: int
+) -> str:
+    if not quality_issue_codes:
+        return prompt
+    return quality_retry_prompt(prompt, quality_issue_codes, attempt=max(2, quality_attempt))
+
+
 def normalize_prompt(
     prompt: str | None,
     *,
@@ -3301,6 +3362,8 @@ def normalize_prompt(
     reference_roles: list[str] | None = None,
     project_appearance: ProjectAppearanceSpec | None = None,
     replace_scene: bool = False,
+    quality_issue_codes: list[str] | None = None,
+    quality_attempt: int = 1,
 ) -> str:
     clean = (prompt or "").strip()
     clean = clean.replace(FIRST_FRAME_NO_TEXT_CONSTRAINT, "").strip()
@@ -3309,24 +3372,34 @@ def normalize_prompt(
         source_analysis_version_id=None,
         source_timestamp_seconds=None,
     )
+    locator_subject = (
+        _strip_source_workwear_descriptors(appearance.subject)
+        if appearance.expected_person_count == 1
+        else appearance.subject
+    )
     primary_subject_contract = (
-        f"目标替换对象仅为源画面中承担“{appearance.subject}”角色的主要人物。"
+        f"目标替换对象仅为源画面中承担“{locator_subject}”角色的主要人物。"
         "这段源人物描述只用于定位，目标人物的长相、体型和衣着由指定造型决定。"
         "如果画面中有多人，只重构这一名主要人物；"
         "其他人物的身份、服装、数量、位置、动作和遮挡关系均保持不变，"
         "不得把目标人物外观扩散到旁人。"
+    )
+    scene_workwear_removal = (
+        "如果源画面人物戴有安全帽或穿着反光背心、工装背心等防护穿戴，"
+        "而第 2 张场景参考图中没有这些物品，必须完全移除并还原场景参考图的发型、头部与完整服装。\n"
     )
     if replace_scene:
         if appearance.appearance_source != "SCENE_LOOK":
             raise first_frame_error(
                 422, "FIRST_FRAME_SCENE_LOOK_REQUIRED", "请先选择含目标背景的场景形象，再替换场景。"
             )
-        return (
+        result = (
             f"将源画面的主要人物完整替换为所选场景形象“{character_name}”。\n"
             "第 1 张源画面提供人物姿态、动作、机位、画幅和主体占比；保留这些空间关系。\n"
             "第 2 张场景参考图是人物身份、服装造型与目标环境的唯一外观依据。"
             "即使两人服装相同，也要按照场景参考图还原服装。"
             f"{primary_subject_contract}\n"
+            f"{scene_workwear_removal}"
             "使用场景参考图的背景替换原背景，结合源画面的透视重建自然完整场景；"
             "光照、人物阴影与目标环境一致，不保留与目标场景冲突的原建筑或道具。\n"
             "目标场景参考图中实际存在的招牌文字与 Logo 保持原样；"
@@ -3336,6 +3409,7 @@ def normalize_prompt(
             "禁止模糊补边、缩图留白和拼贴。输出一张完整画面。\n"
             f"{FIRST_FRAME_NO_TEXT_CONSTRAINT}"
         )
+        return _apply_quality_retry(result, quality_issue_codes, quality_attempt)
     if appearance.appearance_source == "SCENE_LOOK":
         server_template = (
             f"将第 1 张原视频源画面中的主要人物，替换为用户选中的场景形象“{character_name}”。\n"
@@ -3344,6 +3418,7 @@ def normalize_prompt(
             "即使两人服装相同，也要按照场景参考图还原服装。"
             "完整重构目标人物的身体和肢体连接，不能只换脸。\n"
             f"{primary_subject_contract}\n"
+            f"{scene_workwear_removal}"
             "原视频源画面只提供人物姿态、动作、位置、朝向、遮挡关系、构图、机位、背景、道具和光照；"
             "这些内容保持不变。将目标形象自然适配原姿态和透视。\n"
             "以第 1 张源画面作为完整编辑画布，输出必须保持其画幅比例、取景范围和人物占画面比例。"
@@ -3354,8 +3429,9 @@ def normalize_prompt(
             "只输出一张自然完整画面，不增加或删除其他主体。\n"
             f"{FIRST_FRAME_NO_TEXT_CONSTRAINT}"
         )
-        # Scene appearance is already authored; free text must not redesign it.
-        return server_template
+        # Scene appearance is already authored; free text must not redesign it,
+        # but server-owned quality retry guidance is still injected across attempts.
+        return _apply_quality_retry(server_template, quality_issue_codes, quality_attempt)
     else:
         appearance_contract = (
             f"项目人物造型（后台自动匹配）：场景为“{appearance.scene}”，"
@@ -3396,8 +3472,14 @@ def normalize_prompt(
         )
         base_prompt = f"{server_template}\n\n用户补充要求：\n{clean}" if clean else server_template
     if not base_prompt:
-        return FIRST_FRAME_NO_TEXT_CONSTRAINT
-    return f"{base_prompt}\n\n{FIRST_FRAME_NO_TEXT_CONSTRAINT}"
+        return _apply_quality_retry(
+            FIRST_FRAME_NO_TEXT_CONSTRAINT, quality_issue_codes, quality_attempt
+        )
+    return _apply_quality_retry(
+        f"{base_prompt}\n\n{FIRST_FRAME_NO_TEXT_CONSTRAINT}",
+        quality_issue_codes,
+        quality_attempt,
+    )
 
 
 def image_extension(content_type: str) -> str:

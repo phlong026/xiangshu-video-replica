@@ -47,7 +47,7 @@ const candidatesVersion = {
     requested_timestamps_seconds: [0.5, 1.5, 2.5],
     semantic_quality_status: "VERIFIED",
     candidates: [
-      { asset_id: "source-1", timestamp_seconds: 1.5, score: 0.83 },
+      { asset_id: "source-1", timestamp_seconds: 2.5, score: 0.83 },
       { asset_id: "source-2", timestamp_seconds: 0.5, score: 0.52 },
     ],
   },
@@ -257,7 +257,7 @@ describe("SourceFrameSelection", () => {
         candidates: [
           { asset_id: "black", timestamp_seconds: 0, score: 0.95 },
           { asset_id: "opening", timestamp_seconds: 0.8, score: 0.5 },
-          { asset_id: "late", timestamp_seconds: 1.2, score: 0.6 },
+          { asset_id: "late", timestamp_seconds: 2.0, score: 0.6 },
         ],
       },
     });
@@ -290,7 +290,7 @@ describe("SourceFrameSelection", () => {
     expect(screen.getByDisplayValue("late")).toBeChecked();
   });
 
-  // 第一镜头不足 1 秒时，1 秒内却已到第二镜头的画面同样要补开场衔接；标签要说出
+  // 第一镜头不足 1.5 秒时，容差内却已到第二镜头的画面同样要补开场衔接；标签要说出
   // 真正的原因，不能笼统写成「后段画面」。
   it("容差内但不在第一镜头的候选标成需要开场衔接", async () => {
     render(
@@ -304,7 +304,7 @@ describe("SourceFrameSelection", () => {
       await screen.findByText(/0\.5 秒 · 不在第一镜头，需补开场衔接/),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/1\.5 秒 · 后段画面，需补开场衔接/),
+      screen.getByText(/2\.5 秒 · 后段画面，需补开场衔接/),
     ).toBeInTheDocument();
   });
 
@@ -483,19 +483,21 @@ describe("SourceFrameSelection", () => {
     expect(
       await screen.findByText(/选择人物清晰、无遮挡的画面/),
     ).toBeInTheDocument();
-    // 说明文案与服务端的合成规则一致：直接当首帧的是「1 秒内且仍在第一镜头里」的画面。
-    // 第一镜头不足 1 秒就结束时，1 秒内却已到第二镜头的画面也要补开场衔接。
+    // 说明文案与服务端的合成规则一致：直接当首帧的是「1.5 秒内且仍在第一镜头里」的画面。
+    // 第一镜头不足 1.5 秒就结束时，容差内却已到第二镜头的画面也要补开场衔接。
     expect(
-      screen.getByText(/开场 1 秒内、且仍在第一镜头里的画面可以直接作为首帧/),
+      screen.getByText(
+        /开场 1\.5 秒内、且仍在第一镜头里的画面可以直接作为首帧/,
+      ),
     ).toBeInTheDocument();
     expect(
       screen.getByText(/其余画面也能作为人物与构图参考/),
     ).toBeInTheDocument();
-    // 候选标签与合成步骤共用同一个开场容差：0.5 秒算开场，1.5 秒才需要补开场衔接。
+    // 候选标签与合成步骤共用同一个开场容差：0.5 秒算开场，2.5 秒才需要补开场衔接。
     // 否则这里写「需补开场衔接」，合成步骤却显示「开场衔接（可选）」，客户无所适从。
     expect(screen.getByText(/0\.5 秒 · 开场画面/)).toBeInTheDocument();
     expect(
-      screen.getByText(/1\.5 秒 · 后段画面，需补开场衔接/),
+      screen.getByText(/2\.5 秒 · 后段画面，需补开场衔接/),
     ).toBeInTheDocument();
   });
 

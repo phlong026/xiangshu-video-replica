@@ -148,6 +148,9 @@ STAGE_DELIVER = "deliver"
 
 # 执行期限：自发起（按有效运行时长）到 AWAIT_CONFIRM 的上限（方案 §3.2.3）。
 EXECUTION_DEADLINE_SECONDS = 24 * 3600
+# 人工复核等待上限（分镜一致性复核、首帧人工选图共用同一上限）：
+# 超时后退出在途态并释放用户唯一并发名额，避免长期锁死账号。
+HUMAN_REVIEW_WAIT_SECONDS = 2 * 3600
 # 无进展期限：同阶段连续无状态变化的判定窗口。
 NO_PROGRESS_SECONDS = 30 * 60
 # 每阶段自动重试预算（计入发起时披露的有界授权；确定性失败才递增 retry_no）。
@@ -478,10 +481,12 @@ TRANSITIONS: dict[str, frozenset[str]] = {
 def acquire_replica_pipeline(
     conn: BusinessConnection, *, worker_id: str
 ) -> ReplicaPipelineLease | None:
-    """领取编排任务：轮询白名单 + 到期 + 未挂起；租约互斥 SKIP LOCKED.
+    """领取编排任务：轮询白名单 + 到期 + 未挂起 + 非静默人工等待；租约互斥 SKIP LOCKED.
 
     签发与回收判定统一 clock_timestamp（m2-r3#1）：长事务内 now() 固定为
     事务开始时间，跨过到期点后既无法回收旧租约、也可能签发已过期的新租约。
+    人工等待（storyboardReview / firstFrame.review）期间退出轮询，仅在用户操作
+    写入 ``reviewWakePending=true`` 时立即唤醒，超时由 ``expire_pipelines`` 兜底。
     """
     row = cast(
         "BusinessRow | None",
@@ -496,6 +501,19 @@ def acquire_replica_pipeline(
                 WHERE status = ANY(%s) AND next_poll_at <= clock_timestamp()
                     AND suspended_at IS NULL
                     AND (locked_until IS NULL OR locked_until <= clock_timestamp())
+                    AND (
+                        NOT (
+                            (status = 'ANALYZING'
+                                AND COALESCE(
+                                    jsonb_typeof(stage_detail -> 'storyboardReview'), ''
+                                ) = 'object')
+                            OR (status = 'FIRST_FRAMING'
+                                AND COALESCE(
+                                    jsonb_typeof(stage_detail #> '{{firstFrame,review}}'), ''
+                                ) = 'object')
+                        )
+                        OR (stage_detail -> 'reviewWakePending') IS NOT DISTINCT FROM 'true'::jsonb
+                    )
                 ORDER BY next_poll_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
             ) RETURNING *
             """,
@@ -538,28 +556,99 @@ def set_next_poll(
     conn: BusinessConnection,
     lease: ReplicaPipelineLease,
     *,
-    wait_failures: int = 1,
+    wait_failures: int | None = None,
     observed_poll_at: datetime | None = None,
 ) -> None:
     """子任务未完成：置退避后的下次可领时间并立即释放租约（方案 §3.3）."""
     # 已结清的待处理任务只需观察原产物是否恢复。主动重生成会单独重置调度时间。
-    delay = (
-        POLL_BACKOFF_CAP_SECONDS
-        if lease.status == STATUS_NEEDS_REVIEW_SETTLED
-        else _backoff_seconds(wait_failures)
-    )
-    # 读完子任务后可能已有完成通知。只在本轮观察仍有效时退避，业务重试始终退避。
+    if wait_failures is not None:
+        delay = (
+            POLL_BACKOFF_CAP_SECONDS
+            if lease.status == STATUS_NEEDS_REVIEW_SETTLED
+            else _backoff_seconds(wait_failures)
+        )
+        # 读完子任务后可能已有完成通知。只在本轮观察仍有效时退避，业务重试始终退避。
+        moved = conn.execute(
+            """
+            UPDATE replica_pipeline_tasks SET next_poll_at = CASE
+                WHEN next_poll_at = COALESCE(%s::timestamptz, next_poll_at)
+                THEN clock_timestamp() + (%s || ' seconds')::interval
+                ELSE next_poll_at END,
+                stage_detail = CASE
+                    WHEN %s::integer <= 1 THEN COALESCE(stage_detail, '{}'::jsonb) - 'pollWaitCount'
+                    ELSE stage_detail END,
+                locked_by = NULL, locked_until = NULL, updated_at = now()
+            WHERE id = %s AND attempt = %s AND locked_by = %s
+                AND locked_until IS NOT NULL AND locked_until > clock_timestamp()
+            """,
+            (
+                observed_poll_at,
+                str(delay),
+                int(wait_failures),
+                lease.id,
+                lease.attempt,
+                lease.worker_id,
+            ),
+        ).rowcount
+        _assert_lease_write_applied(moved)
+        return
+
+    # 常规 WAITING：按 stage_detail.pollWaitCount 真正执行 30s -> 60s -> 120s -> 240s -> 300s 退避。
+    if lease.status == STATUS_NEEDS_REVIEW_SETTLED:
+        moved = conn.execute(
+            """
+            UPDATE replica_pipeline_tasks SET next_poll_at = CASE
+                WHEN next_poll_at = COALESCE(%s::timestamptz, next_poll_at)
+                THEN clock_timestamp() + (%s || ' seconds')::interval
+                ELSE next_poll_at END,
+                locked_by = NULL, locked_until = NULL, updated_at = now()
+            WHERE id = %s AND attempt = %s AND locked_by = %s
+                AND locked_until IS NOT NULL AND locked_until > clock_timestamp()
+            """,
+            (
+                observed_poll_at,
+                str(POLL_BACKOFF_CAP_SECONDS),
+                lease.id,
+                lease.attempt,
+                lease.worker_id,
+            ),
+        ).rowcount
+        _assert_lease_write_applied(moved)
+        return
+
+    next_count_sql = """(
+        CASE
+            WHEN (COALESCE(stage_detail, '{}'::jsonb) ->> 'pollWaitCount') ~ '^[0-9]+$'
+            THEN LEAST((stage_detail ->> 'pollWaitCount')::int, 20) + 1
+            ELSE 1
+        END
+    )"""
+    backoff_sql = f"""LEAST(
+        {POLL_BACKOFF_CAP_SECONDS},
+        {POLL_BACKOFF_INITIAL_SECONDS}
+            * (power(2, LEAST(GREATEST({next_count_sql} - 1, 0), 10)))::int
+    )"""
     moved = conn.execute(
-        """
-        UPDATE replica_pipeline_tasks SET next_poll_at = CASE
-            WHEN next_poll_at = COALESCE(%s::timestamptz, next_poll_at)
-            THEN clock_timestamp() + (%s || ' seconds')::interval
-            ELSE next_poll_at END,
+        f"""
+        UPDATE replica_pipeline_tasks SET
+            next_poll_at = CASE
+                WHEN next_poll_at = COALESCE(%s::timestamptz, next_poll_at)
+                THEN clock_timestamp() + ({backoff_sql}::text || ' seconds')::interval
+                ELSE next_poll_at END,
+            stage_detail = CASE
+                WHEN next_poll_at = COALESCE(%s::timestamptz, next_poll_at)
+                THEN jsonb_set(
+                    COALESCE(stage_detail, '{{}}'::jsonb) - 'reviewWakePending',
+                    '{{pollWaitCount}}',
+                    to_jsonb({next_count_sql}),
+                    true
+                )
+                ELSE stage_detail END,
             locked_by = NULL, locked_until = NULL, updated_at = now()
         WHERE id = %s AND attempt = %s AND locked_by = %s
             AND locked_until IS NOT NULL AND locked_until > clock_timestamp()
         """,
-        (observed_poll_at, str(delay), lease.id, lease.attempt, lease.worker_id),
+        (observed_poll_at, observed_poll_at, lease.id, lease.attempt, lease.worker_id),
     ).rowcount
     _assert_lease_write_applied(moved)
 
@@ -575,7 +664,8 @@ def defer_generation_review(
     moved = conn.execute(
         """
         UPDATE replica_pipeline_tasks SET status = %s, stage = %s,
-            stage_detail = COALESCE(stage_detail, '{}'::jsonb) || jsonb_build_object(
+            stage_detail = (COALESCE(stage_detail, '{}'::jsonb) - 'pollWaitCount')
+                || jsonb_build_object(
                 'uncertain', true, 'generationReviewCode', %s::text,
                 'generationReviewSince', CASE
                     WHEN stage_detail ->> 'generationReviewCode' = %s
@@ -609,7 +699,8 @@ def wake_for_completed_task(conn: BusinessConnection, *, project_id: str, task_i
         """
         UPDATE replica_pipeline_tasks SET next_poll_at = CASE
             WHEN locked_by IS NULL THEN clock_timestamp()
-            ELSE GREATEST(clock_timestamp(), next_poll_at + interval '1 microsecond') END
+            ELSE GREATEST(clock_timestamp(), next_poll_at + interval '1 microsecond') END,
+            stage_detail = COALESCE(stage_detail, '{}'::jsonb) - 'pollWaitCount'
         WHERE project_id = %s
           AND status IN ('IMPORTING', 'ANALYZING', 'FIRST_FRAMING', 'GENERATING')
           AND suspended_at IS NULL
@@ -636,18 +727,22 @@ def wake_for_completed_task(conn: BusinessConnection, *, project_id: str, task_i
 def wake_first_frame_review(conn: BusinessConnection, *, project_id: str) -> int:
     """客户选定首帧后立即唤醒正在等选图的编排任务，返回唤醒的行数。
 
-    等待期间轮询按 30 秒到 5 分钟退避，不唤醒的话客户选完最长要等 5 分钟才
-    看到下一步。2026-12 生产上三位客户都以为没反应、进原项目重做，结果把
-    刚选的首帧弄失效了。
+    等待期间任务已退出主动轮询，必须置 ``reviewWakePending=true`` 并重置
+    ``next_poll_at`` 才能被 worker 立刻领取核验。
     """
     moved = conn.execute(
         """
         UPDATE replica_pipeline_tasks
-        SET next_poll_at = clock_timestamp()
+        SET next_poll_at = clock_timestamp(),
+            stage_detail = (COALESCE(stage_detail, '{}'::jsonb) - 'pollWaitCount')
+                || jsonb_build_object('reviewWakePending', true)
         WHERE project_id = %s AND status = %s
           AND stage_detail #>> '{firstFrame,review}' IS NOT NULL
           AND suspended_at IS NULL
-          AND (next_poll_at IS NULL OR next_poll_at > clock_timestamp())
+          AND (
+              next_poll_at > clock_timestamp()
+              OR COALESCE(stage_detail -> 'reviewWakePending', 'false'::jsonb) <> 'true'::jsonb
+          )
         """,
         (project_id, STATUS_FIRST_FRAMING),
     ).rowcount
@@ -694,6 +789,8 @@ def advance_status(
         "updated_at = now()",
         "next_poll_at = now()",
         "stage_retry_no = 0",
+        "stage_detail = COALESCE(stage_detail, '{}'::jsonb)"
+        " - 'pollWaitCount' - 'reviewWakePending'",
         "locked_by = NULL",
         "locked_until = NULL",
     ]
@@ -754,7 +851,8 @@ def settle_failure(
         """
         UPDATE replica_pipeline_tasks SET status = %s,
             stage = CASE WHEN %s = %s THEN stage || ':failed' ELSE stage END,
-            stage_detail = COALESCE(stage_detail, '{}'::jsonb) || %s::jsonb,
+            stage_detail = (COALESCE(stage_detail, '{}'::jsonb)
+                - 'pollWaitCount' - 'reviewWakePending') || %s::jsonb,
             locked_by = NULL, locked_until = NULL,
             finished_at = CASE WHEN %s IN (%s, %s) THEN now() ELSE finished_at END,
             updated_at = now(), next_poll_at = now()

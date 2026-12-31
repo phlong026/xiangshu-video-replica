@@ -412,6 +412,153 @@ def _oral_messages(conn: BusinessConnection, user_id: str) -> list[_Message]:
     return messages
 
 
+def _replica_pipeline_messages(conn: BusinessConnection, user_id: str) -> list[_Message]:
+    from app.replica_pipeline_routes import pipeline_awaiting_action
+
+    cutoff = _retention_cutoff()
+    rows = conn.execute(
+        """
+        SELECT p.id, p.status, p.stage_detail, p.finished_at, p.updated_at,
+               COALESCE(pr.name, catalog.title, p.video_id) AS title
+        FROM replica_pipeline_tasks p
+        LEFT JOIN projects pr ON pr.id = p.project_id AND pr.owner_user_id = p.owner_user_id
+        LEFT JOIN viral_videos catalog ON catalog.platform = p.platform
+            AND catalog.video_id = p.video_id AND catalog.deleted_at IS NULL
+        WHERE p.owner_user_id = %s
+          AND p.updated_at >= %s
+          AND (
+              p.status IN ('DELIVERED', 'DELIVERED_PARTIAL', 'FAILED', 'AWAIT_CONFIRM')
+              OR (p.status = 'ANALYZING'
+                  AND jsonb_typeof(p.stage_detail -> 'storyboardReview') = 'object')
+              OR (p.status = 'FIRST_FRAMING'
+                  AND jsonb_typeof(p.stage_detail #> '{firstFrame,review}') = 'object')
+          )
+        ORDER BY p.updated_at DESC, p.id DESC
+        LIMIT %s
+        """,
+        (user_id, cutoff, _SOURCE_LIMIT),
+    ).fetchall()
+
+    messages: list[_Message] = []
+    for row in rows:
+        pid = str(row["id"])
+        status = str(row["status"])
+        detail = row["stage_detail"] if isinstance(row["stage_detail"], dict) else {}
+        display_title = str(row["title"] or "一键复刻")
+        awaiting = pipeline_awaiting_action(status, detail)
+        if awaiting == "first_frame_choice":
+            ff = detail.get("firstFrame")
+            review = ff.get("review") if isinstance(ff, dict) else None
+            since = review.get("reviewSince") if isinstance(review, dict) else None
+            occurred_at = _as_datetime(since or row["updated_at"])
+            messages.append(
+                _Message(
+                    key=f"replica:{pid}:first_frame_choice",
+                    category="task",
+                    kind="replica_pipeline",
+                    title="一键复刻待选择首帧",
+                    summary=f"{display_title} · 请在任务中心选定首帧或前往原项目调整",
+                    tone="warning",
+                    status_label="待处理",
+                    occurred_at=occurred_at,
+                    action=StudioMessageAction(
+                        kind="task",
+                        label="去选择首帧",
+                        task_kind="replica_pipeline",
+                        task_id=pid,
+                    ),
+                )
+            )
+            continue
+        if awaiting == "storyboard_review":
+            sb = detail.get("storyboardReview")
+            since = sb.get("storyboardReviewSince") if isinstance(sb, dict) else None
+            occurred_at = _as_datetime(since or row["updated_at"])
+            messages.append(
+                _Message(
+                    key=f"replica:{pid}:storyboard_review",
+                    category="task",
+                    kind="replica_pipeline",
+                    title="一键复刻待确认分镜",
+                    summary=f"{display_title} · 分镜信息需复核，确认后自动继续",
+                    tone="warning",
+                    status_label="待处理",
+                    occurred_at=occurred_at,
+                    action=StudioMessageAction(
+                        kind="task",
+                        label="去确认分镜",
+                        task_kind="replica_pipeline",
+                        task_id=pid,
+                    ),
+                )
+            )
+            continue
+        if awaiting == "confirm_quote":
+            messages.append(
+                _Message(
+                    key=f"replica:{pid}:confirm_quote",
+                    category="task",
+                    kind="replica_pipeline",
+                    title="一键复刻待确认费用",
+                    summary=f"{display_title} · 请确认生成费用后开始出片",
+                    tone="warning",
+                    status_label="待处理",
+                    occurred_at=_as_datetime(row["updated_at"]),
+                    action=StudioMessageAction(
+                        kind="task",
+                        label="去确认费用",
+                        task_kind="replica_pipeline",
+                        task_id=pid,
+                    ),
+                )
+            )
+            continue
+        if status == "DELIVERED":
+            headline, tone, label, summary = (
+                "一键复刻完成",
+                "success",
+                "已交付",
+                f"{display_title} · 成片已交付，可在任务中心查看下载",
+            )
+        elif status == "DELIVERED_PARTIAL":
+            headline, tone, label, summary = (
+                "一键复刻部分完成",
+                "warning",
+                "部分交付",
+                f"{display_title} · 已有部分成片交付，可查看详情",
+            )
+        elif status == "FAILED":
+            failure_msg = detail.get("failureMessage")
+            reason = str(failure_msg).strip()[:80] if isinstance(failure_msg, str) else "请查看详情"
+            headline, tone, label, summary = (
+                "一键复刻失败",
+                "error",
+                "待处理",
+                f"{display_title} · {reason}",
+            )
+        else:
+            continue
+        messages.append(
+            _Message(
+                key=f"replica:{pid}:{status.lower()}",
+                category="task",
+                kind="replica_pipeline",
+                title=headline,
+                summary=summary,
+                tone=tone,
+                status_label=label,
+                occurred_at=_as_datetime(row["finished_at"] or row["updated_at"]),
+                action=StudioMessageAction(
+                    kind="task",
+                    label="查看任务",
+                    task_kind="replica_pipeline",
+                    task_id=pid,
+                ),
+            )
+        )
+    return messages
+
+
 # ---------------------------------------------------------------------------
 # 账单通知
 # ---------------------------------------------------------------------------
@@ -447,6 +594,9 @@ def _billing_rows(
             WHERE wt.user_id = %s
               AND wt.type IN ('CHARGE', 'SETTLE', 'RELEASE', 'REFUND', 'CONVERSION')
               AND wt.created_at >= %s
+              AND EXISTS (
+                  SELECT 1 FROM users u WHERE u.id = wt.user_id AND u.parent_user_id IS NULL
+              )
             ORDER BY {order_by}
             FETCH FIRST %s ROWS {limit_mode}
         )
@@ -798,14 +948,6 @@ def _security_messages(conn: BusinessConnection, user_id: str) -> list[_Message]
 # ---------------------------------------------------------------------------
 
 
-def _account_scope(conn: BusinessConnection, user_id: str) -> str | None:
-    """返回母账号 id：子账号（parent_user_id 非空）看到的是母账号钱包。"""
-    row = conn.execute("SELECT parent_user_id FROM users WHERE id = %s", (user_id,)).fetchone()
-    if row is None or row["parent_user_id"] is None:
-        return None
-    return str(row["parent_user_id"])
-
-
 def collect_messages(
     conn: BusinessConnection,
     *,
@@ -819,12 +961,13 @@ def collect_messages(
     messages: list[_Message] = []
     messages.extend(_generation_messages(conn, actor.id))
     messages.extend(_oral_messages(conn, actor.id))
+    messages.extend(_replica_pipeline_messages(conn, actor.id))
     messages.extend(_announcement_messages(conn, actor.id))
     if not auditor:
         messages.extend(_security_messages(conn, actor.id))
-        wallet_owner = _account_scope(conn, actor.id)
-        # 子账号共用母钱包但无权充值：账务消息只发给母账号。
-        if wallet_owner is None and preferences.billing_style != "off":
+        # 子账号共用母钱包但无权充值：账务消息只发给母账号
+        # （_billing_rows 已按 parent_user_id IS NULL 过滤）。
+        if preferences.billing_style != "off":
             billing = _billing_rows(
                 conn, actor.id, complete_days=preferences.billing_style == "daily"
             )

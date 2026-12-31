@@ -1,7 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
-import { attachCustomerTaskReferences } from "./customerTaskReferences";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  attachCustomerTaskReferences,
+  clearCustomerTaskReferenceCache,
+} from "./customerTaskReferences";
 
 describe("客户失败任务编号", () => {
+  beforeEach(() => {
+    clearCustomerTaskReferenceCache();
+  });
+
   it.each([
     ["/api/generation-batches/batch", "VIDEO", "error_message_redacted"],
     ["/api/first-frame-tasks/frame", "FIRST_FRAME_IMAGE", "error_message"],
@@ -25,7 +32,7 @@ describe("客户失败任务编号", () => {
     );
     expect(result[field]).not.toContain("synthetic-task-id");
   });
-  it("列表仅处理失败任务，同一响应去重，不跨会话缓存", async () => {
+  it("列表仅处理失败任务，同会话复用缓存，清理后重新查询", async () => {
     const read = vi.fn().mockResolvedValue({ short_ref: "12AB34CD" });
     const payload = {
       items: [
@@ -54,6 +61,14 @@ describe("客户失败任务编号", () => {
     );
     expect(read).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(result)).toContain("错误编号：12AB34CD");
+    await attachCustomerTaskReferences(
+      "/api/generation-batches",
+      payload,
+      read,
+      String,
+    );
+    expect(read).toHaveBeenCalledTimes(1);
+    clearCustomerTaskReferenceCache();
     await attachCustomerTaskReferences(
       "/api/generation-batches",
       payload,
@@ -100,6 +115,29 @@ describe("客户失败任务编号", () => {
     );
     expect(read).not.toHaveBeenCalled();
     expect(result).toEqual({ id: "rplc-2", status: "DELIVERED" });
+  });
+  it("编排任务携带有效内联 shortRef 时不再请求编号接口", async () => {
+    const read = vi.fn();
+    const result = (await attachCustomerTaskReferences(
+      "/api/viral/replica-pipelines",
+      {
+        items: [
+          {
+            id: "rplc-inline",
+            status: "FAILED",
+            shortRef: "CAFE1234",
+            failure: { code: "FIRST_FRAME_FAILED", message: "首帧生成失败" },
+          },
+        ],
+      },
+      read,
+      (message, fallback) =>
+        typeof message === "string" && message ? message : fallback,
+    )) as { items: { failure: { message: string } }[] };
+    expect(read).not.toHaveBeenCalled();
+    expect(result.items[0].failure.message).toBe(
+      "首帧生成失败 错误编号：CAFE1234",
+    );
   });
 });
 

@@ -1776,6 +1776,11 @@ export interface AdminReplicaPipelineItem {
   title: string;
   status: string;
   stage: string;
+  awaitingAction?:
+    | "storyboard_review"
+    | "first_frame_choice"
+    | "confirm_quote"
+    | null;
   ownerUserId: string;
   ownerUsername: string | null;
   ownerDisplayName: string | null;
@@ -1809,6 +1814,18 @@ export async function listAdminReplicaPipelines(
       offset: options?.offset ?? 0,
     }),
     "读取复刻任务失败",
+  );
+}
+
+export async function forceCancelAdminReplicaPipeline(
+  pipelineId: string,
+  reason = "admin_force_cancel",
+): Promise<{ id: string; status: string; previousStatus: string }> {
+  return adminWrite(
+    `/api/control/replica-pipelines/${encodeURIComponent(pipelineId)}/force-cancel`,
+    {},
+    reason,
+    "强制终止复刻任务失败",
   );
 }
 

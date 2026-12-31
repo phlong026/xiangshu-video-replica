@@ -317,7 +317,7 @@ describe("最终提示词后置", () => {
         initialSnapshot={snapshot}
         initialText="草稿中继续编辑的正文"
         sourceDuration={8}
-        sourceFrameTimestamp={1.2}
+        sourceFrameTimestamp={1.6}
         onPrepared={onPrepared}
       />,
     );
@@ -349,7 +349,7 @@ describe("最终提示词后置", () => {
         initialSnapshot={snapshot}
         initialText="草稿中继续编辑的正文"
         sourceDuration={8}
-        sourceFrameTimestamp={1.2}
+        sourceFrameTimestamp={1.6}
         onPrepared={onPrepared}
       />,
     );
@@ -382,7 +382,7 @@ describe("最终提示词后置", () => {
           initialSnapshot={snapshot}
           initialText="草稿正文"
           sourceDuration={8}
-          sourceFrameTimestamp={1.2}
+          sourceFrameTimestamp={1.6}
           onPrepared={onPrepared}
         />,
       );
@@ -433,10 +433,10 @@ describe("最终提示词后置", () => {
   );
 
   it.each([
-    { sourceFrameTimestamp: 1.2, historyOutcome: "failure" },
+    { sourceFrameTimestamp: 1.6, historyOutcome: "failure" },
     { sourceFrameTimestamp: -1, historyOutcome: "failure" },
-    { sourceFrameTimestamp: 1.2, historyOutcome: "late-before-edit" },
-    { sourceFrameTimestamp: 1.2, historyOutcome: "late-after-edit" },
+    { sourceFrameTimestamp: 1.6, historyOutcome: "late-before-edit" },
+    { sourceFrameTimestamp: 1.6, historyOutcome: "late-after-edit" },
   ])(
     "已保存终稿在时间戳 $sourceFrameTimestamp 重挂，历史 $historyOutcome 不覆盖选择",
     async ({ sourceFrameTimestamp, historyOutcome }) => {
@@ -595,7 +595,7 @@ describe("最终提示词后置", () => {
       input,
       value: "云端正文",
       sourceDuration: 8,
-      sourceFrameTimestamp: 1.2,
+      sourceFrameTimestamp: 1.6,
       onPrepared,
       onChange: vi.fn(),
     };
@@ -764,7 +764,7 @@ describe("最终提示词后置", () => {
     expect(screen.queryByLabelText("开场衔接")).toBeNull();
 
     view.rerender(
-      <FinalHarness sourceDuration={4} sourceFrameTimestamp={1.2} />,
+      <FinalHarness sourceDuration={4} sourceFrameTimestamp={1.6} />,
     );
     expect(screen.queryByLabelText(/压缩/)).toBeNull();
     expect(screen.getByLabelText("开场衔接")).toBeInTheDocument();
@@ -784,7 +784,7 @@ describe("最终提示词后置", () => {
   // 后段画面的开场衔接由服务端强制要求，给空框等于让用户从零写一句话才能合成；
   // 默认值必须「填好但不锁死」：用户改了就不再覆盖，切回开场画面要能撤回默认值。
   it("后段画面默认填入开场衔接，用户改写后不再覆盖", () => {
-    const view = render(<FinalHarness sourceFrameTimestamp={1.2} />);
+    const view = render(<FinalHarness sourceFrameTimestamp={1.6} />);
     expect(screen.getByLabelText("开场衔接")).toHaveValue(
       DEFAULT_OPENING_ACTION,
     );
@@ -811,12 +811,12 @@ describe("最终提示词后置", () => {
     expect(screen.getByLabelText("开场衔接（可选）")).toHaveValue("");
   });
 
-  // 开场容差放宽到 1 秒，与服务端一致：0.5 秒的画面仍算开场，不要求开场衔接。
-  it("开场 1 秒内的画面不要求开场衔接", () => {
+  // 开场容差放宽到 1.5 秒，与服务端一致：0.5 秒的画面仍算开场，不要求开场衔接。
+  it("开场 1.5 秒内的画面不要求开场衔接", () => {
     const view = render(<FinalHarness sourceFrameTimestamp={0.5} />);
     expect(screen.getByLabelText("开场衔接（可选）")).toHaveValue("");
 
-    view.rerender(<FinalHarness sourceFrameTimestamp={1.2} />);
+    view.rerender(<FinalHarness sourceFrameTimestamp={1.6} />);
     expect(screen.getByLabelText("开场衔接")).toHaveValue(
       DEFAULT_OPENING_ACTION,
     );
@@ -826,7 +826,8 @@ describe("最终提示词后置", () => {
     [0, true],
     [0.5, true],
     [1, true],
-    [1.2, false],
+    [1.5, true],
+    [1.6, false],
     [-1, false],
     [undefined, false],
   ])("开场帧判定：%s 秒 → %s", (timestamp, expected) => {

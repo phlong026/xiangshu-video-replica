@@ -368,6 +368,16 @@ def _frame_parameters(payload: dict[str, Any]) -> dict[str, Any]:
     for key in ("aspect_ratio", "shot_card_version_id", "pipeline_id"):
         if payload.get(key) is not None:
             params[key] = payload[key]
+    raw_issues = payload.get("quality_issue_codes")
+    if isinstance(raw_issues, list) and raw_issues:
+        normalized_issues = list(
+            dict.fromkeys(str(item) for item in raw_issues if isinstance(item, str) and item)
+        )
+        if normalized_issues:
+            params["quality_issue_codes"] = normalized_issues
+            raw_attempt = payload.get("quality_attempt")
+            attempt = raw_attempt if type(raw_attempt) is int else 2
+            params["quality_attempt"] = max(2, attempt)
     return params
 
 
@@ -415,6 +425,8 @@ def enqueue_first_frame_task(
     pricing_snapshot: dict[str, Any] | None = None,
     pipeline_id: str | None = None,
     compensated: bool = False,
+    quality_issue_codes: list[str] | None = None,
+    quality_attempt: int = 1,
 ) -> BusinessRow:
     # Authorization must precede the idempotent replay lookup. Otherwise an
     # unrelated user who guesses a project/key pair can observe another
@@ -449,6 +461,8 @@ def enqueue_first_frame_task(
             "shot_card_version_id": shot_card_version_id,
             "pipeline_id": pipeline_id,
             "compensated": compensated,
+            "quality_issue_codes": quality_issue_codes,
+            "quality_attempt": quality_attempt,
         }
     )
     replay = conn.execute(
@@ -493,6 +507,8 @@ def enqueue_first_frame_task(
         aspect_ratio=aspect_ratio,
         replace_scene=replace_scene,
         shot_card_version_id=shot_card_version_id,
+        quality_issue_codes=cast(list[str] | None, request_parameters.get("quality_issue_codes")),
+        quality_attempt=int(request_parameters.get("quality_attempt", 1)),
     )
     request_payload = _frame_request(request_parameters, plan)
     request_hash = canonical_request_hash(request_payload)
@@ -1072,6 +1088,7 @@ def prepare_first_frame_task(
     if not result.recoverable:
         require_stable_first_frame_inputs(conn, str(row["project_id"]))
     payload = json.loads(str(row["request_json"]))
+    frame_params = _frame_parameters(payload)
     actor = load_image_task_actor(conn, lease.created_by_user_id)
     try:
         plan = prepare_first_frame_generation(
@@ -1088,6 +1105,8 @@ def prepare_first_frame_task(
                 str | None, payload.get("character_reference_selection_id")
             ),
             shot_card_version_id=cast(str | None, payload.get("shot_card_version_id")),
+            quality_issue_codes=cast(list[str] | None, frame_params.get("quality_issue_codes")),
+            quality_attempt=int(frame_params.get("quality_attempt", 1)),
         )
     except HTTPException as exc:
         if exc.status_code == 409:
@@ -1097,7 +1116,7 @@ def prepare_first_frame_task(
                 "源画面或人物参考已变化，请重新提交首帧生成。",
             ) from exc
         raise
-    current_payload = _frame_request(_frame_parameters(payload), plan)
+    current_payload = _frame_request(frame_params, plan)
     if canonical_request_hash(current_payload) != str(row["request_hash"]):
         raise _task_error(
             409,

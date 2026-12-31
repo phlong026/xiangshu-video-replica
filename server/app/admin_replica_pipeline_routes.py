@@ -1,26 +1,31 @@
-"""管理端一键复刻编排任务视图（只读）。
+"""管理端一键复刻编排任务视图与应急处置接口。
 
-编排层此前只有客户侧接口（按本人归属过滤），管理端看不到全站的一键复刻
-任务：哪个任务卡在哪个阶段、哪天批量失败、失败集中在哪些阶段，只能翻
-worker 日志或直接查库。本模块把 ``replica_pipeline_tasks`` 以只读列表暴露
-给管理端（admin/auditor），支持按状态筛选与关键词检索，不含任何写入口。
+除只读列表外，提供受权限保护且写审计日志的 ``force-cancel`` 接口，
+用于终止卡死在非终态的任务并立即释放用户的在途复刻名额。
 """
 
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from app import replica_pipeline as rp
-from app.admin_auth_routes import AdminReader
+from app.admin_auth_routes import AdminReader, AdminWriter
+from app.admin_write_contract import write_admin_audit
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection, BusinessRow
 from app.replica_pipeline_routes import (
     _PIPELINE_SUMMARY_FROM,
     _pipeline_summary_select,
     _pipeline_title,
+    pipeline_awaiting_action,
 )
 
 router = APIRouter(prefix="/api/control", tags=["admin-replica-pipelines"])
+
+
+class AdminForceCancelRequest(BaseModel):
+    reason: str = Field(default="admin_force_cancel", min_length=1, max_length=200)
 
 
 def _iso(value: object) -> str | None:
@@ -55,11 +60,13 @@ def _admin_item(row: BusinessRow, owner: BusinessRow | None) -> dict[str, object
     title, _source_title = _pipeline_title(row, detail)
     failure_code = detail.get("failureCode")
     failure_message = detail.get("failureMessage")
+    status = str(row["status"])
     return {
         "id": str(row["id"]),
         "title": title,
-        "status": str(row["status"]),
+        "status": status,
         "stage": str(row["stage"]),
+        "awaitingAction": pipeline_awaiting_action(status, detail),
         "ownerUserId": str(row["owner_user_id"]),
         "ownerUsername": str(owner["username"]) if owner is not None else None,
         "ownerDisplayName": (
@@ -88,7 +95,7 @@ def list_admin_replica_pipelines(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, object]:
-    """全站一键复刻任务（管理端只读列表）：状态筛选 + 关键词检索 + 偏移分页。"""
+    """全站一键复刻任务（管理端列表）：状态筛选 + 关键词检索 + 偏移分页。"""
     del actor
     clauses = ["TRUE"]
     params: list[object] = []
@@ -134,3 +141,69 @@ def list_admin_replica_pipelines(
         "offset": offset,
         "statusCounts": counts,
     }
+
+
+@router.post("/replica-pipelines/{pipeline_id}/force-cancel")
+def force_cancel_admin_replica_pipeline(
+    pipeline_id: str,
+    actor: AdminWriter,
+    body: AdminForceCancelRequest | None = None,
+) -> dict[str, object]:
+    """强制终止非终态一键复刻任务，释放租约与客户在途名额，并写入管理员审计日志。"""
+    reason = (body.reason if body is not None else "admin_force_cancel").strip()
+    if not reason:
+        reason = "admin_force_cancel"
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        current = conn.execute(
+            "SELECT id, status, stage, owner_user_id FROM replica_pipeline_tasks "
+            "WHERE id = %s FOR UPDATE",
+            (pipeline_id,),
+        ).fetchone()
+        if current is None:
+            raise HTTPException(
+                404,
+                detail={"code": "REPLICA_PIPELINE_NOT_FOUND", "message": "编排任务不存在。"},
+            )
+        previous_status = str(current["status"])
+        if previous_status in rp.TERMINAL_STATUSES:
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "REPLICA_PIPELINE_ALREADY_TERMINAL",
+                    "message": "任务已处于终态，无需终止。",
+                },
+            )
+        conn.execute(
+            """
+            UPDATE replica_pipeline_tasks SET
+                status = %s,
+                locked_by = NULL,
+                locked_until = NULL,
+                finished_at = now(),
+                updated_at = now(),
+                next_poll_at = now(),
+                stage_detail = (COALESCE(stage_detail, '{}'::jsonb) - 'reviewWakePending')
+                    || jsonb_build_object(
+                        'revokedReason', 'admin_force_cancelled',
+                        'cancelledByAdminId', %s,
+                        'cancelReason', %s
+                    )
+            WHERE id = %s
+            """,
+            (rp.STATUS_CANCELLED, actor.user_id, reason, pipeline_id),
+        )
+        write_admin_audit(
+            raw,
+            actor_user_id=actor.user_id,
+            action="replica_pipeline.force_cancel",
+            entity_type="replica_pipeline",
+            entity_id=pipeline_id,
+            metadata={
+                "previous_status": previous_status,
+                "stage": str(current["stage"]),
+                "owner_user_id": str(current["owner_user_id"]),
+                "reason": reason,
+            },
+        )
+    return {"id": pipeline_id, "status": rp.STATUS_CANCELLED, "previousStatus": previous_status}

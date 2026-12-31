@@ -314,6 +314,17 @@ def _release_for_next_round(biz: BusinessConnection, pipeline_id: str) -> None:
     )
 
 
+def _wake_for_next_round(biz: BusinessConnection, pipeline_id: str) -> None:
+    """模拟用户完成分镜保存/首帧确认后的唤醒信号（reviewWakePending=true）。"""
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET locked_by = NULL, locked_until = NULL, "
+        "next_poll_at = now(), "
+        "stage_detail = COALESCE(stage_detail, '{}'::jsonb) "
+        "|| '{\"reviewWakePending\": true}'::jsonb WHERE id = %s",
+        (pipeline_id,),
+    )
+
+
 def _acquire(biz: BusinessConnection, *, slot: str) -> rp.ReplicaPipelineLease:
     lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
     assert lease is not None and lease.id == f"rplc-stg-{slot}"
@@ -1111,7 +1122,7 @@ def test_analysis_conflict_keeps_results_and_uses_corrected_latest_card(
         "VALUES('review-card-2',%s,'shot_card',2,%s)",
         (f"p-{slot}", json.dumps(payload)),
     )
-    _release_for_next_round(biz, pipeline_id)
+    _wake_for_next_round(biz, pipeline_id)
     assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "advanced"
     row = biz.execute("SELECT * FROM replica_pipeline_tasks WHERE id=%s", (pipeline_id,)).fetchone()
     assert row is not None and row["status"] == rp.STATUS_SCRIPT_VERSIONING
@@ -1770,9 +1781,9 @@ def test_first_framing_extracts_later_frames_when_the_opening_has_no_usable_fram
         "candidates": [
             _blurred_candidate("still-blurred", 0.3),
             _clear_candidate("later", 0.45),
-            # 补抽的画面同样要落在第一镜头内、不晚于 1 秒。给它们最高的清晰度：
+            # 补抽的画面同样要落在第一镜头内、不晚于 1.5 秒。给它们最高的清晰度：
             # 排序按清晰度优先，没被排除的话胜出的会是它们而不是 0.45 秒这一帧。
-            _clear_candidate("past-the-tolerance", 1.2, clarity=0.99),
+            _clear_candidate("past-the-tolerance", 1.6, clarity=0.99),
             _clear_candidate("past-the-shot", 9.0, clarity=0.99),
         ],
     }
@@ -1814,7 +1825,7 @@ def test_first_framing_skips_later_frames_when_the_first_shot_is_too_short(
 def test_first_framing_explains_when_no_later_frame_shows_a_clear_person(
     biz: BusinessConnection, _stub_domains: dict[str, Any]
 ) -> None:
-    """开场 0.25 秒内和补抽的 0.3–0.9 秒都没有清晰且有人的画面时才停下。"""
+    """开场 0.25 秒内和补抽的 0.3–1.45 秒都没有清晰且有人的画面时才停下。"""
     biz.execute("DELETE FROM replica_pipeline_tasks")
     slot = "ff-no-clear-person"
     pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
@@ -1843,7 +1854,7 @@ def test_first_framing_explains_when_no_later_frame_shows_a_clear_person(
 
     assert result.kind == "failed"
     assert result.failure_code == "FIRST_FRAME_ALIGNMENT_REQUIRED"
-    assert "1 秒" in result.failure_message
+    assert "1.5 秒" in result.failure_message
     assert "清晰" in result.failure_message and "有人" in result.failure_message
     assert "source_confirm_kwargs" not in _stub_domains
     assert "first_frame_enqueue_kwargs" not in _stub_domains
@@ -2089,7 +2100,7 @@ def test_authorized_storyboard_conflict_waits_for_customer_fix(
         (f"{slot}-shot-2", f"p-{slot}", json.dumps(fixed_payload)),
     )
     _stub_domains["version_payload"][f"{slot}-shot-2"] = fixed_payload
-    _release_for_next_round(biz, pipeline_id)
+    _wake_for_next_round(biz, pipeline_id)
 
     assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "advanced"
 
@@ -2117,7 +2128,7 @@ def test_authorized_storyboard_review_wait_is_bounded(
         "'{storyboardReview,storyboardReviewSince}', to_jsonb(%s::text)) WHERE id = %s",
         (stale.isoformat(), pipeline_id),
     )
-    _release_for_next_round(biz, pipeline_id)
+    _wake_for_next_round(biz, pipeline_id)
 
     assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "failed"
 
@@ -2312,10 +2323,9 @@ def test_first_framing_without_quality_requires_human_selection(
     detail = row["stage_detail"] if isinstance(row["stage_detail"], dict) else {}
     first_frame = detail.get("firstFrame", {})
     assert first_frame.get("qualityAvailable") is False
-    assert first_frame["review"] == {
-        "candidatesVersionId": "ffc-1",
-        "assetIds": ["first", "second"],
-    }
+    assert first_frame["review"]["candidatesVersionId"] == "ffc-1"
+    assert first_frame["review"]["assetIds"] == ["first", "second"]
+    assert isinstance(first_frame["review"].get("reviewSince"), str)
     monkeypatch.setattr(
         stages,
         "latest_version",
@@ -2330,7 +2340,7 @@ def test_first_framing_without_quality_requires_human_selection(
             ),
         },
     )
-    _release_for_next_round(biz, pipeline_id)
+    _wake_for_next_round(biz, pipeline_id)
     assert stages.run_pipeline_stage(biz, _acquire(biz, slot="ff4")).kind == "advanced"
     assert "first_frame_confirm_kwargs" not in _stub_domains
 
@@ -2438,10 +2448,16 @@ def test_authorized_first_frame_regenerates_for_free_then_asks_human_to_choose(
     first_frame = row["stage_detail"]["firstFrame"]
     assert first_frame["paidCandidateTasks"] == 3
     assert first_frame["freeCandidateTasks"] == 3
-    assert first_frame["review"] == {
-        "candidatesVersionId": "ffc-6",
-        "assetIds": ["paid-1", "paid-2", "paid-3", "free-1", "free-2", "free-3"],
-    }
+    assert first_frame["review"]["candidatesVersionId"] == "ffc-6"
+    assert first_frame["review"]["assetIds"] == [
+        "paid-1",
+        "paid-2",
+        "paid-3",
+        "free-1",
+        "free-2",
+        "free-3",
+    ]
+    assert isinstance(first_frame["review"].get("reviewSince"), str)
     assert "first_frame_confirm_kwargs" not in _stub_domains
 
     monkeypatch.setattr(
@@ -2461,6 +2477,7 @@ def test_authorized_first_frame_regenerates_for_free_then_asks_human_to_choose(
             ),
         },
     )
+    _wake_for_next_round(biz, pipeline_id)
     assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "advanced"
     assert "first_frame_confirm_kwargs" not in _stub_domains
     row = biz.execute(
@@ -2553,10 +2570,9 @@ def test_authorized_first_frame_free_regeneration_failure_falls_back_to_human(
     row = biz.execute(
         "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
     ).fetchone()
-    assert row["stage_detail"]["firstFrame"]["review"] == {
-        "candidatesVersionId": "ffc-3",
-        "assetIds": ["paid-1", "paid-2", "paid-3"],
-    }
+    assert row["stage_detail"]["firstFrame"]["review"]["candidatesVersionId"] == "ffc-3"
+    assert row["stage_detail"]["firstFrame"]["review"]["assetIds"] == ["paid-1", "paid-2", "paid-3"]
+    assert isinstance(row["stage_detail"]["firstFrame"]["review"].get("reviewSince"), str)
 
 
 def _authorized_waiting_for_first_frame_choice(
@@ -2607,6 +2623,7 @@ def test_authorized_first_frame_adopts_confirmation_made_in_original_project(
     selection = _human_first_frame_selection(slot, asset_id="manual-9", version_id="ffc-manual")
     monkeypatch.setattr(stages, "latest_version", lambda *_args: selection)
 
+    _wake_for_next_round(biz, pipeline_id)
     result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
 
     assert result.kind == "advanced"
@@ -2647,6 +2664,7 @@ def test_new_pipeline_only_adopts_manual_frames_of_the_authorized_scene(
             {"character_version_id": version, "candidates": [{"asset_id": "manual"}]}
         ),
     }
+    _wake_for_next_round(biz, pipeline_id)
     result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
     row = biz.execute(
         "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id=%s", (pipeline_id,)
@@ -2673,6 +2691,7 @@ def test_authorized_scene_change_before_paid_video_returns_to_review(
     slot = f"scene-change-{change_at}"
     pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
     _candidate_succeeded(_stub_domains, 1, [{"asset_id": "auto-1", "quality": {"passed": True}}])
+    _wake_for_next_round(biz, pipeline_id)
     assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "advanced"
     _release_for_next_round(biz, pipeline_id)
     biz.execute(
@@ -2692,6 +2711,7 @@ def test_authorized_scene_change_before_paid_video_returns_to_review(
     monkeypatch.setattr(
         stages, "auto_confirm_authorized_pipeline", lambda *a, **kw: pytest.fail("不应创建成片批次")
     )
+    _wake_for_next_round(biz, pipeline_id)
     assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "advanced"
     row = biz.execute(
         "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id=%s", (pipeline_id,)
@@ -2713,6 +2733,7 @@ def test_authorized_first_frame_ignores_confirmation_that_is_no_longer_valid(
     monkeypatch.setattr(stages, "latest_version", lambda *_args: selection)
     _stub_domains["invalid_first_frame_assets"] = {"manual-9"}
 
+    _wake_for_next_round(biz, pipeline_id)
     result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
 
     assert result.kind == "waiting"
@@ -2731,7 +2752,7 @@ def test_authorized_first_frame_ignores_automatic_selection_as_human_choice(
 ) -> None:
     """自动选定不是人工确认：不能冒充客户的选择把流水线推过人工选图这一步。"""
     slot = "ff-adopt-auto"
-    _authorized_waiting_for_first_frame_choice(biz, _stub_domains, slot=slot)
+    pipeline_id = _authorized_waiting_for_first_frame_choice(biz, _stub_domains, slot=slot)
     selection = _human_first_frame_selection(slot, asset_id="paid-1", version_id="ffc-6")
     selection["payload_json"] = json.dumps(
         {
@@ -2742,6 +2763,7 @@ def test_authorized_first_frame_ignores_automatic_selection_as_human_choice(
     )
     monkeypatch.setattr(stages, "latest_version", lambda *_args: selection)
 
+    _wake_for_next_round(biz, pipeline_id)
     assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
 
 
@@ -2758,6 +2780,7 @@ def test_authorized_review_follows_the_newest_valid_candidates(
         ),
     }
 
+    _wake_for_next_round(biz, pipeline_id)
     assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
 
     row = biz.execute(
@@ -2777,6 +2800,7 @@ def test_authorized_review_flags_changed_inputs_when_no_candidate_is_valid(
     pipeline_id = _authorized_waiting_for_first_frame_choice(biz, _stub_domains, slot=slot)
     _stub_domains["current_first_frame_candidates"] = None
 
+    _wake_for_next_round(biz, pipeline_id)
     assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
 
     row = biz.execute(
@@ -2799,6 +2823,7 @@ def test_authorized_auto_choice_that_went_stale_waits_for_a_human_choice(
     _candidate_succeeded(_stub_domains, 1, [{"asset_id": "auto-1", "quality": {"passed": True}}])
     _stub_domains["invalid_first_frame_assets"] = {"auto-1"}
 
+    _wake_for_next_round(biz, pipeline_id)
     result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
 
     assert result.kind == "waiting"
@@ -2814,6 +2839,7 @@ def test_authorized_auto_choice_that_went_stale_waits_for_a_human_choice(
     assert _stub_domains["confirmed_checks"] == 1
 
     _release_for_next_round(biz, pipeline_id)
+    _wake_for_next_round(biz, pipeline_id)
     result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
 
     assert result.kind == "waiting"
@@ -3039,10 +3065,9 @@ def test_authorized_uncertain_first_frame_with_candidates_falls_back_to_human(
     ).fetchone()
     assert row["status"] == rp.STATUS_FIRST_FRAMING
     first_frame = row["stage_detail"]["firstFrame"]
-    assert first_frame["review"] == {
-        "candidatesVersionId": "ffc-3",
-        "assetIds": ["paid-1", "paid-2", "paid-3"],
-    }
+    assert first_frame["review"]["candidatesVersionId"] == "ffc-3"
+    assert first_frame["review"]["assetIds"] == ["paid-1", "paid-2", "paid-3"]
+    assert isinstance(first_frame["review"].get("reviewSince"), str)
     assert "uncertainSince" not in first_frame
 
 
@@ -3670,8 +3695,41 @@ def test_authorized_paid_first_frame_failure_never_starts_a_new_billable_round(
             },
         )
     }
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot="ff-no-paid-retry")) == "waiting"
+    retry1_key = _stub_domains["first_frame_enqueue_kwargs"]["idempotency_key"]
+    assert retry1_key == rp.stage_operation_key(
+        pipeline_id, f"{rp.STAGE_FIRST_FRAME}:candidates:2:r1", 0
+    )
+    row = biz.execute(
+        "SELECT first_frame_task_id, stage_detail FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None
+    assert row["stage_detail"]["firstFrame"]["paidCandidateTasks"] == 3
+    assert row["stage_detail"]["firstFrame"]["providerRetryCount"] == 1
+    _stub_domains["sub_status"][("first_frame_tasks", str(row["first_frame_task_id"]))] = (
+        "FAILED",
+        {"error_code": "IMAGE_PROVIDER_TIMEOUT", "error_message_redacted": "超时", "retryable": 1},
+    )
+    _release_for_next_round(biz, pipeline_id)
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot="ff-no-paid-retry")) == "waiting"
+    retry2_key = _stub_domains["first_frame_enqueue_kwargs"]["idempotency_key"]
+    assert retry2_key == rp.stage_operation_key(
+        pipeline_id, f"{rp.STAGE_FIRST_FRAME}:candidates:2:r2", 0
+    )
+    row = biz.execute(
+        "SELECT first_frame_task_id, stage_detail FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None
+    assert row["stage_detail"]["firstFrame"]["paidCandidateTasks"] == 3
+    assert row["stage_detail"]["firstFrame"]["providerRetryCount"] == 2
+    _stub_domains["sub_status"][("first_frame_tasks", str(row["first_frame_task_id"]))] = (
+        "FAILED",
+        {"error_code": "IMAGE_PROVIDER_TIMEOUT", "error_message_redacted": "超时", "retryable": 1},
+    )
+    _release_for_next_round(biz, pipeline_id)
     assert stages.drive_pipeline_once(biz, _acquire(biz, slot="ff-no-paid-retry")) == "failed"
-    assert "first_frame_enqueue_kwargs" not in _stub_domains
     row = biz.execute(
         "SELECT status, stage_retry_no, first_frame_task_id, stage_detail "
         "FROM replica_pipeline_tasks WHERE id = %s",
@@ -3936,3 +3994,76 @@ def test_expired_pipeline_drains_without_new_work_or_losing_reason(
     ).fetchone()
     assert row is not None and row["status"] == rp.STATUS_FAILED
     assert row["stage_detail"] == original_detail and row["finished_at"] is not None
+
+
+def test_human_review_sleeps_until_woken_and_expires(biz: BusinessConnection) -> None:
+    from app.replica_pipeline_confirm import expire_pipelines
+
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    slot = "review-sleep-expire"
+    pipeline_id = _seed_pipeline(
+        biz,
+        status=rp.STATUS_FIRST_FRAMING,
+        slot=slot,
+        stage_detail={
+            "totalAuthorization": _total_authorization(f"rplc-stg-{slot}", f"u-{slot}", duration=8),
+            "firstFrame": {
+                "review": {
+                    "candidatesVersionId": "ffc-1",
+                    "assetIds": ["a1"],
+                }
+            },
+        },
+    )
+    assert rp.acquire_replica_pipeline(biz, worker_id="w1") is None
+
+    # First expire call backfills missing reviewSince without terminating yet.
+    assert expire_pipelines(biz) == 0
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_FIRST_FRAMING
+    assert row["stage_detail"]["firstFrame"]["review"]["reviewSince"]
+
+    # Explicit wake makes acquire return the row and clears reviewWakePending on sleep.
+    assert rp.wake_first_frame_review(biz, project_id=f"p-{slot}") == 1
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and lease.id == pipeline_id
+    rp.release_lease(biz, lease)
+
+    # Backdating reviewSince past HUMAN_REVIEW_WAIT_SECONDS terminates to FAILED.
+    stale = (datetime.now(UTC) - timedelta(seconds=rp.HUMAN_REVIEW_WAIT_SECONDS + 120)).isoformat()
+    biz.execute(
+        "UPDATE replica_pipeline_tasks "
+        "SET stage_detail = jsonb_set(stage_detail, "
+        "'{firstFrame,review,reviewSince}', to_jsonb(%s::text)) WHERE id = %s",
+        (stale, pipeline_id),
+    )
+    assert expire_pipelines(biz) == 1
+    row = biz.execute(
+        "SELECT status, stage_detail, finished_at FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_FAILED
+    assert row["finished_at"] is not None
+    assert row["stage_detail"]["failureCode"] == "FIRST_FRAME_REVIEW_TIMEOUT"
+
+
+def test_set_next_poll_exponential_backoff_progresses_to_cap(biz: BusinessConnection) -> None:
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    slot = "poll-backoff"
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_IMPORTING, slot=slot)
+    expected_delays = [30, 60, 120, 240, 300, 300]
+    for idx, expected in enumerate(expected_delays, start=1):
+        _release_for_next_round(biz, pipeline_id)
+        lease = _acquire(biz, slot=slot)
+        rp.set_next_poll(biz, lease)
+        row = biz.execute(
+            "SELECT EXTRACT(EPOCH FROM (next_poll_at - clock_timestamp())) AS delta, "
+            "stage_detail FROM replica_pipeline_tasks WHERE id = %s",
+            (pipeline_id,),
+        ).fetchone()
+        assert row is not None
+        assert row["stage_detail"]["pollWaitCount"] == idx
+        assert expected - 5 <= float(row["delta"]) <= expected + 5

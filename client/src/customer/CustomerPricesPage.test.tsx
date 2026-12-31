@@ -50,6 +50,7 @@ test("loads server prices and retries failures without showing a fake price", as
   await waitFor(() =>
     expect(screen.getByText("7 积分 / 秒")).toBeInTheDocument(),
   );
+  expect(screen.getByText("¥0.07 / 秒")).toBeInTheDocument();
   expect(screen.getByText("1 元 = 100 积分")).toBeInTheDocument();
 });
 

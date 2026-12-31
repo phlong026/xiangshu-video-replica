@@ -704,6 +704,16 @@ function ReplicaPipelineControl({
   >(null);
   const [characterId, setCharacterId] = useState("");
   const [editDefaultsOnly, setEditDefaultsOnly] = useState(false);
+  const [pendingTotalQuote, setPendingTotalQuote] = useState<{
+    scene: ReplicaPipelineCharacter;
+    total: Awaited<ReturnType<typeof quoteReplicaTotal>>;
+    scope: string;
+    attemptKey: string;
+  } | null>(null);
+  const [pendingRegenerateQuote, setPendingRegenerateQuote] = useState<{
+    estimatedCredits?: number;
+    price: Awaited<ReturnType<typeof getRegenerationQuote>>;
+  } | null>(null);
   const [defaultCharacter, setDefaultCharacter] = useState<{
     accountId: string;
     character?: ReplicaPipelineCharacter;
@@ -821,8 +831,9 @@ function ReplicaPipelineControl({
   }, [sourcePlatform, sourceId, recoveryAttempt]);
 
   useEffect(() => {
-    // 操作期间停下轮询，清理函数会丢弃操作前发出、操作后才抵达的旧响应。
-    if (!pipelineId || busy || terminal) return;
+    // 操作与确认弹窗期间停下轮询，避免旧响应或瞬断在用户点击确认前锁死按钮。
+    if (!pipelineId || busy || pendingRegenerateQuote !== null || terminal)
+      return;
     let cancelled = false;
     let timer: number | undefined;
     const tick = async () => {
@@ -873,7 +884,7 @@ function ReplicaPipelineControl({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [pipelineId, quote, user.id, busy, terminal]);
+  }, [pipelineId, quote, user.id, busy, pendingRegenerateQuote, terminal]);
 
   // 报价 300 秒有效期：倒计时用于置灰确认。
   useEffect(() => {
@@ -947,17 +958,41 @@ function ReplicaPipelineControl({
       ) {
         throw new Error("复刻总报价数据不完整，请重试。");
       }
-      const acknowledged = window.confirm(
-        `复刻总报价（最高 ${total.totalCredits} 积分）\n` +
-          `人物场景形象：${replicaSceneLabel(scene)}\n` +
-          `拆解 ${total.analysisCredits}，首帧 ${total.firstFrameCredits}（${total.firstFrameQuantity} 张），` +
-          `成片 ${total.generationCredits}，时长 ${total.durationSeconds} 秒。\n` +
-          "确认后将按本报价发起任务，重试不会自动换价。是否确认？",
-      );
-      if (!acknowledged) {
-        clearViralImportIdempotencyKey(user.id, scope, attemptKey);
-        return;
+      setPendingTotalQuote({ scene, total, scope, attemptKey });
+    } catch (cause) {
+      if (mounted.current) {
+        notify(customerVisibleErrorMessage(cause, "全自动复刻发起失败"));
+        // 响应丢失时，服务端可能已受理；先恢复任务，再开放下一次发起。
+        if (submissionStarted) {
+          setRecoveryAttempt((attempt) => attempt + 1);
+        }
       }
+    } finally {
+      startRef.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  };
+
+  const cancelTotalQuote = () => {
+    if (!pendingTotalQuote) return;
+    clearViralImportIdempotencyKey(
+      user.id,
+      pendingTotalQuote.scope,
+      pendingTotalQuote.attemptKey,
+    );
+    setPendingTotalQuote(null);
+  };
+
+  const confirmTotalQuote = async () => {
+    if (!pendingTotalQuote || !sourcePlatform || !sourceId || startRef.current)
+      return;
+    const { scene, total, scope, attemptKey } = pendingTotalQuote;
+    const { characterVersionId } = scene;
+    setPendingTotalQuote(null);
+    let submissionStarted = false;
+    startRef.current = true;
+    setBusy(true);
+    try {
       submissionStarted = true;
       const created = uploadedSource
         ? await initiateUploadedReplicaPipeline({
@@ -1285,8 +1320,65 @@ function ReplicaPipelineControl({
                 </Button>
               </>
             ) : (
-              <p>暂无可用场景形象，请先在人物库创建并发布场景形象。</p>
+              <>
+                <p>暂无可用场景形象，请先在人物库创建并发布场景形象。</p>
+                <div className="studio-result-actions">
+                  <Button
+                    variant="primary"
+                    onClick={() => {
+                      setCharacters(null);
+                      navigate("people");
+                    }}
+                  >
+                    前往人物库创建场景形象
+                  </Button>
+                </div>
+              </>
             )}
+          </StudioDialog>
+        )}
+        {pendingTotalQuote && (
+          <StudioDialog
+            title={`确认复刻总报价（最高 ${pendingTotalQuote.total.totalCredits} 积分）`}
+            onClose={cancelTotalQuote}
+          >
+            <dl className="studio-details">
+              <div>
+                <dt>人物场景形象</dt>
+                <dd>{replicaSceneLabel(pendingTotalQuote.scene)}</dd>
+              </div>
+              <div>
+                <dt>视频拆解</dt>
+                <dd>{pendingTotalQuote.total.analysisCredits} 积分</dd>
+              </div>
+              <div>
+                <dt>人物首帧</dt>
+                <dd>
+                  {pendingTotalQuote.total.firstFrameCredits} 积分（
+                  {pendingTotalQuote.total.firstFrameQuantity} 张）
+                </dd>
+              </div>
+              <div>
+                <dt>成片生成</dt>
+                <dd>
+                  {pendingTotalQuote.total.generationCredits} 积分（
+                  {pendingTotalQuote.total.durationSeconds} 秒）
+                </dd>
+              </div>
+            </dl>
+            <p>确认后将按本报价发起任务，重试不会自动换价。是否确认？</p>
+            <div className="studio-result-actions">
+              <Button variant="quiet" onClick={cancelTotalQuote}>
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                disabled={busy}
+                onClick={() => void confirmTotalQuote()}
+              >
+                确认发起
+              </Button>
+            </div>
           </StudioDialog>
         )}
       </>
@@ -1389,21 +1481,12 @@ function ReplicaPipelineControl({
       if (action === "regenerate") {
         if (!canRegenerate) return;
         const price = await getRegenerationQuote("batch", status.batchId);
-        if (
-          !mounted.current ||
-          !window.confirm(
-            `将沿用原提示词。要使用最新普通话规则，请先重新合成最终稿。本次重新生成预估 ${price.estimated_credits} 积分，是否继续？`,
-          )
-        )
-          return;
-        const accepted = await regenerateReplicaPipeline(pipelineId, price);
         if (!mounted.current) return;
-        setPipeline({
-          ...status,
-          status: accepted.status,
-          batchId: accepted.batchId,
-          progress: undefined,
+        setPendingRegenerateQuote({
+          estimatedCredits: price.estimated_credits,
+          price,
         });
+        return;
       } else {
         const accepted = await acceptPartialReplicaPipeline(pipelineId);
         if (!mounted.current) return;
@@ -1413,6 +1496,40 @@ function ReplicaPipelineControl({
           progress: undefined,
         });
       }
+      refresh();
+    } catch (cause) {
+      if (!mounted.current) return;
+      setProgressUnavailable(true);
+      notify(
+        customerVisibleErrorMessage(cause, "操作结果待核对，正在同步原任务。"),
+      );
+    } finally {
+      startRef.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  };
+  const confirmRegenerateQuote = async () => {
+    if (
+      !pendingRegenerateQuote ||
+      !pipelineId ||
+      !status ||
+      startRef.current ||
+      progressUnavailable
+    )
+      return;
+    const { price } = pendingRegenerateQuote;
+    setPendingRegenerateQuote(null);
+    startRef.current = true;
+    setBusy(true);
+    try {
+      const accepted = await regenerateReplicaPipeline(pipelineId, price);
+      if (!mounted.current) return;
+      setPipeline({
+        ...status,
+        status: accepted.status,
+        batchId: accepted.batchId,
+        progress: undefined,
+      });
       refresh();
     } catch (cause) {
       if (!mounted.current) return;
@@ -1722,6 +1839,32 @@ function ReplicaPipelineControl({
         status?.status !== "FAILED" && (
           <div className="replica-detail-actions">{secondaryAction}</div>
         )}
+      {pendingRegenerateQuote && (
+        <StudioDialog
+          title={`确认重新生成（预估 ${pendingRegenerateQuote.estimatedCredits ?? "—"} 积分）`}
+          onClose={() => setPendingRegenerateQuote(null)}
+        >
+          <p>
+            将沿用原提示词。要使用最新普通话规则，请先重新合成最终稿。本次重新生成预估{" "}
+            {pendingRegenerateQuote.estimatedCredits ?? "—"} 积分，是否继续？
+          </p>
+          <div className="studio-result-actions">
+            <Button
+              variant="quiet"
+              onClick={() => setPendingRegenerateQuote(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={busy}
+              onClick={() => void confirmRegenerateQuote()}
+            >
+              确认重新生成
+            </Button>
+          </div>
+        </StudioDialog>
+      )}
     </div>
   );
 }
