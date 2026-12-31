@@ -65,6 +65,51 @@ def test_normalize_prompt_applies_quality_retry_guidance_in_scene_look_mode() ->
     assert "禁止只换脸或只覆盖头部" in retried
 
 
+def test_first_frame_pool_binding_ignores_quality_retry_suffix() -> None:
+    from app.first_frames import _first_frame_pool_binding
+
+    appearance = _scene_appearance(subject="男子", expected_person_count=1)
+    base_prompt = normalize_prompt(None, character_name="张工", project_appearance=appearance)
+    retried_prompt = normalize_prompt(
+        None,
+        character_name="张工",
+        project_appearance=appearance,
+        quality_issue_codes=["PERSON_COUNT_INVALID"],
+        quality_attempt=2,
+    )
+    retried_again = normalize_prompt(
+        None,
+        character_name="张工",
+        project_appearance=appearance,
+        quality_issue_codes=["PERSON_COUNT_INVALID", "OUTFIT_MISMATCH"],
+        quality_attempt=3,
+    )
+    changed_prompt = f"{base_prompt}\n\n用户补充要求：\n换一个角度拍摄"
+
+    def payload(prompt: str) -> dict[str, object]:
+        return {
+            "source_frame_selection_version_id": "sf-1",
+            "main_character_version_id": "mc-1",
+            "character_reference_asset_ids": ["ref-1"],
+            "character_reference_asset_roles": ["scene_look"],
+            "model": "gpt-image-2",
+            "aspect_ratio": "9:16",
+            "replace_scene": False,
+            "prompt": prompt,
+            "project_appearance": {"fingerprint": "fp-1"},
+        }
+
+    assert _first_frame_pool_binding(payload(base_prompt)) == _first_frame_pool_binding(
+        payload(retried_prompt)
+    )
+    assert _first_frame_pool_binding(payload(base_prompt)) == _first_frame_pool_binding(
+        payload(retried_again)
+    )
+    assert _first_frame_pool_binding(payload(base_prompt)) != _first_frame_pool_binding(
+        payload(changed_prompt)
+    )
+
+
 def test_frame_parameters_preserves_legacy_keys_and_adds_quality_retry() -> None:
     legacy = _frame_parameters(
         {

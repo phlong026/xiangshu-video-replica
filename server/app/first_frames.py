@@ -2362,6 +2362,11 @@ def persist_project_character_appearance(
     )
 
 
+_QUALITY_RETRY_SUFFIX_RE = re.compile(
+    r"\n\n自动质检未通过，第 \d+ 次生成必须修正以下问题：\n(?:(?:- [^\n]*)(?:\n|$))*$"
+)
+
+
 def _first_frame_pool_binding(payload: object) -> tuple[object, ...] | None:
     """Input identity of a candidates payload; ``None`` for legacy shapes.
 
@@ -2384,6 +2389,10 @@ def _first_frame_pool_binding(payload: object) -> tuple[object, ...] | None:
         "prompt",
     ):
         value: object = payload.get(key)
+        if key == "prompt" and isinstance(value, str):
+            # Server-owned quality retry guidance changes across attempts for the
+            # same bound inputs and must not reset the accumulated candidate pool.
+            value = _QUALITY_RETRY_SUFFIX_RE.sub("", value)
         if isinstance(value, (list, dict)):
             value = json.dumps(value, sort_keys=True, ensure_ascii=False)
         parts.append(value)
