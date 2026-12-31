@@ -588,3 +588,122 @@ def test_recent_charges_match_original_payer_and_hide_non_charges(client, dsn, m
     with psycopg.connect(dsn) as conn:
         conn.execute("UPDATE tenants SET valid_until=now()-interval '1 second' WHERE id=%s", (aid,))
     assert client.get(SESSION, headers=WEB).json()["recent_charges"] == []
+
+
+def test_company_charge_pages_export_and_switch_are_scoped(client, dsn, monkeypatch):
+    """A 两人、B 一人，验证已结算分页、个人筛选、CSV、跨标签换号与到期。"""
+    import csv
+    import io
+
+    from app.db_portable import BusinessConnection
+    from app.security_rate_limit import RATE_LIMIT_CONTROL_EXPORT_ACCOUNT_ENV
+    from app.usage_billing import accept_operation, finish_operation
+
+    path = "/api/company/charges"
+    export = path + ".csv"
+    platform = _platform(client)
+    aid = _open(client, platform, "alpha")
+    bid = _open(client, platform, "bravo")
+
+    def create_employee(headers, username, display):
+        body = {
+            **REASON,
+            "username": username,
+            "display_name": display,
+            "password": PASS,
+            "businesses": ["analysis"],
+        }
+        created = client.post(
+            MEMBERS, headers={**headers, "Idempotency-Key": uuid4().hex}, json=body
+        )
+        assert created.status_code == 201, created.text
+        return created.json()["user_id"]
+
+    first = _headers(_login(client, "alphaboss"))
+    alice = create_employee(first, "alice", "=A1+1")
+    amy = create_employee(first, "amy", "甲员工")
+    second = _headers(_login(client, "bravoboss"))
+    bob = create_employee(second, "bob", "乙员工")
+    with psycopg.connect(dsn) as conn:
+        conn.execute(
+            "UPDATE wallets SET available_credits=100 WHERE user_id=ANY(%s)", ([aid, bid],)
+        )
+        conn.execute(
+            "INSERT INTO billing_tariffs (service,enabled,unit_credits) "
+            "VALUES ('analysis',true,2) ON CONFLICT (service) DO UPDATE "
+            "SET enabled=true,unit_credits=2"
+        )
+        db = BusinessConnection.postgres(conn)
+        operations = {alice: [], amy: [], bob: []}
+        for user_id, count in ((alice, 13), (amy, 4), (bob, 5)):
+            for index in range(count + 2):
+                oid = accept_operation(
+                    db, user_id=user_id, service="analysis", source_id=f"private-{index}", units=1
+                )
+                if index < count + 1:
+                    finish_operation(db, operation_id=oid, units=1, succeeded=index < count)
+                if index < count:
+                    operations[user_id].append(oid)
+    for url in (path, export):
+        assert (
+            client.get(url, headers={**second, "Origin": "https://hostile.test"}).status_code == 403
+        )
+        assert (
+            client.get(url, headers={**second, "Sec-Fetch-Site": "cross-site"}).status_code == 403
+        )
+        assert client.get(url, headers={**second, "X-Company-Web": "0"}).status_code == 403
+        assert client.get(url, headers=WEB).status_code == 403
+        assert client.get(url, headers=first).status_code == 403
+        assert client.get(url, headers=second, params={"user_id": alice}).status_code == 404
+        assert client.get(url, headers=second, params={"tenant_id": aid}).status_code == 422
+    listing = client.get(path, headers=second)
+    assert listing.headers["cache-control"] == "no-store"
+    result = listing.json()
+    assert result["total_count"] == 5 and result["total_credits"] == 10
+    assert {r["operation_id"] for r in result["items"]} == set(operations[bob])
+    a_session = _login(client, "alphaboss")
+    assert a_session.headers["cache-control"] == "no-store"
+    assert client.get(SESSION, headers=WEB).headers["cache-control"] == "no-store"
+    auth = _headers(a_session)
+    expected = sorted(operations[alice] + operations[amy], reverse=True)
+    assert client.get(path, headers=auth, params={"limit": 101}).status_code == 422
+    results = [
+        client.get(path, headers=auth, params={"limit": 6, "offset": offset}).json()
+        for offset in [0, 6, 12, 18]
+    ]
+    for page in results:
+        assert page["total_count"] == 17 and page["total_credits"] == 34
+    assert [r["operation_id"] for page in results for r in page["items"]] == expected
+    assert results[-1]["items"] == []
+    assert results[0]["items"] == a_session.json()["recent_charges"][:6]
+    filtered = client.get(path, headers=auth, params={"user_id": amy}).json()
+    assert filtered["total_count"] == 4 and filtered["total_credits"] == 8
+    assert {r["operation_id"] for r in filtered["items"]} == set(operations[amy])
+    assert "private-" not in str(filtered) and "cost_fen" not in str(filtered)
+
+    monkeypatch.setenv(RATE_LIMIT_CONTROL_EXPORT_ACCOUNT_ENV, "2")
+    for args, expected_ids in [
+        ({}, expected),
+        ({"user_id": alice}, sorted(operations[alice], reverse=True)),
+    ]:
+        response = client.get(export, headers=auth, params=args)
+        assert response.status_code == 200, response.text
+        assert response.content.startswith(b"\xef\xbb\xbf")
+        assert response.headers["content-type"].startswith("text/csv")
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["x-export-total"] == str(len(expected_ids))
+        rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+        assert rows[0] == ["结算时间（北京时间）", "业务类型", "员工姓名", "实扣积分", "业务流水号"]
+        assert [r[4] for r in rows[1:]] == expected_ids
+        assert all(r[2] in ("'=A1+1", "甲员工") and r[3] == "2" for r in rows[1:])
+        assert "private-" not in response.text and "乙员工" not in response.text
+    assert client.get(export, headers=auth).status_code == 429
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM audit_logs WHERE entity_id=%s "
+            "AND action='company.charges.export'",
+            (aid,),
+        ).fetchone() == (2,)
+        conn.execute("UPDATE tenants SET valid_until=now()-interval '1 second' WHERE id=%s", (aid,))
+    for url in (path, export):
+        assert client.get(url, headers=auth).status_code == 403

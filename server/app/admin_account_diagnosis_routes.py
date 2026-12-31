@@ -13,6 +13,7 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict
 
 from app.admin_auth_routes import AdminReader
+from app.admin_content_scope import personal_owner
 from app.db_pg import pg_transaction
 
 router = APIRouter(prefix="/api/control", tags=["admin-account-diagnosis"])
@@ -68,7 +69,8 @@ def list_account_diagnosis_reports(
     limit: Annotated[int, Query(ge=1, le=100)] = 30,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict[str, Any]:
-    conditions = ["1=1"]
+    scope = personal_owner("account_diagnosis_reports.user_id")
+    conditions = [scope]
     params: list[object] = []
     if status_filter is not None:
         conditions.append("status=%s")
@@ -88,7 +90,8 @@ def list_account_diagnosis_reports(
             (*params, limit, offset),
         ).fetchall()
         count_rows = raw.execute(
-            "SELECT status, count(*) FROM account_diagnosis_reports GROUP BY status ORDER BY status"
+            "SELECT status, count(*) FROM account_diagnosis_reports "
+            f"WHERE {scope} GROUP BY status ORDER BY status"
         ).fetchall()
 
     items = [

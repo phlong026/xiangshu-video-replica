@@ -214,7 +214,11 @@ def verify_session_context(
         ):
             raise _replaced("The customer account is unavailable.")
     else:
-        account = conn.execute("SELECT is_active FROM users WHERE id=%s", (user_id,)).fetchone()
+        # 旧激活凭据与密码登录一样只代表客户，不能随旧账号角色变化取得平台权限。
+        account = conn.execute(
+            "SELECT is_active FROM users WHERE id=%s AND role NOT IN ('admin','auditor')",
+            (user_id,),
+        ).fetchone()
         if account is None or not account[0]:
             raise _replaced("The customer account is unavailable.")
         code_row = conn.execute(

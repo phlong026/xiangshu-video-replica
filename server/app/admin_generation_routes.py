@@ -28,6 +28,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import ConfigDict
 
 from app.admin_auth_routes import AdminActor, AdminReader, AdminWriter, admin_to_current_user
+from app.admin_content_scope import require_personal_task
 from app.admin_write_contract import AdminWriteContract, require_write_contract
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
@@ -94,8 +95,10 @@ def retry_generation_record(
     idempotency_key, reason = require_write_contract(request, body)
     try:
         with pg_transaction() as raw:
+            conn = BusinessConnection.postgres(raw)
+            require_personal_task(conn, "VIDEO", record_id)
             result = retry_generation_task(
-                BusinessConnection.postgres(raw),
+                conn,
                 task_id=record_id,
                 actor=admin_to_current_user(actor),
                 request=GenerationTaskRetryRequest(
@@ -332,6 +335,7 @@ def get_generation_record_content(
     object_key = ""
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
+        require_personal_task(conn, record_type, record_id)
         if record_type == "VIDEO":
             # Only a persisted successful result may use this proxy. There is no
             # caller-supplied URL and no generation, archive or billing write.

@@ -1192,6 +1192,8 @@ def classify(method: str, path: str, deps: tuple[str, ...]) -> str:
             "/api/company/members",
             "/api/company/members/{user_id}",
             "/api/company/brand",
+            "/api/company/charges",
+            "/api/company/charges.csv",
             "/api/company/renewal-request",
         }
         and "require_company_web" in deps

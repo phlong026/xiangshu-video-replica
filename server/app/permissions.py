@@ -224,6 +224,31 @@ def require_not_auditor(
     )
 
 
+def _require_unmanaged_resource(
+    conn: BusinessConnection,
+    actor: CurrentUser,
+    owner: object,
+    resource: Literal["project", "asset"],
+    resource_id: str,
+    action: str,
+) -> None:
+    # 公司成员任期结束后仍保留原归属。平台角色本身不构成公司支持授权。
+    if owner is None or not conn.is_postgres:
+        return
+    if conn.execute("SELECT 1 FROM tenant_memberships WHERE user_id=%s", (str(owner),)).fetchone():
+        _raise_denial_with_audit(
+            conn,
+            actor=actor,
+            audit_action=f"security.{resource}_denied",
+            entity_type=resource,
+            entity_id=resource_id,
+            metadata={"attempted_action": action},
+            code=f"{resource.upper()}_NOT_FOUND",
+            message=f"{resource.capitalize()} does not exist.",
+            status_code=404,
+        )
+
+
 def require_project_access(
     conn: BusinessConnection,
     *,
@@ -247,6 +272,9 @@ def require_project_access(
         )
 
     if actor.role in {"admin", "auditor"}:
+        _require_unmanaged_resource(
+            conn, actor, row["owner_user_id"], "project", project_id, action
+        )
         return cast(BusinessRow, row)
 
     owner_user_id = str(row["owner_user_id"])
@@ -295,6 +323,10 @@ def require_asset_access(
             detail={"code": "ASSET_NOT_FOUND", "message": "Asset does not exist."},
         )
 
+    if actor.role in {"admin", "auditor"}:
+        _require_unmanaged_resource(
+            conn, actor, row["created_by_user_id"], "asset", asset_id, action
+        )
     if row["project_id"] is not None:
         try:
             require_project_access(

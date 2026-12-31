@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { CompanyPage } from "./CompanyPage";
 import type { CompanySession } from "./companyApi";
@@ -62,7 +68,10 @@ function setup() {
   vi.stubGlobal("fetch", api);
   return api;
 }
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 function fill(label: string, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
@@ -244,4 +253,144 @@ it("不同短码的管理入口不会自动展示旧公司数据", async () => {
   } finally {
     window.history.replaceState(null, "", "/");
   }
+});
+
+const firstPage = {
+  items: [
+    {
+      operation_id: "first-charge",
+      completed_at: "2026-12-30T23:23:45Z",
+      display_name: member.display_name,
+      service: "视频生成",
+      charged_credits: 3,
+    },
+  ],
+  total_count: 21,
+  total_credits: 63,
+  limit: 20,
+  offset: 0,
+};
+function csvFile() {
+  return new Response("流水号,积分\nfirst-charge,3", {
+    headers: { "Content-Type": "text/csv; charset=utf-8" },
+  });
+}
+
+it("公司账单翻页，成员筛选回到首页，按当前范围完整导出 CSV", async () => {
+  const api = setup();
+  const save = vi
+    .spyOn(HTMLAnchorElement.prototype, "click")
+    .mockImplementation(() => {});
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
+  api
+    .mockResolvedValueOnce(reply(session))
+    .mockResolvedValueOnce(reply(firstPage))
+    .mockResolvedValueOnce(
+      reply({
+        ...firstPage,
+        items: [{ ...firstPage.items[0], operation_id: "charge-21" }],
+        offset: 20,
+      }),
+    )
+    .mockResolvedValueOnce(csvFile())
+    .mockResolvedValueOnce(
+      reply({ ...firstPage, total_count: 1, total_credits: 3 }),
+    )
+    .mockResolvedValueOnce(csvFile());
+  render(<CompanyPage />);
+  expect(await screen.findByText(/本人首次创作前/)).toBeVisible();
+  click("全部消费明细");
+  expect(await screen.findByText("累计消耗 63 积分")).toBeVisible();
+  click("下一页");
+  expect(await screen.findByText("流水号 charge-21")).toBeVisible();
+  expect(screen.getByRole("button", { name: "下一页" })).toBeDisabled();
+  click("导出全公司 CSV");
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+  fill("按成员筛选", member.id);
+  expect(await screen.findByText("累计消耗 3 积分")).toBeVisible();
+  expect(screen.queryByText("流水号 charge-21")).not.toBeInTheDocument();
+  click("导出成员 CSV");
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+  expect(api.mock.calls.slice(1).map(([path]) => path)).toEqual([
+    "/api/company/charges?limit=20&offset=0",
+    "/api/company/charges?limit=20&offset=20",
+    "/api/company/charges.csv",
+    "/api/company/charges?user_id=member&limit=20&offset=0",
+    "/api/company/charges.csv?user_id=member",
+  ]);
+  for (const [, init] of api.mock.calls.slice(1))
+    expect(init).toMatchObject({
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "X-Company-Web": "1", "X-Company-CSRF": session.csrf_token },
+    });
+  click("收起明细");
+  expect(screen.queryByText("流水号 first-charge")).not.toBeInTheDocument();
+});
+
+it("公司授权到期后，不保留报表和成员", async () => {
+  setup()
+    .mockResolvedValueOnce(reply(session))
+    .mockResolvedValueOnce(reply(firstPage))
+    .mockResolvedValueOnce(reply({ detail: { code: "COMPANY_EXPIRED" } }, 403));
+  render(<CompanyPage />);
+  await screen.findByText("公司成员");
+  click("全部消费明细");
+  await screen.findByText("流水号 first-charge");
+  click("下一页");
+  await screen.findByText("公司管理员登录");
+  expect(screen.queryByText("公司成员")).not.toBeInTheDocument();
+  expect(screen.queryByText("流水号 first-charge")).not.toBeInTheDocument();
+});
+
+it("公司退出后即使导出请求迟到也不触发下载", async () => {
+  const api = setup();
+  const save = vi
+    .spyOn(HTMLAnchorElement.prototype, "click")
+    .mockImplementation(() => {});
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  api
+    .mockResolvedValueOnce(reply(session))
+    .mockResolvedValueOnce(reply(firstPage))
+    .mockReturnValueOnce(pending);
+  render(<CompanyPage />);
+  await screen.findByText("公司成员");
+  click("全部消费明细");
+  await screen.findByText("流水号 first-charge");
+  click("导出全公司 CSV");
+  click("退出管理");
+  await screen.findByText("公司管理员登录");
+  expect(api.mock.calls[2][1].signal.aborted).toBe(true);
+  await act(async () => {
+    finish(csvFile());
+    await pending;
+  });
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("另一标签页切换公司会立即清除旧明细", async () => {
+  let notify!: () => void;
+  vi.stubGlobal(
+    "BroadcastChannel",
+    class {
+      set onmessage(callback: () => void) {
+        notify = callback;
+      }
+      close() {}
+    },
+  );
+  setup()
+    .mockResolvedValueOnce(reply(session))
+    .mockResolvedValueOnce(reply(firstPage));
+  render(<CompanyPage />);
+  await screen.findByText("公司成员");
+  click("全部消费明细");
+  await screen.findByText("流水号 first-charge");
+  act(() => notify());
+  await screen.findByText("公司会话已切换，请重新登录。");
+  expect(screen.queryByText("流水号 first-charge")).not.toBeInTheDocument();
+  expect(screen.queryByText("公司成员")).not.toBeInTheDocument();
 });

@@ -45,6 +45,14 @@ export type CompanySession = {
 
 export class CompanySessionError extends Error {}
 
+export type CompanyCharges = {
+  items: CompanySession["recent_charges"];
+  total_count: number;
+  total_credits: number;
+  limit: number;
+  offset: number;
+};
+
 // 公司会话只随同源请求发送。登录和业务写均使用独立通道，不读取平台凭据。
 export async function companyRequest<T>(
   path: string,
@@ -52,9 +60,14 @@ export async function companyRequest<T>(
   body?: object,
   csrf?: string,
   key?: string,
+  signal?: AbortSignal,
 ): Promise<T> {
+  const csv = path.split("?")[0] === "charges.csv";
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 15000);
+  const timer = window.setTimeout(
+    () => controller.abort(),
+    csv ? 60000 : 15000,
+  );
   try {
     const response = await fetch(`/api/company/${path}`, {
       method,
@@ -68,11 +81,23 @@ export async function companyRequest<T>(
         ...(key && { "Idempotency-Key": key }),
       },
       body: body ? JSON.stringify(body) : undefined,
-      signal: controller.signal,
+      signal: signal
+        ? AbortSignal.any([signal, controller.signal])
+        : controller.signal,
     });
+    if (csv && response.ok) {
+      if (response.headers.get("content-type")?.split(";")[0] !== "text/csv")
+        throw new Error("账单文件格式异常，请稍后重试。");
+      return (await response.blob()) as T;
+    }
     const data = await response.json().catch(() => null);
+    if (data?.detail?.code === "COMPANY_EXPIRED")
+      throw new CompanySessionError(
+        "公司授权已到期，请重新检查会话并申请续期。",
+      );
     if (
       (response.status === 401 ||
+        (response.status === 403 && path.startsWith("charges")) ||
         data?.detail?.code === "COMPANY_CSRF_INVALID") &&
       !(path === "session" && method === "POST")
     ) {

@@ -20,6 +20,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import content_store
+from app.admin_content_scope import personal_owner
 from app.auth import (
     AuthenticatedUser,
     CurrentUser,
@@ -511,6 +512,8 @@ def list_projects(
     if actor.role not in {"admin", "auditor"}:
         scope += " WHERE owner_user_id = %s"
         params = (actor.id,)
+    elif conn.is_postgres:
+        scope += " WHERE " + personal_owner("projects.owner_user_id")
     if limit is not None:
         scope += _PROJECT_ORDER + " LIMIT %s OFFSET %s"
         params += (limit, offset)

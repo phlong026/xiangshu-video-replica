@@ -17,6 +17,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 
 from app.admin_auth_routes import AdminReader
+from app.admin_content_scope import personal_owner, personal_task
 from app.admin_write_contract import http_error as _http
 from app.db_pg import MissingDatabaseConfigError, pg_transaction
 
@@ -24,10 +25,10 @@ router = APIRouter(prefix="/api/control", tags=["admin-search"])
 
 _MAX_PER_KIND = 5
 _TASK_TABLES = (
-    ("generation_tasks", "视频任务"),
-    ("oral_tasks", "口播任务"),
-    ("first_frame_tasks", "首帧任务"),
-    ("analysis_tasks", "视频拆解任务"),
+    ("generation_tasks", "VIDEO", "视频任务"),
+    ("oral_tasks", "ORAL_VIDEO", "口播任务"),
+    ("first_frame_tasks", "FIRST_FRAME_IMAGE", "首帧任务"),
+    ("analysis_tasks", "ANALYSIS", "视频拆解任务"),
 )
 
 
@@ -58,10 +59,12 @@ def global_search(
                         "detail": f"{row[1]} · {row[2]}",
                     }
                 )
-            for table, label in _TASK_TABLES:
+            for table, kind, label in _TASK_TABLES:
                 # 表名来自上面的常量元组，不接受外部输入。
                 found = conn.execute(
-                    f"SELECT id FROM {table} WHERE id = %s LIMIT 1",  # noqa: S608
+                    f"SELECT id FROM {table} hit WHERE hit.id = %s AND "  # noqa: S608
+                    + personal_task(kind, "hit.id")
+                    + " LIMIT 1",
                     (term,),
                 ).fetchone()
                 if found is not None:
@@ -75,7 +78,8 @@ def global_search(
                     )
             for row in conn.execute(
                 "SELECT id, username, COALESCE(display_name, '') FROM users "
-                "WHERE role = 'customer' AND (id = %s OR username ILIKE %s "
+                f"WHERE role = 'customer' AND {personal_owner('users.id')} "
+                "AND (id = %s OR username ILIKE %s "
                 "OR display_name ILIKE %s) "
                 "ORDER BY (id = %s OR username = %s) DESC, username LIMIT %s",
                 (term, f"%{literal}%", f"%{literal}%", term, term, _MAX_PER_KIND),

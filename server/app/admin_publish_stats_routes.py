@@ -27,6 +27,7 @@ from fastapi import APIRouter, Request, Response
 from fastapi import HTTPException as _HTTPError
 
 from app.admin_auth_routes import AdminReader, CustomerWriter, SettingsWriter
+from app.admin_content_scope import personal_owner
 from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
@@ -74,7 +75,7 @@ def list_publish_stats(
     del actor
     bounded_limit = max(1, min(int(limit), 100))
     bounded_offset = max(0, int(offset))
-    clauses = ["pr.status = 'published'"]
+    clauses = ["pr.status = 'published'", personal_owner("pr.user_id")]
     params: list[object] = []
     if username.strip():
         clauses.append("u.username ILIKE %s")
@@ -207,7 +208,8 @@ def refresh_published_record_stats(
             "发布效果回流未开启：开启前需确认客户发布内容的采集授权口径。",
         )
     row = conn.execute(
-        "SELECT platform, platform_item_id FROM publish_records WHERE id=%s AND status='published'",
+        "SELECT platform, platform_item_id FROM publish_records WHERE id=%s AND status='published' "
+        f"AND {personal_owner('publish_records.user_id')}",
         (record_id,),
     ).fetchone()
     if row is None:

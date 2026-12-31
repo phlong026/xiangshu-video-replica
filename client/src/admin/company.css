@@ -52,9 +52,23 @@
   display: block;
   color: var(--admin-copy-soft);
 }
+.company-charges > button:first-child {
+  float: right;
+}
+.company-charges select {
+  max-width: 100%;
+  padding: 8px;
+  border: 1px solid var(--admin-line);
+  border-radius: 8px;
+  color: var(--admin-copy);
+  background: var(--admin-panel-strong);
+}
+.company-charges .admin-actions {
+  flex-wrap: wrap;
+}
 .company-charges summary {
   cursor: pointer;
-  padding-block: 8px;
+  padding-block: 10px;
 }
 .company-charges ol {
   margin: 0;

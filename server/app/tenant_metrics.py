@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import csv
 import json
+from typing import IO
 
 import psycopg
 from psycopg.rows import dict_row
 
 from app.admin_cash_evidence import CASH_ORDER_ELIGIBLE
+from app.admin_dates import SHANGHAI
 from app.admin_write_contract import http_error
 from app.billing_catalog import SERVICES
 from app.billing_reports import _UNKNOWN_COST
+from app.csv_export import spreadsheet_safe_cell
+from app.sql_pagination import PAGE_CLAUSE
 
 # 主体、用量、支付、退款均先按公司汇总。关联支付明细前不能摊开成员与计费行，
 # 否则同一笔到账会被每个员工、每次生成重复放大。
@@ -75,22 +80,86 @@ CROSS JOIN LATERAL (
 """
 
 
+# 按受理时冻结的付款人与不可转移的成员任期双重限定。离职不抹去历史实扣，
+# 持钥人名下的流水亦归原公司。首页、历史分页及导出共用同一投影与排序。
+_CHARGES = """
+    SELECT o.id AS operation_id,o.completed_at,o.service,u.display_name,o.charged_credits
+    FROM billing_operations o
+    JOIN tenant_memberships m ON m.tenant_id=o.payer_user_id AND m.user_id=o.user_id
+    JOIN users u ON u.id=m.user_id AND u.parent_user_id=m.tenant_id
+    WHERE o.state='SUCCEEDED' AND o.charged_credits>0
+"""
+_SORT = "ORDER BY completed_at DESC,operation_id DESC"
+_FILTERED = _CHARGES + " AND o.payer_user_id=%s AND (%s::text IS NULL OR o.user_id=%s)"
+
 # 和累计消耗在同一条语句取数，避免结算并发时明细比合计先更新。
-# 先按受理时冻结的付款人筛选并限量，持钥人名下的流水也计入原公司。
 _COMPANY_REPORT = f"""
 SELECT report.*,coalesce((
-    SELECT json_agg(item ORDER BY item.completed_at DESC,item.operation_id DESC) FROM (
-        SELECT o.id AS operation_id,o.completed_at,o.service,u.display_name,o.charged_credits
-        FROM billing_operations o
-        JOIN tenant_memberships m ON m.tenant_id=o.payer_user_id AND m.user_id=o.user_id
-        JOIN users u ON u.id=m.user_id AND u.parent_user_id=m.tenant_id
-        WHERE report.status='ACTIVE' AND o.payer_user_id=report.id
-          AND o.state='SUCCEEDED' AND o.charged_credits>0
-        ORDER BY o.completed_at DESC,o.id DESC LIMIT 10
+    SELECT json_agg(item {_SORT}) FROM (
+        {_CHARGES} AND report.status='ACTIVE' AND o.payer_user_id=report.id
+        {_SORT} LIMIT 10
     ) item
 ),'[]'::json) AS recent_charges
 FROM ({_TENANT_REPORT} WHERE t.id=%s) report
 """
+
+
+def _service_label(service: str) -> str:
+    subject = SERVICES.get(service)
+    return subject.name if subject and subject.customer_charge_allowed else "创作消费"
+
+
+def charge_page(
+    conn: psycopg.Connection, tenant_id: str, user_id: str | None, limit: int, offset: int
+) -> dict[str, object]:
+    # 越过末页仍要返回正确总数和积分，且只聚合一页明细。两个读侧共用语句快照。
+    row = conn.execute(
+        f"""
+        WITH matched AS NOT MATERIALIZED ({_FILTERED})
+        SELECT count(*),coalesce(sum(charged_credits),0),
+            (SELECT json_agg(item {_SORT}) FROM (
+                SELECT * FROM matched {_SORT} {PAGE_CLAUSE}
+            ) item)
+        FROM matched
+    """,
+        (tenant_id, user_id, user_id, limit, offset),
+    ).fetchone()
+    assert row is not None
+    items = row[2] or []
+    for item in items:
+        item["service"] = _service_label(item["service"])
+    return {
+        "items": items,
+        "total_count": row[0],
+        "total_credits": row[1],
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+def write_charge_csv(
+    conn: psycopg.Connection, tenant_id: str, user_id: str | None, output: IO[str]
+) -> int:
+    output.write("\ufeff")
+    writer = csv.writer(output)
+    writer.writerow(["结算时间（北京时间）", "业务类型", "员工姓名", "实扣积分", "业务流水号"])
+    total = 0
+    # 服务端游标保证同一查询快照，仅分批传输，导出量不决定应用进程内存占用。
+    with conn.cursor(name="company_charges") as cursor:
+        cursor.execute(_FILTERED + " " + _SORT, (tenant_id, user_id, user_id))
+        while rows := cursor.fetchmany(500):
+            for oid, completed, service, display_name, credits in rows:
+                writer.writerow(
+                    [
+                        completed.astimezone(SHANGHAI).isoformat(sep=" "),
+                        _service_label(service),
+                        spreadsheet_safe_cell(str(display_name).lstrip(" \t\r\n\ufeff")),
+                        credits,
+                        spreadsheet_safe_cell(str(oid).lstrip(" \t\r\n\ufeff")),
+                    ]
+                )
+            total += len(rows)
+    return total
 
 
 def tenant_reports(conn: psycopg.Connection, *, tenant_id: str | None) -> list[dict[str, object]]:
@@ -122,10 +191,7 @@ def tenant_reports(conn: psycopg.Connection, *, tenant_id: str | None) -> list[d
             if not rows:
                 raise http_error(409, "TENANT_INCOMPLETE", "请联系平台核对公司信息。")
             for item in rows[0]["recent_charges"]:
-                subject = SERVICES.get(item["service"])
-                item["service"] = (
-                    subject.name if subject and subject.customer_charge_allowed else "创作消费"
-                )
+                item["service"] = _service_label(item["service"])
     return rows
 
 

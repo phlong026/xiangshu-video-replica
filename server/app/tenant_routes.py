@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Coroutine
-from typing import Any, Literal
+import hashlib
+from collections.abc import Callable, Coroutine, Iterator
+from tempfile import SpooledTemporaryFile
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 import psycopg
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from psycopg.errors import UniqueViolation
 from pydantic import (
     AwareDatetime,
+    BaseModel,
     ConfigDict,
     Field,
     SecretStr,
@@ -20,6 +24,7 @@ from pydantic import (
     StrictInt,
     field_serializer,
 )
+from starlette.background import BackgroundTask
 
 from app.admin_auth_routes import SuperAdminReader, SuperAdminWriter
 from app.admin_write_contract import (
@@ -30,6 +35,12 @@ from app.admin_write_contract import (
 )
 from app.customer_device_service import highest_device_domain_key, keyed_digest
 from app.customer_sub_account_routes import _hash_password_boundary
+from app.security_rate_limit import (
+    DIMENSION_CONTROL_EXPORT_ACCOUNT,
+    consume_rate_limit,
+    control_export_account_limit,
+    rate_limit_window_seconds,
+)
 from app.sub_account_permissions import BUSINESS_LABELS
 from app.sub_account_quota import MAX_MONTHLY_QUOTA_CREDITS
 from app.tenant_auth import (
@@ -37,6 +48,7 @@ from app.tenant_auth import (
     CompanyAdmin,
     CompanyLogin,
     CompanyWriter,
+    _check_csrf,
     company_cookie,
     csrf_token,
     end_session,
@@ -46,7 +58,7 @@ from app.tenant_auth import (
     start_session,
 )
 from app.tenant_guard import company_scope
-from app.tenant_metrics import member_reports, tenant_reports
+from app.tenant_metrics import charge_page, member_reports, tenant_reports, write_charge_csv
 from app.tenant_recharge import credit_receipt
 from app.tenant_service import (
     Grants,
@@ -379,6 +391,93 @@ def login(body: CompanyLogin, request: Request, response: Response) -> dict[str,
 @company.get("/session")
 def dashboard(request: Request) -> dict[str, object]:
     return _dashboard(company_cookie(request))
+
+
+class ChargeFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class ChargePage(ChargeFilter):
+    limit: int = Field(default=20, ge=1, le=100)
+    offset: int = Field(default=0, ge=0, le=2147483647)
+
+
+def _charge_reader(conn: psycopg.Connection, request: Request, user_id: str | None) -> CompanyAdmin:
+    # 强制校验页面拿到的会话证明，防止另一个标签换公司后下载到新公司的明细。
+    actor = resolve_company(conn, _check_csrf(request))
+    if actor.expired:
+        raise http_error(403, "COMPANY_EXPIRED", "公司授权已到期，请联系平台续期。")
+    company_scope(conn, actor.tenant_id)
+    if (
+        user_id is not None
+        and not conn.execute(
+            "SELECT 1 FROM tenant_memberships WHERE tenant_id=%s AND user_id=%s",
+            (actor.tenant_id, user_id),
+        ).fetchone()
+    ):
+        raise http_error(404, "MEMBER_NOT_FOUND", "成员不存在。")
+    return actor
+
+
+@company.get("/charges")
+def charges(request: Request, filters: Annotated[ChargePage, Query()]) -> dict[str, object]:
+    with service.transaction() as conn:
+        actor = _charge_reader(conn, request, filters.user_id)
+        return charge_page(conn, actor.tenant_id, filters.user_id, filters.limit, filters.offset)
+
+
+@company.get(
+    "/charges.csv",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/csv": {"schema": {"type": "string"}}}}},
+)
+def export_charges(
+    request: Request, filters: Annotated[ChargeFilter, Query()]
+) -> StreamingResponse:
+    # 审计、限流、取数在同一事务完成。再分块发送，慢连接不会占着公司锁及连接池。
+    output = SpooledTemporaryFile(max_size=1024 * 1024, mode="w+", encoding="utf-8", newline="")
+    try:
+        with service.transaction() as conn:
+            actor = _charge_reader(conn, request, filters.user_id)
+            decision = consume_rate_limit(
+                conn,
+                dimension=DIMENSION_CONTROL_EXPORT_ACCOUNT,
+                identifier=hashlib.sha256(actor.user_id.encode()).hexdigest(),
+                limit=control_export_account_limit(),
+                window_seconds=rate_limit_window_seconds(),
+            )
+            if not decision.allowed:
+                raise http_error(429, "COMPANY_EXPORT_RATE_LIMITED", "导出过于频繁，请稍后再试。")
+            count = write_charge_csv(conn, actor.tenant_id, filters.user_id, output)
+            write_admin_audit(
+                conn,
+                actor_user_id=actor.user_id,
+                entity_type="tenant",
+                entity_id=actor.tenant_id,
+                action="company.charges.export",
+                metadata={"user_id": filters.user_id, "total_count": count},
+            )
+        output.seek(0)
+    except BaseException:
+        output.close()
+        raise
+
+    def chunks() -> Iterator[str]:
+        with output:
+            while chunk := output.read(65536):
+                yield chunk
+
+    return StreamingResponse(
+        chunks(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="company-charges.csv"',
+            "X-Content-Type-Options": "nosniff",
+            "X-Export-Total": str(count),
+        },
+        background=BackgroundTask(output.close),
+    )
 
 
 @company.delete("/session")

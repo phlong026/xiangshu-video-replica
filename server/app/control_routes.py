@@ -16,6 +16,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from app.admin_audit_business import audit_changes, provider_audit_changes
+from app.admin_content_scope import PERSONAL_CALL, personal_owner, require_personal_task
 from app.admin_dates import append_admin_date_filters
 from app.admin_generation_routes import _latest_candidate_asset_id
 from app.admin_write_contract import (
@@ -1059,6 +1060,7 @@ def read_generation_record_history(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
+    require_personal_task(conn, record_type, record_id)
     table = _RECORD_SOURCES_BY_TYPE[record_type].table
     exists = conn.execute(f"SELECT 1 FROM {table} WHERE id=%s", (record_id,)).fetchone()  # noqa: S608
     if exists is None:
@@ -1522,6 +1524,7 @@ def read_generation_record_thumbnail(
     )
     if not conn.is_postgres:
         return empty
+    require_personal_task(conn, record_type, record_id)
     asset_id = _record_result_asset_id(conn, record_type=record_type, record_id=record_id)
     if asset_id is None:
         return empty
@@ -1570,7 +1573,7 @@ def list_generation_record_calls(
     call_type = _diagnostic_family(record_type)
     history = _expand_task_history(conn, {record_id})
     rows = conn.execute(
-        """
+        f"""
         SELECT id, task_id, created_at, provider, model, endpoint_name,
                method, url_redacted, attempt,
                http_status, latency_ms, outcome, provider_task_id, provider_request_id,
@@ -1580,7 +1583,7 @@ def list_generation_record_calls(
                 response_body IS NOT NULL OR response_storage_uri IS NOT NULL AS has_response_body,
                count(*) OVER () AS total_count
         FROM external_call_logs
-        WHERE task_type = %s AND task_id = ANY(%s)
+        WHERE task_type = %s AND task_id = ANY(%s) AND {PERSONAL_CALL}
         ORDER BY created_at, id
         LIMIT %s OFFSET %s
         """,
@@ -1593,7 +1596,7 @@ def list_generation_record_calls(
         else int(
             conn.execute(
                 "SELECT count(*) AS total FROM external_call_logs "
-                "WHERE task_type = %s AND task_id = ANY(%s)",
+                f"WHERE task_type = %s AND task_id = ANY(%s) AND {PERSONAL_CALL}",
                 (call_type, list(history.ids)),
             ).fetchone()["total"]
         )
@@ -1668,7 +1671,7 @@ def list_global_external_calls(
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> GlobalExternalCallPage:
     response.headers["Cache-Control"] = "no-store"
-    clauses = ["TRUE"]
+    clauses = [PERSONAL_CALL]
     params: list[Any] = []
     for column, value in (
         ("provider", provider),
@@ -1776,10 +1779,10 @@ def read_external_call_response(
             detail={"code": "EXTERNAL_CALL_NOT_FOUND", "message": "没有找到这次接口调用。"},
         )
     row = conn.execute(
-        """
+        f"""
         SELECT id, task_type, task_id, response_headers_json, response_body,
                response_body_bytes, response_storage_uri, response_truncated
-        FROM external_call_logs WHERE id = %s
+        FROM external_call_logs WHERE id = %s AND {PERSONAL_CALL}
         """,
         (call_id,),
     ).fetchone()
@@ -1949,7 +1952,7 @@ def get_analysis_diagnostics(
                 "message": "Provide task_id or request_id to inspect one task.",
             },
         )
-    clauses: list[str] = []
+    clauses = [personal_owner("users.id")] if conn.is_postgres else []
     params: list[str] = []
     if task_id:
         clauses.append("task.id = %s")
@@ -3384,7 +3387,7 @@ def _record_filters(
     params: dict[str, tuple[object, ...]] = {}
     statuses = _status_values(status)
     # 即使项目条件排除了全部来源，日期无效时也必须返回 422。
-    common_clauses: list[str] = []
+    common_clauses = [personal_owner("users.id")] if postgres else []
     common_values: list[str] = []
     append_admin_date_filters(
         common_clauses,

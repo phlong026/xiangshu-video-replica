@@ -1138,3 +1138,95 @@ def test_scoped_billing_does_not_compare_unrelated_rounds(seeded: str) -> None:
             ]
             == 3
         )
+
+
+def test_platform_hides_company_content_after_handover(
+    api: TestClient, seeded: str, media_root: Path
+) -> None:
+    """旧管理角色只看原个人业务。公司成员离职后，任务、成片、诊断依然归公司。"""
+    from fastapi import Response
+    from test_account_diagnosis_pg import _seed_prior_report
+    from test_publish_records import seed_account, seed_asset, seed_record
+    from test_replica_pipeline_routes import _seed_pipeline_list_item
+
+    from app.admin_account_diagnosis_routes import list_account_diagnosis_reports
+    from app.admin_publish_reconcile_routes import list_unknown
+    from app.admin_publish_stats_routes import list_publish_stats
+    from app.admin_replica_pipeline_routes import list_admin_replica_pipelines
+    from app.admin_search_routes import global_search
+    from app.control_routes import list_global_external_calls
+    from app.db_portable import BusinessConnection
+
+    _seed_video_media(seeded, media_root)
+    _seed_direct_result(seeded)
+    with psycopg.connect(seeded) as raw:
+        raw.execute(
+            "INSERT INTO users(id,username,display_name,role) VALUES "
+            "('org','org','测试公司','customer'),('legacy','legacy','旧用户','customer')"
+        )
+        raw.execute("INSERT INTO wallets(user_id) VALUES ('org')")
+        raw.execute(
+            "INSERT INTO tenants(id,slug,name,valid_until) "
+            "VALUES ('org','org','测试公司',now()+interval '1 year')"
+        )
+        raw.execute(
+            "UPDATE users SET role='customer',account_type='SUB',parent_user_id='org' "
+            "WHERE id='u-1'"
+        )
+        raw.execute(
+            "INSERT INTO users(id,username,display_name,role,account_type,parent_user_id) "
+            "VALUES ('boss','boss','主管理员','customer','SUB','org')"
+        )
+        raw.execute(
+            "INSERT INTO tenant_memberships(user_id,tenant_id,member_type,revoked_at) "
+            "VALUES ('u-1','org','ADMIN',now()),('boss','org','ADMIN',NULL)"
+        )
+        raw.execute(
+            "INSERT INTO external_call_logs"
+            "(id,provider,endpoint_name,task_type,task_id,response_body) "
+            "VALUES ('company-call','test','test','VIDEO','t-media','private'), "
+            "('personal-call','test','test','ANALYSIS','t-media','old')"
+        )
+        _seed_prior_report(raw, "u-1")
+        seed_record(
+            raw,
+            account_id=seed_account(raw, user_id="u-1"),
+            video_id=seed_asset(raw, user_id="u-1"),
+            user_id="u-1",
+            status="published",
+        )
+        pending_id = seed_record(
+            raw,
+            account_id=seed_account(raw, user_id="u-1", platform="kuaishou"),
+            video_id=seed_asset(raw, user_id="u-1", sha256="other"),
+            user_id="u-1",
+            status="submission_unknown",
+        )
+        _seed_pipeline_list_item(BusinessConnection.postgres(raw), owner="u-1", suffix="managed")
+    actor = _actor("admin")
+    root = "/api/control/generation-records"
+    for suffix in ["", "/summary"]:
+        assert api.get(root + suffix, params={"record_type": "VIDEO"}).json()["total"] == 0
+    csv_file = api.get(root + ".csv", params={"record_type": "VIDEO"})
+    assert csv_file.status_code == 200 and csv_file.headers["X-Export-Total"] == "0"
+    for suffix in ["t-media/content", "t-direct/content", "t-media/history", "t-media/thumbnail"]:
+        assert api.get(f"{root}/VIDEO/{suffix}").status_code == 404
+    assert api.get(f"{root}/VIDEO/t-media/calls").json()["total"] == 0
+    assert api.get("/api/control/external-calls/company-call/response").status_code == 404
+    with psycopg.connect(seeded) as raw:
+        calls = list_global_external_calls(
+            BusinessConnection.postgres(raw), _current_user("admin"), Response()
+        )
+        assert [row.call.call_id for row in calls.items] == ["personal-call"]
+    assert global_search(actor, "u-1")["items"] == []
+    assert global_search(actor, "t-media")["items"] == []
+    assert global_search(actor, "legacy")["items"]
+    assert list_publish_stats(actor)["total"] == 0
+    [uncertain] = list_unknown(actor)["records"]
+    assert uncertain.id == pending_id and uncertain.status == "submission_unknown"
+    assert uncertain.title == "公司发布任务" and not uncertain.video_asset_id
+    assert uncertain.account_username is None and uncertain.account_id is None
+    reports = list_account_diagnosis_reports(actor)
+    assert reports["total"] == 0 and not reports["statusCounts"]
+    tasks = list_admin_replica_pipelines(actor, status=None, q=None, limit=10, offset=0)
+    assert tasks["total"] == 0 and not tasks["statusCounts"]

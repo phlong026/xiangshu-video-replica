@@ -17,6 +17,7 @@ from app.admin_auth_routes import AdminReader, AdminWriter, admin_to_current_use
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
 from app.publish_records import (
+    PublishRecordResponse,
     list_submission_unknown_records,
     reconcile_submission_unknown,
     record_response,
@@ -33,6 +34,41 @@ class PublishReconcileRequest(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+def _operator_records(
+    conn: BusinessConnection, records: list[PublishRecordResponse]
+) -> list[PublishRecordResponse]:
+    """核对员保留平台、提交标识、时间与结果，不能因此取得员工的文案、媒资或账号。"""
+    if not records:
+        return records
+    managed = {
+        row[0]
+        for row in conn.execute(
+            "SELECT pr.id FROM publish_records pr JOIN tenant_memberships tm "
+            "ON tm.user_id=pr.user_id WHERE pr.id=ANY(%s)",
+            ([record.id for record in records],),
+        ).fetchall()
+    }
+    return [
+        record.model_copy(
+            update={
+                "title": "公司发布任务",
+                "description": "",
+                "tags": [],
+                "account_id": None,
+                "account_username": None,
+                "video_asset_id": "",
+                "cover_asset_id": None,
+                "platform_short_url": None,
+                "stats": None,
+                "error_message": None,
+            }
+        )
+        if record.id in managed
+        else record
+        for record in records
+    ]
+
+
 @router.get("/submission-unknown")
 def list_unknown(actor: AdminReader, limit: int = 50, offset: int = 0) -> dict[str, object]:
     limit = max(1, min(limit, 200))
@@ -43,8 +79,9 @@ def list_unknown(actor: AdminReader, limit: int = 50, offset: int = 0) -> dict[s
         total = conn.execute(
             "SELECT count(*) FROM publish_records WHERE status = 'submission_unknown'"
         ).fetchone()[0]
+        records = _operator_records(conn, [record_response(row) for row in rows])
     return {
-        "records": [record_response(row) for row in rows],
+        "records": records,
         "total": int(total),
     }
 
@@ -66,4 +103,4 @@ def reconcile_record(
             platform_item_id=request.platform_item_id,
             note=request.note,
         )
-    return {"record": record}
+        return {"record": _operator_records(conn, [record])[0]}

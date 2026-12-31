@@ -531,3 +531,68 @@ def test_pg_delete_wins_then_regenerate_cannot_create_orphan_batch(
         )
         == 1
     )
+
+
+def test_company_content_needs_separate_support_authorization(rbac_dsn: str) -> None:
+    from app.permissions import require_asset_access, require_project_access
+    from app.rbac_routes import list_projects
+    from app.tenant_service import create_member
+
+    with psycopg.connect(rbac_dsn) as raw, raw.transaction(force_rollback=True):
+        raw.execute(
+            "INSERT INTO users (id,username,display_name,role) VALUES "
+            "('company-test','company-test','甲公司','customer'),"
+            "('legacy-test','legacy-test','原账号','customer'),"
+            "('platform-test','platform-test','管理','admin')"
+        )
+        raw.execute("INSERT INTO wallets (user_id) VALUES ('company-test')")
+        raw.execute(
+            "INSERT INTO tenants (id,slug,name,valid_until) VALUES "
+            "('company-test','scope-test','甲公司',now()+interval '30 days')"
+        )
+        uid = create_member(
+            raw,
+            tenant_id="company-test",
+            username="member1",
+            display_name="成员",
+            password_hash="fixture",
+        )
+        db = BusinessConnection.postgres(raw)
+        for prefix, owner in (("company", uid), ("personal", "legacy-test")):
+            raw.execute(
+                "INSERT INTO projects(id,owner_user_id,name) VALUES (%s,%s,'同名项目')",
+                (prefix, owner),
+            )
+            for suffix, project in (("loose", None), ("attached", prefix)):
+                raw.execute(
+                    "INSERT INTO assets(id,project_id,kind,storage_uri,sha256,size_bytes,"
+                    "content_type,created_by_user_id) "
+                    "VALUES (%s,%s,'material_image',%s,%s,32,'image/png',%s)",
+                    (
+                        prefix + suffix,
+                        project,
+                        "local://" + prefix + suffix,
+                        ("a" if prefix == "company" else "b") * 64,
+                        owner,
+                    ),
+                )
+        for role in ("admin", "auditor"):
+            staff = CurrentUser("platform-test", "staff", "平台", role)
+            visible = {r.id for r in list_projects(db, staff, limit=500, offset=0)}
+            assert "personal" in visible and "company" not in visible
+            assert require_project_access(db, actor=staff, project_id="personal", action="read")
+            with pytest.raises(HTTPException) as err:
+                require_project_access(db, actor=staff, project_id="company", action="read")
+            assert err.value.status_code == 404
+            for suffix in ("loose", "attached"):
+                assert require_asset_access(
+                    db, actor=staff, asset_id="personal" + suffix, action="read"
+                )
+                with pytest.raises(HTTPException) as err:
+                    require_asset_access(
+                        db, actor=staff, asset_id="company" + suffix, action="read"
+                    )
+                assert err.value.status_code == 404
+        member = CurrentUser(uid, "member1", "成员", "customer")
+        assert [r.id for r in list_projects(db, member, limit=1, offset=0)] == ["company"]
+        assert require_asset_access(db, actor=member, asset_id="companyattached", action="read")

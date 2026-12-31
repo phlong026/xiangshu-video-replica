@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from app import replica_pipeline as rp
 from app.admin_auth_routes import AdminReader
+from app.admin_content_scope import personal_owner
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection, BusinessRow
 from app.replica_pipeline_routes import (
@@ -33,7 +34,8 @@ def _iso(value: object) -> str | None:
 
 def _status_counts(conn: BusinessConnection) -> dict[str, int]:
     rows = conn.execute(
-        "SELECT status, count(*) AS total FROM replica_pipeline_tasks "
+        "SELECT status, count(*) AS total FROM replica_pipeline_tasks p "
+        f"WHERE {personal_owner('p.owner_user_id')} "
         "GROUP BY status ORDER BY status"
     ).fetchall()
     return {str(row["status"]): int(row["total"]) for row in rows}
@@ -90,7 +92,7 @@ def list_admin_replica_pipelines(
 ) -> dict[str, object]:
     """全站一键复刻任务（管理端只读列表）：状态筛选 + 关键词检索 + 偏移分页。"""
     del actor
-    clauses = ["TRUE"]
+    clauses = [personal_owner("p.owner_user_id")]
     params: list[object] = []
     if status is not None and status != "":
         if status not in rp.ALL_STATUSES:
