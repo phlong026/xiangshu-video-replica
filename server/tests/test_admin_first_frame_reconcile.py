@@ -256,6 +256,9 @@ def test_reconcile_records_the_uncertain_start_for_the_pipeline(
             "'first_frame',%s,now(),%s,%s)",
             (pipeline_id, owner, project, f"ik-{pipeline_id}", task_id, json.dumps(detail)),
         )
+        before = conn.execute(
+            "SELECT updated_at FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+        ).fetchone()[0]
     stub["provider"] = _StubProvider("failure")
 
     response = client.post(f"/api/control/first-frame-tasks/{task_id}/reconcile")
@@ -263,10 +266,15 @@ def test_reconcile_records_the_uncertain_start_for_the_pipeline(
     assert response.status_code == 200, response.text
     assert response.json()["result"] == "FAILED"
     with psycopg.connect(reconcile_dsn) as conn:
-        stored = conn.execute(
-            "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
-        ).fetchone()[0]["firstFrame"]
+        row = conn.execute(
+            "SELECT stage_detail, updated_at FROM replica_pipeline_tasks WHERE id = %s",
+            (pipeline_id,),
+        ).fetchone()
         conn.execute("DELETE FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,))
+    # 替流水线记的是内部标记，不算流水线自己走了一步：updated_at 不动（流水线消费
+    # 标记时才刷新），免得牵动按 updated_at 比较的标题优先级之类的口径。
+    assert row[1] == before
+    stored = row[0]["firstFrame"]
     if pipeline_state == "unseen":
         assert stored == {
             "substage": "candidates",

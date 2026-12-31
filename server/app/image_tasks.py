@@ -2214,14 +2214,15 @@ def _record_pipeline_uncertain_start(
     整条复刻失败，客户在任务进入待核对之后做的确认也被当成旧确认（评审 R6-01）。
     这里在核对收口的同一事务里把起点（任务进入待核对的时刻）与任务号写进流水线
     的 stage_detail，流水线下一轮按「接在待核对之后」裁决。只替还没登记过这张
-    任务的流水线写：流水线自己记的起点更准，不覆盖。
+    任务的流水线写：流水线自己记的起点更准，不覆盖。不改 updated_at：这是替流水线
+    记的内部标记，不是流水线自己走了一步（流水线消费标记时自会刷新它）。
     """
     conn.execute(
         "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set("
         "COALESCE(stage_detail, '{}'::jsonb), '{firstFrame}', "
         "COALESCE(stage_detail -> 'firstFrame', '{}'::jsonb) || "
         "jsonb_build_object('uncertainSince', %s::text, 'uncertainTaskId', %s::text), "
-        "true), updated_at = now() "
+        "true) "
         "WHERE first_frame_task_id = %s AND stage_detail ? 'totalAuthorization' "
         "AND COALESCE(stage_detail #>> '{firstFrame,uncertainTaskId}', '') <> %s",
         (
