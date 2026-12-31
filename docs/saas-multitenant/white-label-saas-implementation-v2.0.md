@@ -93,3 +93,9 @@ B00 在主线 f0041ed7 和白标文档 68239bd9 上复核。隔离 PostgreSQL 16
 - 持钥交易新写入和更正也校验同一计费轮次，普通钱包规则不变。最终 PG 结构摘要为 `8c8de43a0ebd6e3991d440591c4529db6905e1fd650945bb65992b687f9dd2d0`。
 - 原失败项中涉及报价、任务与发布的三个测试文件在隔离 PostgreSQL 重新执行，231 项通过。
 - 实施基线为 `f0041ed7`。复核到主线 `898997ad`，新增四次提交的净变化仅为独立的桌面安装包工作流串行化和注释，未改业务代码。只做合并预检，主线集成前再核对最新差异。未触发单独的发布流程。
+
+## 安装与依赖审计
+
+[运行 52890420256](https://github.com/phlong026/xiangshu-video-replica/actions/runs/52890420256) 已通过前端 3,528 项、后端四分片 7,206 项通过且 1 项跳过、浏览器 51 项、Linux Rust 62 项、双包构建与客户包隔离，以及 Windows 测试和安装包构建。最终依赖审计因 [GHSA-2xrw-5p2q-h55j](https://github.com/nodeca/js-yaml/security/advisories/GHSA-2xrw-5p2q-h55j) 失败，该次运行不能作为合并依据。
+
+修复只把 API 契约工具链的间接依赖 js-yaml 从 4.3.2 更新到 4.3.3，同步根版本约束及锁文件，未改变现有门槛或豁免。独立复核确认仅一个解析版本。干净安装、接口契约检查和生成文件一致性均通过。本地 npm audit 此次报告为 0 项。完整结果见 [PR #254 的最终提交检查](https://github.com/phlong026/xiangshu-video-replica/pull/254/checks)。
