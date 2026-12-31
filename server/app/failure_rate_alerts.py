@@ -493,12 +493,14 @@ _BALANCE_ERROR_VENDOR_CODES: dict[str, tuple[str, ...]] = {
     "hifly": (str(VENDOR_CODE_INSUFFICIENT_CREDITS),),
 }
 # 业务码按落库的原始字符串比对：调用日志允许按响应原文记录，可能是「" 1002 "」这样
-# 带空白的，而业务层解析时是去空白（含制表符、换行）再比。这里同样先去首尾空白，
-# 否则响应里没有余额文案、业务码带空白的那条会漏报（评审 R5-06）。btrim 默认只去
-# 空格，所以用正则。
+# 带空白的，而业务层解析字符串业务码时是去首尾空白、去前导正号、按十进制整数比
+# （「"001002"」「"+1002"」都认成 1002；正负号与数字之间有空格、下划线一律不认）。这里
+# 同样归一：先去首尾空白，再去一个前导正号与前导 0（btrim 默认只去空格，所以都用
+# 正则），否则响应里没有余额文案的这类会漏报（评审 R5-06 / R6-06）。
 _BALANCE_ERROR_VENDOR_CODE_SQL = " OR ".join(
     f"(provider = '{provider}' "
-    f"AND regexp_replace(provider_error_code, '^\\s+|\\s+$', '', 'g') = '{code}')"
+    f"AND regexp_replace(regexp_replace(provider_error_code, '^\\s+|\\s+$', '', 'g'), "
+    f"'^\\+?0*(?=[0-9])', '') = '{code}')"
     for provider, codes in _BALANCE_ERROR_VENDOR_CODES.items()
     for code in codes
 )

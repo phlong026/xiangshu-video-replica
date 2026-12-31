@@ -519,16 +519,21 @@ def _pipeline_duration_seconds(row: BusinessRow, detail: dict[str, object]) -> i
     return None
 
 
-# 对外的首帧阶段详情只给客户用得上的字段（决策 16）：子步骤、人工等待标记（含起点）、
-# 源画面与已选定的首帧。其余都是流水线自己的编排状态——任务号、预算计数、裁决与恢复
-# 标记、修正要求原文……一律不进 stageDetail.firstFrame。按黑名单剥离的话，以后新加的
-# 内部字段会默认外泄（评审 R4-03 / R5-04）。
+# 对外的首帧阶段详情只给客户用得上的字段（决策 20）：子步骤、人工等待标记（含起点）、
+# 源画面（素材、时间点、开场镜头说明、是否沿用原开场）与已选定的首帧。其余都是流水线
+# 自己的编排状态——任务号、预算计数、裁决与恢复标记、修正要求原文……一律不进
+# stageDetail.firstFrame。按黑名单剥离的话，以后新加的内部字段会默认外泄（评审 R4-03 /
+# R5-04）。白名单按客户端实际读取的字段逐个核对过（ContentPages.tsx 是唯一读取
+# stageDetail.firstFrame 的地方）；漏一个就是展示回归（评审 R6-02）。
 _FIRST_FRAME_PUBLIC_KEYS = frozenset(
     {
         "substage",
         "review",
         "reviewSince",
         "sourceFrameAssetId",
+        "sourceFrameTimeSeconds",
+        "openingShot",
+        "preservedOpening",
         "firstFrameAssetId",
         "firstFrameSelectionVersionId",
     }
@@ -1113,7 +1118,8 @@ def estimate_replica_preprocessing(
         }
 
 
-_PIPELINE_SUMMARY_FROM = """
+_PIPELINE_SUMMARY_FROM = (
+    """
     FROM replica_pipeline_tasks p
     LEFT JOIN projects pr ON pr.id = p.project_id AND pr.owner_user_id = p.owner_user_id
     LEFT JOIN assets src ON p.platform = 'upload' AND src.id = p.video_id
@@ -1156,7 +1162,12 @@ _PIPELINE_SUMMARY_FROM = """
         AND first_frame_version.id = COALESCE(
             p.stage_detail#>>'{firstFrame,review,candidatesVersionId}',
             first_frame.result_version_id)
-"""
+    """
+    # 观察超时的临时等待：摘要不摆候选，候选版本也不读——关联条件里直接排除，
+    # 不靠 Python 投影把读出来的载荷丢掉（评审 R5-05 / R6-03）。
+    f"AND p.stage_detail#>>'{{firstFrame,reviewReason}}' IS DISTINCT FROM "
+    f"'{rp.FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT}'\n"
+)
 
 
 def _pipeline_summary_select(where: str) -> str:

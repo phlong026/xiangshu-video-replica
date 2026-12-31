@@ -3761,6 +3761,78 @@ def test_authorized_first_frame_reconciled_within_window_without_candidates_adop
     assert _stub_domains["first_frame_enqueue_count"] == enqueued
 
 
+@pytest.mark.parametrize(
+    ("reconciled", "picked"),
+    [
+        ("failed", "none"),
+        ("failed", "after-parked"),
+        ("resumed", "none"),
+    ],
+    ids=["failed-no-choice", "failed-picked-before-first-look", "resumed-to-running"],
+)
+def test_authorized_first_frame_reconciled_before_the_pipeline_looked_resumes_the_same_way(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    reconciled: str,
+    picked: str,
+) -> None:
+    """任务进入待核对与流水线第一次看到之间有空档：管理员在空档里就核对完的话，流水线
+    自己没登记过待核对的起点，恢复出来的终态被当成普通失败——付费额度已用满时直接判
+    整条复刻失败，客户在这段时间做的确认也被当成旧确认（评审 R6-01）。核对收口时替
+    流水线记下起点（``image_tasks._record_pipeline_uncertain_start``，这里直接调同一个
+    函数），下一轮照常按「接在待核对之后」裁决：付费额度已用满的失败带着候选转人工、
+    转人工只认起点之后的确认；客户在起点之后（哪怕流水线还没看过）确认的先采纳；核对
+    成继续生成的重新在途、标记留到裁决。"""
+    from app.image_tasks import _record_pipeline_uncertain_start
+
+    slot = f"ff-reconciled-unseen-{reconciled}-{picked}"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    _stub_domains["current_first_frame_candidates"] = {
+        "id": "ffc-2",
+        "payload_json": json.dumps({"candidates": _rejected_pool(2)}),
+    }
+    for number in (1, 2):
+        _candidate_succeeded(_stub_domains, number, _rejected_pool(number))
+        assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+        _release_for_next_round(biz, pipeline_id)
+    # 第三张（付费）在流水线看到之前就进入待核对、又被管理员核对：起点是 3 分钟前。
+    parked_at = (datetime.now(UTC) - timedelta(minutes=3)).isoformat()
+    _record_pipeline_uncertain_start(biz, task_id="ff-3", parked_at=parked_at)
+    assert _first_frame_detail(biz, pipeline_id)["uncertainTaskId"] == "ff-3"
+    if picked == "after-parked":
+        _record_human_pick_in_database(biz, slot=slot, asset_id=f"pick-{slot}", minutes_ago=1)
+    if reconciled == "failed":
+        _stub_domains["sub_status"][("first_frame_tasks", "ff-3")] = (
+            "FAILED",
+            dict(_FINAL_FAILURE),
+        )
+    else:
+        _stub_domains["sub_status"][("first_frame_tasks", "ff-3")] = ("PENDING", {"retryable": 0})
+    enqueued = _stub_domains["first_frame_enqueue_count"]
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    first_frame = _first_frame_detail(biz, pipeline_id)
+    assert _stub_domains["first_frame_enqueue_count"] == enqueued
+    assert "uncertainSince" not in first_frame
+    assert "uncertainTaskId" not in first_frame
+    if reconciled == "resumed":
+        # 重新在途：标记留到这一轮裁决真正发生。
+        assert result.kind == "waiting"
+        assert first_frame["uncertainWaitResolvedSince"] == parked_at
+        assert "review" not in first_frame
+        return
+    if picked == "after-parked":
+        assert result.kind == "advanced"
+        assert first_frame["firstFrameAssetId"] == f"pick-{slot}"
+        return
+    assert result.kind == "waiting"
+    assert first_frame["review"]["assetIds"] == ["paid-1", "paid-2"]
+    assert first_frame["selectionNotBefore"] == parked_at
+    assert "reviewReason" not in first_frame
+    assert "firstFrameAssetId" not in first_frame
+
+
 def _record_human_pick_in_database(
     biz: BusinessConnection, *, slot: str, asset_id: str, minutes_ago: int
 ) -> BusinessRow:

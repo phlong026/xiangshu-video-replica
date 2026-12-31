@@ -2180,6 +2180,59 @@ def first_frame_reconcile_decision(
     return "RETRY", "IMAGE_TASK_RECONCILE_PROVIDER_INCONCLUSIVE"
 
 
+def _pipeline_uncertain_start(value: object) -> str:
+    """进入待核对的那一刻 → 流水线登记待核对起点用的同一种文本（带时区的 ISO）。
+
+    ``first_frame_tasks.completed_at`` 是文本列，两处写入待核对状态的地方都会给它
+    写上当时的时间；读不出来时退到核对那一刻。
+    """
+    parsed: datetime | None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            parsed = None
+    else:
+        parsed = None
+    if parsed is None:
+        return datetime.now(UTC).isoformat()
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat()
+
+
+def _record_pipeline_uncertain_start(
+    conn: BusinessConnection, *, task_id: str, parked_at: object
+) -> None:
+    """替一键复刻流水线登记「这张首帧任务曾经待核对」的起点与任务号。
+
+    流水线是在轮询时才看到任务待核对并记下起点的；任务真正进入待核对与流水线
+    第一次看到之间有空档，管理员在这个空档里就核对完的话，流水线根本不知道
+    这张任务待核对过——恢复出来的终态被当成普通失败：付费额度已用满时直接判
+    整条复刻失败，客户在任务进入待核对之后做的确认也被当成旧确认（评审 R6-01）。
+    这里在核对收口的同一事务里把起点（任务进入待核对的时刻）与任务号写进流水线
+    的 stage_detail，流水线下一轮按「接在待核对之后」裁决。只替还没登记过这张
+    任务的流水线写：流水线自己记的起点更准，不覆盖。
+    """
+    conn.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set("
+        "COALESCE(stage_detail, '{}'::jsonb), '{firstFrame}', "
+        "COALESCE(stage_detail -> 'firstFrame', '{}'::jsonb) || "
+        "jsonb_build_object('uncertainSince', %s::text, 'uncertainTaskId', %s::text), "
+        "true), updated_at = now() "
+        "WHERE first_frame_task_id = %s AND stage_detail ? 'totalAuthorization' "
+        "AND COALESCE(stage_detail #>> '{firstFrame,uncertainTaskId}', '') <> %s",
+        (
+            _pipeline_uncertain_start(parked_at),
+            task_id,
+            task_id,
+            task_id,
+        ),
+    )
+
+
 def apply_first_frame_reconcile(
     conn: BusinessConnection,
     *,
@@ -2191,6 +2244,12 @@ def apply_first_frame_reconcile(
     """Admin reconcile phase 2: fenced state transition plus audit trail."""
 
     now = _now_text()
+    # 下面的 UPDATE 会改写 completed_at：先读出任务进入待核对的时刻，替流水线记起点用。
+    parked = conn.execute(
+        "SELECT completed_at FROM first_frame_tasks "
+        "WHERE id = %s AND status = 'SUBMISSION_UNCERTAIN'",
+        (task_id,),
+    ).fetchone()
     if decision == "RESUME":
         updated = conn.execute(
             """
@@ -2229,6 +2288,10 @@ def apply_first_frame_reconcile(
     if updated.rowcount != 1:
         conn.rollback()
         raise _task_error(409, "IMAGE_TASK_STATE_CHANGED", "任务状态已变化，请刷新后重试。")
+    # 流水线可能还没轮询到这张任务：替它记下待核对的起点（评审 R6-01）。
+    _record_pipeline_uncertain_start(
+        conn, task_id=task_id, parked_at=parked["completed_at"] if parked is not None else None
+    )
     billing_closed = _first_frame_billing_closed(conn, task_id, lock=True)
     if decision == "RESUME" and billing_closed:
         # 核对远端回执期间原账单已关闭；回滚并重新读取，不打开新的预占。

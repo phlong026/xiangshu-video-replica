@@ -977,14 +977,17 @@ def test_oral_provider_credit_code_becomes_balance_alert(api: TestClient, seeded
 
 
 @pytest.mark.parametrize(
-    "credit_code", ["1002", " 1002 ", "\t1002\n"], ids=["plain", "padded", "tab-padded"]
+    "credit_code",
+    ["1002", " 1002 ", "\t1002\n", "001002", "+1002"],
+    ids=["plain", "padded", "tab-padded", "leading-zeros", "plus-sign"],
 )
 def test_oral_provider_credit_code_alone_is_enough_for_balance_alert(
     api: TestClient, seeded: str, credit_code: str
 ) -> None:
     """只靠已登记的业务码命中：响应与文案都不含「余额/积分」字样时也要报（评审 R2-08，
     此前的用例同时写了业务码与原话，删掉业务码匹配也照样通过）。业务码按落库原文比对，
-    首尾带空白（含制表符、换行）同样算——调用日志不去空白，业务层解析才去（评审 R5-06）。"""
+    首尾带空白（含制表符、换行）、前导 0、正号同样算——调用日志原样落库，业务层解析
+    才去空白转整数（评审 R5-06 / R6-06）。"""
     import uuid
 
     import psycopg as _psycopg
@@ -1002,6 +1005,29 @@ def test_oral_provider_credit_code_alone_is_enough_for_balance_alert(
     assert (
         items["provider_balance_error"]["headline"] == "数字人口播服务余额不足，已出现付费调用被拒"
     )
+
+
+def test_other_providers_credit_code_alone_is_not_a_balance_alert(
+    api: TestClient, seeded: str
+) -> None:
+    """已登记的业务码只对登记的那家服务生效：别家回同样的码、响应里也没有余额文案，
+    不能当余额不足报（评审 R6-06 的反例）。"""
+    import uuid
+
+    import psycopg as _psycopg
+
+    with _psycopg.connect(seeded, autocommit=True) as raw:
+        raw.execute(
+            "INSERT INTO external_call_logs "
+            "(id, provider, endpoint_name, outcome, task_type, provider_error_code, "
+            " provider_message, response_body, http_status) "
+            "VALUES (%s, 'apilio', 'image/edit', 'PROVIDER_ERROR', 'IMAGE_EDIT', '001002', "
+            "%s, %s, 200)",
+            (str(uuid.uuid4()), "请求被拒绝", '{"code":"001002"}'),
+        )
+
+    items = {item["key"]: item for item in api.get("/api/control/alerts/overview").json()["items"]}
+    assert "provider_balance_error" not in items
 
 
 def test_saving_alert_settings_keeps_policies_unknown_to_this_version(
