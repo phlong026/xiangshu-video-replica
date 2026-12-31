@@ -492,8 +492,13 @@ def _sensitive_audit_digest(
 _BALANCE_ERROR_VENDOR_CODES: dict[str, tuple[str, ...]] = {
     "hifly": (str(VENDOR_CODE_INSUFFICIENT_CREDITS),),
 }
+# 业务码按落库的原始字符串比对：调用日志允许按响应原文记录，可能是「" 1002 "」这样
+# 带空白的，而业务层解析时是去空白（含制表符、换行）再比。这里同样先去首尾空白，
+# 否则响应里没有余额文案、业务码带空白的那条会漏报（评审 R5-06）。btrim 默认只去
+# 空格，所以用正则。
 _BALANCE_ERROR_VENDOR_CODE_SQL = " OR ".join(
-    f"(provider = '{provider}' AND provider_error_code = '{code}')"
+    f"(provider = '{provider}' "
+    f"AND regexp_replace(provider_error_code, '^\\s+|\\s+$', '', 'g') = '{code}')"
     for provider, codes in _BALANCE_ERROR_VENDOR_CODES.items()
     for code in codes
 )

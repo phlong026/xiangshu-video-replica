@@ -3608,6 +3608,159 @@ def test_authorized_first_frame_resumed_paid_failure_without_candidates_still_fa
     assert result.kind == "failed"
 
 
+@pytest.mark.parametrize(
+    ("number", "reconciled"),
+    [
+        (2, "failed"),
+        (3, "failed"),
+        (4, "failed"),
+    ],
+    ids=["paid-final-failure", "budget-spent", "platform-funded-failed"],
+)
+def test_authorized_first_frame_resumed_transfer_to_human_does_not_revive_an_earlier_choice(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    number: int,
+    reconciled: str,
+) -> None:
+    """恢复裁决带着候选转人工时，等待开始之前就已经存在的有效人工确认不能被转人工那
+    一步采纳回来（评审 R5-01）：决策 11 要的是「带着候选转人工并重新登记等待起点」，不是
+    直接推进合成。之后每一轮轮询同样排除它，直到客户在等待开始之后重新选；重新选了就
+    采纳。付费候选恢复成没有重试机会的失败（第 2 张不可重试、第 3 张可重试但付费额度
+    已用满）、平台承担的那张恢复成失败，三条转人工的路都一样。"""
+    slot = f"ff-resumed-old-pick-{number}-{reconciled}"
+    pipeline_id = _park_paid_candidate_until_watch_expires(
+        biz, _stub_domains, slot=slot, number=number
+    )
+    # 等待开始前 3 小时，客户在原项目确认过一张（对当前输入仍然有效）。
+    _record_human_pick_in_database(biz, slot=slot, asset_id=f"old-pick-{slot}", minutes_ago=180)
+    wait_started = _first_frame_detail(biz, pipeline_id)["reviewSince"]
+    failed = _FINAL_FAILURE if number in (2, 4) else dict(_TRANSIENT_FAILURE)
+    _stub_domains["sub_status"][("first_frame_tasks", f"ff-{number}")] = ("FAILED", failed)
+    enqueued = _stub_domains["first_frame_enqueue_count"]
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "waiting"
+    assert _stub_domains["first_frame_enqueue_count"] == enqueued
+    first_frame = _first_frame_detail(biz, pipeline_id)
+    assert first_frame["review"]["assetIds"]
+    # 转人工时记下「只认这之后的新确认」，等待起点从现在算。
+    assert first_frame["selectionNotBefore"] == wait_started
+    assert first_frame["reviewSince"] != wait_started
+    assert "reviewReason" not in first_frame
+    assert "uncertainWaitResolvedSince" not in first_frame
+    assert "firstFrameAssetId" not in first_frame
+    # 下一轮轮询（人工等待的短路）：旧确认仍然不被采纳。
+    _release_for_next_round(biz, pipeline_id)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    assert "firstFrameAssetId" not in _first_frame_detail(biz, pipeline_id)
+    # 客户在等待开始之后重新选了：采纳并推进，标记随等待一起清掉。
+    _release_for_next_round(biz, pipeline_id)
+    _record_human_pick_in_database(biz, slot=slot, asset_id=f"new-pick-{slot}", minutes_ago=0)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "advanced"
+    first_frame = _first_frame_detail(biz, pipeline_id)
+    assert first_frame["firstFrameAssetId"] == f"new-pick-{slot}"
+    assert "selectionNotBefore" not in first_frame
+    assert "review" not in first_frame
+
+
+def test_authorized_first_frame_normal_transfer_to_human_still_adopts_an_earlier_choice(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """对照：没进过待核对的普通流程转人工（平台承担的那张没出图），客户在此之前做过的
+    有效确认照旧立即采纳——这是既有行为，「只认等待开始之后」的起点只给接在临时等待 /
+    待核对之后的那一段等待用（评审 R5-01 的边界）。"""
+    slot = "ff-normal-old-pick"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    _stub_domains["current_first_frame_candidates"] = {
+        "id": "ffc-3",
+        "payload_json": json.dumps({"candidates": _rejected_pool(3)}),
+    }
+    for number in (1, 2, 3):
+        _candidate_succeeded(_stub_domains, number, _rejected_pool(number))
+        assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+        _release_for_next_round(biz, pipeline_id)
+    # 平台承担的那张出图前，客户在原项目确认过一张。
+    _record_human_pick_in_database(biz, slot=slot, asset_id="early-pick", minutes_ago=5)
+
+    # 平台承担的那张没出图且不可重试：转人工，客户五分钟前的确认直接采纳。
+    _stub_domains["sub_status"][("first_frame_tasks", "ff-4")] = ("FAILED", dict(_FINAL_FAILURE))
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "advanced"
+    first_frame = _first_frame_detail(biz, pipeline_id)
+    assert first_frame["firstFrameAssetId"] == "early-pick"
+    assert "selectionNotBefore" not in first_frame
+    assert "review" not in first_frame
+
+
+@pytest.mark.parametrize("picked", [True, False], ids=["picked", "none"])
+def test_authorized_first_frame_watch_expiry_adopts_a_choice_even_without_pipeline_candidates(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], picked: bool
+) -> None:
+    """首张流水线候选就进待核对：客户在观察期间于原项目另外生成并确认了首帧，期满时
+    直接采纳推进——先于「流水线自己有没有出过候选」判断，不再判整条复刻失败（评审
+    R5-02，决策 13 的另一半）。没人选才照旧失败。"""
+    slot = f"ff-expiry-no-candidates-{picked}"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    _park_first_frame_task_as_uncertain(_stub_domains, number=1)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    assert "candidatesVersionId" not in _first_frame_detail(biz, pipeline_id)
+    if picked:
+        _record_human_pick_in_database(biz, slot=slot, asset_id=f"pick-{slot}", minutes_ago=0)
+    _rewind_uncertain_since(biz, pipeline_id, hours=3)
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    if not picked:
+        assert result.kind == "failed"
+        return
+    assert result.kind == "advanced"
+    first_frame = _first_frame_detail(biz, pipeline_id)
+    assert first_frame["firstFrameAssetId"] == f"pick-{slot}"
+    assert "uncertainSince" not in first_frame
+    assert "review" not in first_frame
+    assert _stub_domains["first_frame_enqueue_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("picked", "minutes_ago"),
+    [(True, 30), (True, 0), (False, 0)],
+    ids=["picked-before-watch", "picked-during-watch", "none"],
+)
+def test_authorized_first_frame_reconciled_within_window_without_candidates_adopts_a_valid_choice(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], picked: bool, minutes_ago: int
+) -> None:
+    """首张候选就进待核对、管理员在观察窗口内就核对成失败（没有重试机会）：流水线一张
+    候选都没出过，本该照旧判失败；但客户手里有对当前输入仍然有效的人工确认时先采纳
+    ——与观察期满那条路一致（评审 R5-02），管理员早一步核对不该反而让客户失败。这里的
+    确认不分早晚：没有候选就没有「转人工选图」可等，失败才是替代结局。"""
+    slot = f"ff-in-window-no-candidates-{minutes_ago}-{picked}"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    _park_first_frame_task_as_uncertain(_stub_domains, number=1)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    if picked:
+        _record_human_pick_in_database(
+            biz, slot=slot, asset_id=f"pick-{slot}", minutes_ago=minutes_ago
+        )
+    _stub_domains["sub_status"][("first_frame_tasks", "ff-1")] = ("FAILED", dict(_FINAL_FAILURE))
+    enqueued = _stub_domains["first_frame_enqueue_count"]
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    if not picked:
+        assert result.kind == "failed"
+        return
+    assert result.kind == "advanced"
+    first_frame = _first_frame_detail(biz, pipeline_id)
+    assert first_frame["firstFrameAssetId"] == f"pick-{slot}"
+    assert "uncertainWaitResolvedSince" not in first_frame
+    assert "selectionNotBefore" not in first_frame
+    assert "review" not in first_frame
+    assert _stub_domains["first_frame_enqueue_count"] == enqueued
+
+
 def _record_human_pick_in_database(
     biz: BusinessConnection, *, slot: str, asset_id: str, minutes_ago: int
 ) -> BusinessRow:

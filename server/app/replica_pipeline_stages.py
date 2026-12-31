@@ -1134,6 +1134,7 @@ def _first_frame_candidates(
         # 整条复刻失败（评审 R3-01 / R3-02）。
         first_frame.pop("review", None)
         first_frame.pop("reviewReason", None)
+        first_frame.pop(_SELECTION_NOT_BEFORE, None)
         first_frame["uncertainWaitResolvedSince"] = first_frame.pop("reviewSince", None)
         # 临时等待期间任务若再次进入待核对，第二轮观察的起点随本轮一起结束。
         first_frame.pop("uncertainSince", None)
@@ -1241,11 +1242,23 @@ def _observe_uncertain_first_frame(
     first_frame.pop("uncertainSince", None)
     first_frame.pop("uncertainTaskId", None)
     _save_stage_detail(conn, lease.id, detail)
-    # 等待期满：之前已有候选就让客户从现有候选里选，一张都没有只能明确失败。
-    # 客户在观察期间已经做过有效的人工确认时，这一步会直接采纳并推进（既有行为）：
-    # 客户明明选了图，不该再等管理员核对。没有确认才登记临时等待；临时等待期间再做
-    # 的确认，下一次观察期满同样在这里采纳——临时等待只是不提醒客户去选，不是不认
-    # 客户的选择（评审 R4-02，按决策保留）。
+    # 等待期满：客户做过仍然有效的人工确认就直接采纳并推进——先于「流水线自己有没有
+    # 出过候选」判断（评审 R5-02）。首张候选就进待核对时客户也可能在原项目另外生成并
+    # 确认了首帧，此前要先有流水线候选才会去看确认，否则直接判整条复刻失败。
+    # 客户明明选了图，不该再等管理员核对、更不该失败（决策 13，评审 R4-02）。
+    selection = _current_human_first_frame_selection(conn, lease, detail)
+    if selection is not None:
+        return _advance_with_first_frame_selection(
+            conn,
+            lease,
+            detail,
+            first_frame,
+            selection=selection,
+            asset_id=str(selection["asset_id"]),
+        )
+    # 没有确认：之前已有候选就让客户从现有候选里选，一张都没有只能明确失败。临时
+    # 等待期间再做的确认，下一次观察期满同样在这里采纳——临时等待只是不提醒客户去
+    # 选，不是不认客户的选择。
     if isinstance(first_frame.get("candidatesVersionId"), str):
         return _ask_human_to_choose_first_frame(
             conn, lease, detail, first_frame, uncertain_timeout=True
@@ -1444,6 +1457,8 @@ def _decide_authorized_first_frame(
                 selection=selection,
                 asset_id=str(selection["asset_id"]),
             )
+    # 接在等待之后的这一轮若转人工，只认等待开始之后的新确认（评审 R5-01）。
+    bound = resolved_since if isinstance(resolved_since, str) else None
     if status != "SUCCEEDED":
         if first_frame.get("candidateTaskCompensated") is True:
             if (
@@ -1460,18 +1475,37 @@ def _decide_authorized_first_frame(
                     conn, lease, detail, first_frame, actor=actor, reuse_guidance=True
                 )
             # 平台承担的这一张没出图：不再追加投入，带着已有候选转人工。
-            return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
+            return _ask_human_to_choose_first_frame(
+                conn, lease, detail, first_frame, selection_not_before=bound
+            )
         if bool(task["retryable"]) and paid < FIRST_FRAME_QUANTITY:
             # 同一张的技术性重试原样复用上一次的修正要求：请求哈希不变，才能命中
             # 失败前驱留下的可恢复候选检查点（评审 F04）。
             return _enqueue_first_frame_candidate(
                 conn, lease, detail, first_frame, actor=actor, reuse_guidance=True
             )
-        if resolved_since is not _UNSET and isinstance(first_frame.get("candidatesVersionId"), str):
-            # 这张付费候选是管理员刚从待核对里恢复出来的，又没有重试机会了：客户已经
-            # 等了整个观察窗口，此前也出过候选——带着候选转人工，不让整条复刻失败
-            # （评审 R3-01）。从没出过候选的任务照旧失败，结算规则不变。
-            return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
+        if resolved_since is not _UNSET:
+            if isinstance(first_frame.get("candidatesVersionId"), str):
+                # 这张付费候选是管理员刚从待核对里恢复出来的，又没有重试机会了：客户已经
+                # 等了整个观察窗口，此前也出过候选——带着候选转人工，不让整条复刻失败
+                # （评审 R3-01）。从没出过候选的任务照旧失败，结算规则不变。
+                return _ask_human_to_choose_first_frame(
+                    conn, lease, detail, first_frame, selection_not_before=bound
+                )
+            # 从没出过候选、又没有重试机会：本该照旧判失败，但客户手里有对当前输入
+            # 仍然有效的人工确认（比如在原项目另外生成并确认的）时先采纳——观察期满
+            # 那条路同样先看确认（评审 R5-02），管理员早一步核对不该反而让客户失败。
+            # 这里的确认不分早晚：没有候选就没有「转人工选图」可等，失败才是替代结局。
+            adopted = _current_human_first_frame_selection(conn, lease, detail)
+            if adopted is not None:
+                return _advance_with_first_frame_selection(
+                    conn,
+                    lease,
+                    detail,
+                    first_frame,
+                    selection=adopted,
+                    asset_id=str(adopted["asset_id"]),
+                )
         return _failed(
             str(task["error_code"] or "FIRST_FRAME_FAILED"),
             str(task["error_message_redacted"] or "首帧生成失败。"),
@@ -1533,11 +1567,15 @@ def _decide_authorized_first_frame(
     budget = FIRST_FRAME_FREE_REGENERATION_QUANTITY if compensated else FIRST_FRAME_QUANTITY
     if (free if compensated else paid) >= budget:
         _save_stage_detail(conn, lease.id, detail)
-        return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
+        return _ask_human_to_choose_first_frame(
+            conn, lease, detail, first_frame, selection_not_before=bound
+        )
     if structural >= FIRST_FRAME_STRUCTURAL_REJECTION_LIMIT:
         first_frame["autoRetryStopped"] = "STRUCTURAL_QUALITY_FAILURE"
         _save_stage_detail(conn, lease.id, detail)
-        return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
+        return _ask_human_to_choose_first_frame(
+            conn, lease, detail, first_frame, selection_not_before=bound
+        )
     return _enqueue_first_frame_candidate(
         conn, lease, detail, first_frame, actor=actor, issue_codes=issue_codes
     )
@@ -1624,6 +1662,7 @@ def _advance_with_first_frame_selection(
     first_frame.pop("reviewReason", None)
     first_frame.pop("reviewRequired", None)
     first_frame.pop("uncertainWaitResolvedSince", None)
+    first_frame.pop(_SELECTION_NOT_BEFORE, None)
     first_frame["firstFrameSelectionVersionId"] = str(selection["id"])
     first_frame["firstFrameAssetId"] = asset_id
     _save_stage_detail(conn, lease.id, detail)
@@ -1670,14 +1709,21 @@ def _human_first_frame_selection_since(
     """客户在 ``since`` 之后做出的、对当前输入仍然有效的人工确认；没有则返回 None。
 
     只认等待开始之后的确认：更早的人工确认（比如上一段等待里选的、后来输入变了）
-    按既有裁决处理，不借这次恢复翻出来。确认时间是数据库写的文本（评审 R4-01：
-    只认 datetime 会让真实库里的确认永远不被采纳）。
+    按既有裁决处理，不借这次恢复翻出来。
     """
+    return _selection_made_since(_current_human_first_frame_selection(conn, lease, detail), since)
+
+
+def _selection_made_since(selection: BusinessRow | None, since: object) -> BusinessRow | None:
+    """``selection`` 是否在 ``since`` 之后做出；不是（或时刻读不出来）返回 None。
+
+    确认时间是数据库写的文本（评审 R4-01：``versions.created_at`` 是 text 列，只认
+    datetime 会让真实库里的确认永远不被采纳）。
+    """
+    if selection is None:
+        return None
     started = _utc_moment(since)
     if started is None:
-        return None
-    selection = _current_human_first_frame_selection(conn, lease, detail)
-    if selection is None:
         return None
     try:
         created = _utc_moment(selection["created_at"])
@@ -1688,6 +1734,12 @@ def _human_first_frame_selection_since(
     return selection if created >= started else None
 
 
+# 接在临时等待 / 待核对之后转来的人工等待，只认这段等待开始之后做出的确认（评审
+# R5-01）：恢复裁决已经排除了等待之前的旧确认，转人工那一步不能又把它采纳回来。
+# 与 review 同生命周期：等待结束（采纳、回到选图、重置）一起清掉。
+_SELECTION_NOT_BEFORE = "selectionNotBefore"
+
+
 def _ask_human_to_choose_first_frame(
     conn: BusinessConnection,
     lease: rp.ReplicaPipelineLease,
@@ -1695,7 +1747,9 @@ def _ask_human_to_choose_first_frame(
     first_frame: dict[str, object],
     *,
     uncertain_timeout: bool = False,
+    selection_not_before: str | None = None,
 ) -> StageResult:
+    """转人工选图。``selection_not_before`` 见 ``_request_authorized_first_frame_choice``。"""
     reason = _REVIEW_REASON_UNCERTAIN_TIMEOUT if uncertain_timeout else None
     if first_frame.get("reviewReason") != reason:
         # 常规裁决转人工时不带来源：此前若留过观察超时的临时来源，一并清掉，
@@ -1708,7 +1762,9 @@ def _ask_human_to_choose_first_frame(
     if has_total_authorization(detail):
         # 授权链路按「当前仍然有效的候选 + 客户最新的有效确认」判定，不依赖流水线
         # 自己那一张任务的产物版本。
-        return _request_authorized_first_frame_choice(conn, lease, detail, first_frame)
+        return _request_authorized_first_frame_choice(
+            conn, lease, detail, first_frame, selection_not_before=selection_not_before
+        )
     candidates_version_id = first_frame.get("candidatesVersionId")
     payload = (
         _version_payload(conn, str(candidates_version_id))
@@ -1790,6 +1846,7 @@ def _return_to_first_frame_choice(
     first_frame.pop("review", None)
     first_frame.pop("reviewSince", None)
     first_frame.pop("reviewReason", None)
+    first_frame.pop(_SELECTION_NOT_BEFORE, None)
     first_frame.pop("firstFrameAssetId", None)
     first_frame.pop("firstFrameSelectionVersionId", None)
     first_frame["substage"] = "candidates"
@@ -1866,6 +1923,8 @@ def _request_authorized_first_frame_choice(
     lease: rp.ReplicaPipelineLease,
     detail: dict[str, object],
     first_frame: dict[str, object],
+    *,
+    selection_not_before: str | None = None,
 ) -> StageResult:
     """授权链路等客户选图：只认客户用当前输入做出、且仍然有效的确认。
 
@@ -1873,8 +1932,24 @@ def _request_authorized_first_frame_choice(
     同一条确认记录，所以不看确认落在哪个候选版本上，只看它是否仍然有效。上一批
     候选随输入变化失效时，卡片自动换成客户最新的一批；暂时没有可用候选时提示去
     原项目重新生成。
+
+    ``selection_not_before``：这一段等待接在临时等待 / 待核对之后（管理员刚恢复
+    核对）时传入等待起点。恢复裁决只采纳等待开始之后的确认，等待之前的旧确认按
+    既有裁决处理；转人工是既有裁决的一种，不能在这里又把刚排除的旧确认采纳回来
+    ——否则「带着候选转人工并重新登记等待起点」根本不会发生，流水线直接推进合成
+    （评审 R5-01）。起点随等待记下来（``selectionNotBefore``），之后每一轮轮询都按
+    它排除，直到客户在等待开始之后重新选。普通裁决转人工不传，行为不变。
     """
+    bound_changed = False
+    if (
+        isinstance(selection_not_before, str)
+        and first_frame.get(_SELECTION_NOT_BEFORE) != selection_not_before
+    ):
+        first_frame[_SELECTION_NOT_BEFORE] = selection_not_before
+        bound_changed = True
     selection = _current_human_first_frame_selection(conn, lease, detail)
+    if selection is not None and isinstance(first_frame.get(_SELECTION_NOT_BEFORE), str):
+        selection = _selection_made_since(selection, first_frame[_SELECTION_NOT_BEFORE])
     if selection is not None:
         return _advance_with_first_frame_selection(
             conn,
@@ -1910,7 +1985,7 @@ def _request_authorized_first_frame_choice(
     changed = first_frame.get("review") != review
     if changed:
         first_frame["review"] = review
-    changed = _mark_first_frame_review_since(first_frame) or changed
+    changed = _mark_first_frame_review_since(first_frame) or changed or bound_changed
     if changed:
         _save_stage_detail(conn, lease.id, detail)
     return WAITING
@@ -2258,6 +2333,7 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
                 "(COALESCE(stage_detail, '{}'::jsonb) #> '{firstFrame}') "
                 "- 'candidateTaskId' - 'sourceFrameTaskId' - 'sourceFrameFallbackTaskId' "
                 "- 'review' - 'reviewSince' - 'reviewReason' - 'uncertainWaitResolvedSince' "
+                f"- '{_SELECTION_NOT_BEFORE}' "
                 "- 'structuralRejections' "
                 "- 'lastIssueCodes' - 'autoRetryStopped' - 'compensatedRetried' "
                 "- 'candidateGuidance', true)"

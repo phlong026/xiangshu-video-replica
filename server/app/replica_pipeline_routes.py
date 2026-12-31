@@ -519,10 +519,19 @@ def _pipeline_duration_seconds(row: BusinessRow, detail: dict[str, object]) -> i
     return None
 
 
-# 首帧阶段详情里只供流水线自己用的字段：裁决标记、等待来源、修正要求原文。客户详情
-# 不需要，也不该拿到（评审 R4-03）。
-_FIRST_FRAME_INTERNAL_KEYS = frozenset(
-    {"uncertainWaitResolvedSince", "reviewReason", "candidateGuidance"}
+# 对外的首帧阶段详情只给客户用得上的字段（决策 16）：子步骤、人工等待标记（含起点）、
+# 源画面与已选定的首帧。其余都是流水线自己的编排状态——任务号、预算计数、裁决与恢复
+# 标记、修正要求原文……一律不进 stageDetail.firstFrame。按黑名单剥离的话，以后新加的
+# 内部字段会默认外泄（评审 R4-03 / R5-04）。
+_FIRST_FRAME_PUBLIC_KEYS = frozenset(
+    {
+        "substage",
+        "review",
+        "reviewSince",
+        "sourceFrameAssetId",
+        "firstFrameAssetId",
+        "firstFrameSelectionVersionId",
+    }
 )
 
 
@@ -531,9 +540,7 @@ def _public_stage_detail(row: BusinessRow, detail: dict[str, object]) -> dict[st
     first_frame = public.get("firstFrame")
     if isinstance(first_frame, dict):
         exposed = {
-            key: value
-            for key, value in first_frame.items()
-            if key not in _FIRST_FRAME_INTERNAL_KEYS
+            key: value for key, value in first_frame.items() if key in _FIRST_FRAME_PUBLIC_KEYS
         }
         if rp.first_frame_wait_is_temporary(first_frame):
             # 观察超时的临时等待：管理员恢复核对前选了不会被采纳，恢复后到流水线重新
@@ -606,14 +613,17 @@ def _pipeline_summary(
     projected_first_frame: dict[str, object] = (
         first_frame if authorized_first_frame and isinstance(first_frame, dict) else {}
     )
-    if rp.first_frame_wait_is_temporary(projected_first_frame):
-        # 临时等待不摆候选，与详情同一口径（评审 R3-02）。
+    temporary_wait = rp.first_frame_wait_is_temporary(projected_first_frame)
+    if temporary_wait:
+        # 临时等待不摆候选，与详情同一口径（评审 R3-02）。候选版本的回退读取也要一起
+        # 关掉：摘要 SQL 直接从库里的 review.candidatesVersionId 取版本载荷，只摘掉投影
+        # 里的 review 并不妨碍它把旧候选读出来（评审 R5-05）。
         projected_first_frame = {
             key: value for key, value in projected_first_frame.items() if key != "review"
         }
     rendered_first_frame = _first_frame_candidates(
-        result_version_id=row["first_frame_result_version_id"],
-        payload_json=row["first_frame_payload_json"],
+        result_version_id=None if temporary_wait else row["first_frame_result_version_id"],
+        payload_json=None if temporary_wait else row["first_frame_payload_json"],
         first_frame=projected_first_frame,
     )
     checkpoint_generated = int(row["first_frame_checkpoint_generated_count"] or 0)

@@ -596,7 +596,10 @@ def test_pipeline_temporary_wait_after_watch_timeout_is_never_a_customer_todo(
     客户刚按提醒选了图，随后的自动裁决会把它盖掉。详情里同样不暴露 review，卡片
     就不会摆出候选；真正的裁决转人工（不带来源）后才开放（评审 R3-02）。"""
     from app.auth import CurrentUser
-    from app.replica_pipeline_routes import read_replica_pipeline
+    from app.replica_pipeline_routes import (
+        _FIRST_FRAME_PUBLIC_KEYS,
+        read_replica_pipeline,
+    )
 
     pipeline_id, owner = _seed_pipeline_waiting_for_first_frame_choice(
         biz,
@@ -604,6 +607,27 @@ def test_pipeline_temporary_wait_after_watch_timeout_is_never_a_customer_todo(
         review={"candidatesVersionId": "cands-1", "assetIds": ["a-1"]},
     )
     task_id = "choice-first-frame-task-tempwait"
+    # 真实的候选版本：摘要 SQL 直接按库里的 review.candidatesVersionId 取版本载荷，
+    # 只摘掉投影里的 review 挡不住它把旧候选摆出来（评审 R5-05）——版本里得真有候选，
+    # 空载荷的版本会让「摘要不摆候选」的断言形同虚设。
+    biz.execute(
+        "INSERT INTO versions (id, project_id, kind, version_number, payload_json, "
+        "created_by_user_id) VALUES ('cands-tempwait', %s, 'first_frame_candidates', 1, %s, %s)",
+        (
+            "list-project-tempwait",
+            json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "asset_id": "a-1",
+                            "quality": {"passed": False, "issue_codes": ["OUTFIT_MISMATCH"]},
+                        }
+                    ]
+                }
+            ),
+            owner,
+        ),
+    )
     # jsonb 的 || 是浅合并，合并 firstFrame 会把 review 整个替换掉：按键写入。
     biz.execute(
         "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set(jsonb_set(stage_detail, "
@@ -628,6 +652,7 @@ def test_pipeline_temporary_wait_after_watch_timeout_is_never_a_customer_todo(
     assert during_watch["progress"]["label"] == "首帧结果待核对"
     assert "review" not in during_watch["stageDetail"]["firstFrame"]
     assert not during_watch["firstFrame"]["candidates"]
+    assert during_watch["firstFrame"]["candidatesVersionId"] is None
 
     # 管理员核对结束、流水线还没跑到下一轮：子任务已经不是待核对，旧的等待标记还在。
     for status in ("FAILED", "SUCCEEDED", "PENDING", "RUNNING"):
@@ -638,11 +663,13 @@ def test_pipeline_temporary_wait_after_watch_timeout_is_never_a_customer_todo(
         exposed = gap["stageDetail"]["firstFrame"]
         assert "review" not in exposed, status
         assert "reviewSince" not in exposed, status
-        # 摘要也不按临时等待摆候选。
-        assert not gap.get("firstFrame", {}).get("candidates"), status
+        # 摘要也不按临时等待摆候选：核对出了新结果（子任务 SUCCEEDED）的那一瞬间也一样。
+        assert not gap["firstFrame"]["candidates"], status
+        assert gap["firstFrame"]["candidatesVersionId"] is None, status
 
     # 流水线跑过恢复那一轮、任务重新在途：临时等待已清，裁决标记只留在库里，详情对外
-    # 一概不给（评审 R4-03）。
+    # 一概不给（评审 R4-03）；首帧编排状态（预算计数、叫停补发标记、问题码、任务号、
+    # 转人工的确认起点……）同样只留在库里——对外按白名单给字段（评审 R5-04）。
     row = biz.execute(
         "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
     ).fetchone()
@@ -650,7 +677,28 @@ def test_pipeline_temporary_wait_after_watch_timeout_is_never_a_customer_todo(
     resumed["uncertainWaitResolvedSince"] = resumed.pop("reviewSince")
     resumed.pop("review", None)
     resumed.pop("reviewReason", None)
-    resumed["candidateGuidance"] = "修正要求原文"
+    resumed.update(
+        {
+            "substage": "candidates",
+            "candidateGuidance": "修正要求原文",
+            "selectionNotBefore": "2026-12-01T00:00:00+00:00",
+            "compensatedRetried": True,
+            "candidateTaskCompensated": True,
+            "lastIssueCodes": ["OUTFIT_MISMATCH"],
+            "structuralRejections": 2,
+            "paidCandidateTasks": 3,
+            "freeCandidateTasks": 1,
+            "candidateTaskId": task_id,
+            "uncertainSince": "2026-12-01T00:00:00+00:00",
+            "uncertainTaskId": task_id,
+            "qualityAvailable": True,
+            "expectedPersonCount": 2,
+            "candidatesVersionId": "cands-tempwait",
+            "reviewRequired": False,
+            "sourceFrameTaskId": "source-task",
+            "openingShot": {"shot": 1},
+        }
+    )
     biz.execute(
         "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
         (json.dumps(row["stage_detail"]), pipeline_id),
@@ -659,10 +707,8 @@ def test_pipeline_temporary_wait_after_watch_timeout_is_never_a_customer_todo(
     after_resume = payload()
     assert "needsAction" not in after_resume
     exposed = after_resume["stageDetail"]["firstFrame"]
-    assert not (
-        {"review", "reviewSince", "reviewReason", "uncertainWaitResolvedSince", "candidateGuidance"}
-        & set(exposed)
-    )
+    assert set(exposed) == {"substage"}
+    assert set(exposed) <= set(_FIRST_FRAME_PUBLIC_KEYS)
 
     # 真正的裁决转人工：不带来源，这时才轮到客户。
     row = biz.execute(

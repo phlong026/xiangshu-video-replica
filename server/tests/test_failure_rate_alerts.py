@@ -976,11 +976,17 @@ def test_oral_provider_credit_code_becomes_balance_alert(api: TestClient, seeded
     assert "请充值，" not in item["detail"]
 
 
+@pytest.mark.parametrize(
+    "credit_code", ["1002", " 1002 ", "\t1002\n"], ids=["plain", "padded", "tab-padded"]
+)
 def test_oral_provider_credit_code_alone_is_enough_for_balance_alert(
-    api: TestClient, seeded: str
+    api: TestClient, seeded: str, credit_code: str
 ) -> None:
     """只靠已登记的业务码命中：响应与文案都不含「余额/积分」字样时也要报（评审 R2-08，
-    此前的用例同时写了业务码与原话，删掉业务码匹配也照样通过）。"""
+    此前的用例同时写了业务码与原话，删掉业务码匹配也照样通过）。业务码按落库原文比对，
+    首尾带空白（含制表符、换行）同样算——调用日志不去空白，业务层解析才去（评审 R5-06）。"""
+    import uuid
+
     import psycopg as _psycopg
 
     with _psycopg.connect(seeded, autocommit=True) as raw:
@@ -988,8 +994,8 @@ def test_oral_provider_credit_code_alone_is_enough_for_balance_alert(
             "INSERT INTO external_call_logs "
             "(id, provider, endpoint_name, outcome, task_type, provider_error_code, "
             " provider_message, response_body) "
-            "VALUES (%s, 'hifly', 'oral/video', 'PROVIDER_ERROR', 'ORAL_VIDEO', '1002', %s, %s)",
-            (str(uuid.uuid4()), "请求被拒绝", '{"code":1002}'),
+            "VALUES (%s, 'hifly', 'oral/video', 'PROVIDER_ERROR', 'ORAL_VIDEO', %s, %s, %s)",
+            (str(uuid.uuid4()), credit_code, "请求被拒绝", '{"code":" 1002 "}'),
         )
 
     items = {item["key"]: item for item in api.get("/api/control/alerts/overview").json()["items"]}
