@@ -848,4 +848,3 @@ def auto_reconcile_storyboard_facts(
             changed = True
         reconciled.append(shot)
     return reconciled, changed
-
