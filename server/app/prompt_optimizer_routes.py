@@ -26,7 +26,7 @@ def get_prompt_optimizer_providers(conn: BusinessConnection) -> tuple[ApilioGemi
     return primary, ApilioGemini(
         api_key=primary.api_key,
         base_url=primary.base_url,
-        model="gemini-3.8-flash",
+        model="gemini-4-carbon",
         transport=primary.transport,
     )
 

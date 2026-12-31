@@ -501,14 +501,11 @@ def test_nginx_contract_load_balances_two_apis_and_rewrites_forwarding_headers()
     assert "http_504" not in api
 
 
-def test_training_upload_ingress_accepts_two_gib_file_and_multipart_envelope() -> None:
+def test_training_upload_ingress_is_retired() -> None:
+    """培训素材改为外链后不再经代理上传 2 GiB 文件，入口特例已收回。"""
     nginx = _read("deploy/nginx/customer.conf.example")
-    location = "location = /api/control/training-materials {"
-    assert location in nginx
-    upload = nginx.split(location, 1)[1].split("}", 1)[0]
-    assert "client_max_body_size 2049m;" in upload
-    assert "proxy_pass http://video_replica_customer_api;" in upload
-    assert "proxy_read_timeout 3h;" in upload
+    assert "location = /api/control/training-materials {" not in nginx
+    assert "client_max_body_size 2049m;" not in nginx
 
 
 def test_systemd_contract_has_two_api_ports_and_four_independent_workers() -> None:

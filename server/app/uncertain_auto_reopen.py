@@ -4,7 +4,7 @@
 重开新一轮计费并重跑；重开次数封顶，耗尽落 FAILED（观测页可见）。资金安全
 三条纪律（Codex S 级评审阻塞 1/2/4 的闭环）：
 
-1. 重开前先把该任务**全部旧轮** PENDING 计费单按失败收口（只退不收）、旧供应商
+1. 重开前先把任务创建人的全部旧轮及明确关联的代重试单按失败收口（只退不收）、旧供应商
    调用按 UNKNOWN 语义收口——否则新轮成功时遗留旧 PENDING 单会按同一任务的
    SUCCEEDED 再结算一次（双扣）。
 2. 每个候选用独立 SAVEPOINT：预留/CAS/复位/审计原子完成，单个候选失败
@@ -83,31 +83,36 @@ def _time_after_minutes(minutes: int) -> str:
     return (datetime.now(UTC) + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _next_round(conn: BusinessConnection, *, service: str, source_id: str) -> int:
+def _next_round(conn: BusinessConnection, *, service: str, source_id: str, user_id: str) -> int:
     row = conn.execute(
         "SELECT COALESCE(max(billing_round),0) FROM billing_operations "
-        "WHERE service=%s AND source_id=%s",
-        (service, source_id),
+        "WHERE service=%s AND source_id=%s AND (service='rewrite' OR user_id=%s)",
+        (service, source_id, user_id),
     ).fetchone()
     return int(row[0]) + 1
 
 
 def _close_stale_rounds(
-    conn: BusinessConnection, *, service: str, source_id: str, user_id: str
+    conn: BusinessConnection,
+    *,
+    service: str,
+    source_id: str,
+    user_id: str,
+    operation_id: str | None = None,
 ) -> None:
-    """旧轮收口（Codex 阻塞 1）：全部 PENDING 计费单按失败释放（只退不收），
+    """改写只收口已确认归属的单笔，其他服务按原操作人收口。
     旧供应商调用按 UNKNOWN 语义收口（成本记为未知，不虚构也不清零）。"""
     conn.execute(
         "UPDATE billing_attempts a SET usage=NULL,cost_fen=NULL,state='UNKNOWN',"
         "completed_at=now() FROM billing_operations o "
         "WHERE a.operation_id=o.id AND o.service=%s AND o.source_id=%s "
-        "AND o.user_id=%s AND a.state='PENDING'",
-        (service, source_id, user_id),
+        "AND ((o.service<>'rewrite' AND o.user_id=%s) OR o.id=%s) AND a.state='PENDING'",
+        (service, source_id, user_id, operation_id),
     )
     stale = conn.execute(
         "SELECT id FROM billing_operations WHERE service=%s AND source_id=%s "
-        "AND user_id=%s AND state='PENDING' FOR UPDATE",
-        (service, source_id, user_id),
+        "AND ((service<>'rewrite' AND user_id=%s) OR id=%s) AND state='PENDING' FOR UPDATE",
+        (service, source_id, user_id, operation_id),
     ).fetchall()
     if not stale:
         return
@@ -146,17 +151,26 @@ def _reopen_one(
             conn.execute("RELEASE SAVEPOINT reopen_candidate")
             return "deferred"
         user_id = str(owner["created_by_user_id"])
-        _close_stale_rounds(conn, service=service, source_id=task_id, user_id=user_id)
+        bound = None
+        if service == "rewrite":
+            from app.script_rewrite import _rewrite_operation
+
+            bound = _rewrite_operation(conn, task_id)
+        _close_stale_rounds(
+            conn, service=service, source_id=task_id, user_id=user_id, operation_id=bound
+        )
         from app.usage_billing import accept_operation
 
-        accept_operation(
+        operation_id = accept_operation(
             conn,
             user_id=user_id,
             service=service,
             source_id=task_id,
             units=units,
-            billing_round=_next_round(conn, service=service, source_id=task_id),
+            billing_round=_next_round(conn, service=service, source_id=task_id, user_id=user_id),
         )
+        if service == "rewrite":
+            reset_params = (operation_id, *reset_params)
         conn.execute(reset_sql, reset_params)
         _audit(
             conn,
@@ -205,7 +219,7 @@ _ASR_RESET_SQL = (
 )
 
 _REWRITE_RESET_SQL = (
-    "UPDATE script_rewrite_tasks SET status='PENDING',"
+    "UPDATE script_rewrite_tasks SET status='PENDING',billing_operation_id=%s,"
     # script_rewrite_tasks 没有 provider_task_id 列（DeepSeek 无回执复用），
     # 只复位本表真实存在的字段（Codex S 级评审阻塞 1）。
     "provider_started_at=NULL,completed_at=NULL,"

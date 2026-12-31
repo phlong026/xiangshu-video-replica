@@ -25,16 +25,19 @@ export async function attachCustomerTaskReferences(
               ? "ORAL_VIDEO"
               : path.includes("analysis-tasks")
                 ? "ANALYSIS"
-                : null;
+                : path.startsWith("/api/viral/replica-pipelines")
+                  ? "REPLICA_PIPELINE"
+                  : null;
   if (!family) return payload;
+  const validRef = (ref: unknown): ref is string =>
+    typeof ref === "string" && /^[0-9A-F]{8}$/.test(ref);
   const pending = new Map<string, Promise<string>>();
   const reference = (id: string) => {
     let request = pending.get(id);
     if (!request) {
       request = readReference(family, id)
         .then((result) => {
-          if (!/^[0-9A-F]{8}$/.test(result.short_ref))
-            throw new Error("Invalid reference");
+          if (!validRef(result.short_ref)) throw new Error("Invalid reference");
           return `错误编号：${result.short_ref}`;
         })
         .catch(() => `任务编号：${id}`);
@@ -56,6 +59,19 @@ export async function attachCustomerTaskReferences(
         String(row.status),
       ) || row.archive_status === "ARCHIVE_FAILED";
     if (!failed) return row;
+    if (family === "REPLICA_PIPELINE") {
+      // 编排任务没有 error_message 字段：失败说明在 failure.message 里。
+      const failure = row.failure;
+      if (failure && typeof failure === "object" && !Array.isArray(failure)) {
+        const failureRow = { ...(failure as Record<string, unknown>) };
+        failureRow.message = `${readableMessage(
+          failureRow.message,
+          "本次任务未完成，请核对任务状态后重试。",
+        )} ${await reference(row.id)}`;
+        row.failure = failureRow;
+      }
+      return row;
+    }
     const field =
       "error_message_redacted" in row
         ? "error_message_redacted"
@@ -64,7 +80,11 @@ export async function attachCustomerTaskReferences(
       row[field],
       "本次任务未完成，请核对任务状态后重试。",
     );
-    row[field] = `${message} ${await reference(row.id)}`;
+    const label =
+      family === "VIDEO" && validRef(row.short_ref)
+        ? `错误编号：${row.short_ref}`
+        : await reference(row.id);
+    row[field] = `${message} ${label}`;
     return row;
   }
   return visit(payload);

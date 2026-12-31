@@ -110,7 +110,7 @@ class ViralVideoPage:
     data_version: str | None = None
 
 
-def _row_to_video(row: Any) -> ViralVideo:
+def viral_video_from_row(row: Any) -> ViralVideo:
     mapping = dict(row)
     tags = json.loads(mapping.get("tags_json") or "[]")
     native = json.loads(mapping.get("native_json") or "{}")
@@ -285,7 +285,7 @@ def list_viral_videos(conn: BusinessConnection, *, platform: str, sort: str) -> 
         f"SELECT * FROM viral_videos WHERE platform=%s {_PUBLISHED_SQL} ORDER BY {order}",
         (platform,),
     ).fetchall()
-    return [_row_to_video(row) for row in rows]
+    return [viral_video_from_row(row) for row in rows]
 
 
 def reclaimable_viral_video_ids(
@@ -477,7 +477,7 @@ def _list_homepage_snapshot(
         version += f":{hashlib.sha256(term.encode()).hexdigest()}"
     if cursor is not None and expected != version:
         raise InvalidViralCursorError("viral video cursor data version changed")
-    collected = [_row_to_video(row) for row in result["rows"]]
+    collected = [viral_video_from_row(row) for row in result["rows"]]
     items = collected[:limit]
     has_more = len(collected) > limit
     return ViralVideoPage(
@@ -523,7 +523,7 @@ def get_viral_video(conn: BusinessConnection, *, platform: str, video_id: str) -
         """,
         (platform, video_id),
     ).fetchone()
-    return _row_to_video(row) if row is not None else None
+    return viral_video_from_row(row) if row is not None else None
 
 
 def apply_customer_resolution(
@@ -720,7 +720,7 @@ def list_favorite_viral_videos(
         """,
         params,
     ).fetchall()
-    return [_row_to_video(row) for row in rows]
+    return [viral_video_from_row(row) for row in rows]
 
 
 def _encode_favorite_cursor(
@@ -816,7 +816,7 @@ def list_favorite_viral_video_page(
     has_more = len(rows) > limit
     page_rows = rows[:limit]
     return ViralVideoPage(
-        items=[_row_to_video(row) for row in page_rows],
+        items=[viral_video_from_row(row) for row in page_rows],
         total=int(result["total"]),
         has_more=has_more,
         next_cursor=(
@@ -851,6 +851,29 @@ def update_viral_cover(
         WHERE platform = %s AND video_id = %s
         """,
         (cover_key, platform, video_id),
+    )
+    if commit:
+        conn.commit()
+
+
+def update_viral_duration(
+    conn: BusinessConnection,
+    *,
+    platform: str,
+    video_id: str,
+    duration_ms: int,
+    commit: bool = True,
+) -> None:
+    """转存实测时长回填：仅补齐未知（<= 0）时长，避免覆盖上游或运营已确认的值."""
+    if duration_ms <= 0:
+        return
+    conn.execute(
+        """
+        UPDATE viral_videos
+        SET duration_ms = %s, updated_at = CURRENT_TIMESTAMP
+        WHERE platform = %s AND video_id = %s AND COALESCE(duration_ms, 0) <= 0
+        """,
+        (duration_ms, platform, video_id),
     )
     if commit:
         conn.commit()
@@ -924,7 +947,7 @@ def list_viral_discoveries(
     discoveries: list[ViralDiscovery] = []
     for row in rows:
         mapping = dict(row)
-        video = _row_to_video(mapping) if mapping.get("title") is not None else None
+        video = viral_video_from_row(mapping) if mapping.get("title") is not None else None
         discoveries.append(
             ViralDiscovery(
                 platform=str(mapping["d_platform"]),

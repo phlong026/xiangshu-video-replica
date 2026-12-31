@@ -107,7 +107,9 @@ GATE_SECONDS=$((SECONDS - GATE_STARTED))
 if [ -n "${INCREMENTAL_GATE}" ]; then
   GATE_LOG="${INCREMENTAL_GATE}"
 else
-  GATE_LOG="$(ls -t .shard-logs/full-gate-*.log 2>/dev/null | head -1 || true)"
+  # 与 run-full-gate.sh 同一处日志目录：门禁把证据写到 CI_SHARD_LOG_DIR 时，
+  # 这里若只看工作区的 .shard-logs/，取到的是上一轮的旧日志。
+  GATE_LOG="$(ls -t "${CI_SHARD_LOG_DIR:-.shard-logs}"/full-gate-*.log 2>/dev/null | head -1 || true)"
 fi
 # git-dir 而非字面 .git/：linked worktree 里 .git 是文件，真实 gitdir 在主仓
 # .git/worktrees/<name>/ 下（2026-11-11 集成实战踩坑：六段门禁全绿后栽在这里）。

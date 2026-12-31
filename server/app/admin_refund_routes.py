@@ -15,9 +15,7 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import uuid
 
 import psycopg
 from fastapi import APIRouter, Request, Response
@@ -28,11 +26,11 @@ from app.admin_auth_routes import AdminReader, FundsWriter
 from app.admin_customer_routes import (
     DEFAULT_LIST_LIMIT,
     MAX_LIST_LIMIT,
-    _write_with_idempotency,
 )
+from app.admin_refund_funding import TENANT_RECEIPT_EVIDENCE
+from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
-from app.db_pg import MissingDatabaseConfigError, pg_transaction
 from app.sql_pagination import page_bounds
 
 router = APIRouter(prefix="/api/control", tags=["admin-refunds"])
@@ -62,7 +60,7 @@ JOIN wallet_transactions tx
 
 
 # 只认新退款同事务追加的来源证据；历史记录保持可见，但不能自动获得可退付资格。
-REFUND_SOURCE_EVIDENCE = """EXISTS (
+REFUND_SOURCE_EVIDENCE = f"""EXISTS (
  SELECT 1 FROM admin_refund_allocations proof
  JOIN billing_credit_lots source_lot ON source_lot.id=proof.credit_lot_id
  JOIN wallet_transactions source_charge ON source_charge.id=source_lot.id
@@ -76,7 +74,8 @@ REFUND_SOURCE_EVIDENCE = """EXISTS (
    AND source_order.package_id IS NULL AND source_order.package_snapshot_json IS NULL
    AND source_order.amount_fen>0 AND source_order.paid_at IS NOT NULL
    AND ((source_order.provider='zpay' AND length(trim(source_order.provider_trade_no))>0)
-     OR (source_order.provider='wechat_native' AND length(trim(source_order.transaction_id))>0))
+     OR (source_order.provider='wechat_native' AND length(trim(source_order.transaction_id))>0)
+     OR {TENANT_RECEIPT_EVIDENCE})
    AND proof.source_credits=source_order.credits
    AND proof.source_credits=source_charge.available_delta
    AND proof.source_credits=source_lot.credits
@@ -93,6 +92,10 @@ class RefundExecutionRequest(AdminWriteRequest):
     channel: str = ""
     provider_ref: str = ""
     note: str = ""
+
+
+_service = AdminService(_UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE)
+_write_with_idempotency = _service.write
 
 
 @router.get("/refunds")
@@ -120,44 +123,41 @@ def list_refunds(
     elif executed == "done":
         clauses.append("re.adjustment_id IS NOT NULL")
     where = f"WHERE {' AND '.join(clauses)}"
-    try:
-        with pg_transaction() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT aa.id, target_user.id, target_user.username,
-                       target_user.display_name, aa.source_document_ref, aa.reason,
-                       aa.created_at, admin_user.username,
-                       COALESCE(tx.available_delta, 0),
-                       re.channel, re.provider_ref, re.executed_by_user_id,
-                       re.executed_at, executor.username, re.note,
-                       {REFUND_SOURCE_EVIDENCE}, original_order.merchant_order_no
-                FROM admin_adjustments aa
-                JOIN users target_user ON target_user.id = aa.target_user_id
-                JOIN users admin_user ON admin_user.id = aa.admin_user_id
-                {REFUND_FACT_JOIN}
-                LEFT JOIN refund_executions re ON re.adjustment_id = aa.id
-                LEFT JOIN users executor ON executor.id = re.executed_by_user_id
-                LEFT JOIN admin_refund_allocations allocation ON allocation.adjustment_id=aa.id
-                LEFT JOIN recharge_orders original_order
-                  ON original_order.id=allocation.original_recharge_order_id
-                {where}
-                ORDER BY aa.created_at DESC, aa.id DESC
-                LIMIT %s OFFSET %s
-                """,  # noqa: S608
-                (*params, bounded_limit, bounded_offset),
-            ).fetchall()
-            total_row = conn.execute(
-                f"""
-                SELECT COUNT(*) FROM admin_adjustments aa
-                JOIN users target_user ON target_user.id = aa.target_user_id
-                {REFUND_FACT_JOIN}
-                LEFT JOIN refund_executions re ON re.adjustment_id = aa.id
-                {where}
-                """,  # noqa: S608
-                params,
-            ).fetchone()
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT aa.id, target_user.id, target_user.username,
+                   target_user.display_name, aa.source_document_ref, aa.reason,
+                   aa.created_at, admin_user.username,
+                   COALESCE(tx.available_delta, 0),
+                   re.channel, re.provider_ref, re.executed_by_user_id,
+                   re.executed_at, executor.username, re.note,
+                   {REFUND_SOURCE_EVIDENCE}, original_order.merchant_order_no
+            FROM admin_adjustments aa
+            JOIN users target_user ON target_user.id = aa.target_user_id
+            JOIN users admin_user ON admin_user.id = aa.admin_user_id
+            {REFUND_FACT_JOIN}
+            LEFT JOIN refund_executions re ON re.adjustment_id = aa.id
+            LEFT JOIN users executor ON executor.id = re.executed_by_user_id
+            LEFT JOIN admin_refund_allocations allocation ON allocation.adjustment_id=aa.id
+            LEFT JOIN recharge_orders original_order
+              ON original_order.id=allocation.original_recharge_order_id
+            {where}
+            ORDER BY aa.created_at DESC, aa.id DESC
+            LIMIT %s OFFSET %s
+            """,  # noqa: S608
+            (*params, bounded_limit, bounded_offset),
+        ).fetchall()
+        total_row = conn.execute(
+            f"""
+            SELECT COUNT(*) FROM admin_adjustments aa
+            JOIN users target_user ON target_user.id = aa.target_user_id
+            {REFUND_FACT_JOIN}
+            LEFT JOIN refund_executions re ON re.adjustment_id = aa.id
+            {where}
+            """,  # noqa: S608
+            params,
+        ).fetchone()
     return {
         "items": [
             {
@@ -273,26 +273,20 @@ def mark_refund_execution(
             """,
             (adjustment_id, channel, provider_ref, actor.user_id, note),
         )
-        conn.execute(
-            "INSERT INTO audit_logs "
-            "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-            "VALUES (%s, %s, 'refund.execution.mark', 'refund_execution', %s, %s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                adjustment_id,
-                json.dumps(
-                    {
-                        "channel": channel,
-                        "channel_label": _CHANNEL_LABELS[channel],
-                        "provider_ref": provider_ref,
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="refund.execution.mark",
+            entity_type="refund_execution",
+            entity_id=adjustment_id,
+            metadata={
+                "channel": channel,
+                "channel_label": _CHANNEL_LABELS[channel],
+                "provider_ref": provider_ref,
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         logger.info(
             "refund execution marked: adjustment=%s channel=%s actor=%s request=%s",
@@ -310,13 +304,4 @@ def mark_refund_execution(
             "request_id": request_id,
         }
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _write_with_idempotency(request, response, actor, body, business)

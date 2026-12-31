@@ -16,6 +16,7 @@ import {
   reviewCharacterAsset,
 } from "./api";
 import { errorMessage } from "./errorMessage";
+import { DEFAULT_IMAGE_MODEL, ImageModelSelect } from "./ImageModelSelect";
 import "./legacy-panels.css";
 
 const VIEW_LABELS: Record<RequiredCharacterViewType, string> = {
@@ -44,10 +45,7 @@ const VERSION_STATUS_LABELS: Record<CharacterVersion["status"], string> = {
   REVIEWING: "待审核",
 };
 
-// 角色五视角按 gpt-image-2 竖版 1024x1536 生成：与简单人物上传链路的模型选型
-// 一致，且该模型输出 PNG，满足发布链路「必需 PNG」的约束。供应商名称不出现在界面。
 const CHARACTER_VERSION_PROVIDER = "apilio";
-const CHARACTER_VERSION_MODEL = "gpt-image-2";
 const POLL_INTERVAL_MS = 5000;
 
 function isActiveTask(task: CharacterGenerationTask): boolean {
@@ -84,6 +82,7 @@ export function CharacterVersionDialog({
     Partial<Record<RequiredCharacterViewType, string>>
   >({});
   const [busy, setBusy] = useState("");
+  const [model, setModel] = useState(DEFAULT_IMAGE_MODEL);
   const [revision, setRevision] = useState(0);
   const pollTimerRef = useRef(0);
   const submissionRef = useRef<{ fingerprint: string; key: string } | null>(
@@ -217,7 +216,7 @@ export function CharacterVersionDialog({
     try {
       const created = await createCharacterVersion(personaId, {
         provider: CHARACTER_VERSION_PROVIDER,
-        model: CHARACTER_VERSION_MODEL,
+        model,
         generation_params_json: {},
       });
       setVersion(created);
@@ -556,6 +555,16 @@ export function CharacterVersionDialog({
               创建后按正脸近景、正面半身、正面全身、左
               45°、左侧面五个视角各生成一张候选图； 全部批准后才能发布。
             </p>
+            <label htmlFor={`character-version-model-${personaId}`}>
+              生成模式
+              <ImageModelSelect
+                ariaLabel="角色版本生成模式"
+                disabled={busy !== ""}
+                id={`character-version-model-${personaId}`}
+                onChange={setModel}
+                value={model}
+              />
+            </label>
             <button
               className="primary-button"
               disabled={busy !== ""}
@@ -686,6 +695,16 @@ export function CharacterVersionDialog({
               })}
             </div>
             <div className="character-version-publish">
+              <label htmlFor={`character-version-model-${personaId}`}>
+                生成模式
+                <ImageModelSelect
+                  ariaLabel="角色版本生成模式"
+                  disabled={busy !== ""}
+                  id={`character-version-model-${personaId}`}
+                  onChange={setModel}
+                  value={model}
+                />
+              </label>
               <button
                 className="primary-button"
                 disabled={busy !== ""}

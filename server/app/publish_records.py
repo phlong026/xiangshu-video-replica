@@ -29,6 +29,7 @@ from app.materials import require_material
 from app.permissions import require_asset_access, require_not_auditor, write_audit
 from app.publish import PublishLeaseLostError
 from app.publishers.base import PublishResult
+from app.tenant_guard import require_company_access
 
 PLATFORMS: tuple[str, ...] = ("douyin", "wechat_channels", "xiaohongshu", "kuaishou")
 # 小红书没有协议发布器，本期只能扫码登录；记录表预留 platform 值。
@@ -322,6 +323,7 @@ def create_record(
         entity_type="publish_record",
         entity_id="new",
     )
+    require_company_access(conn, actor.id, publish=True)
     moment = now or _now()
     account = conn.execute(
         "SELECT id, platform, status, source FROM publish_browser_accounts "
@@ -502,6 +504,7 @@ def cancel_record(
 def retry_record(
     conn: BusinessConnection, *, actor: CurrentUser, record_id: str
 ) -> PublishRecordResponse:
+    require_company_access(conn, actor.id, publish=True)
     record = _require_owned_record(conn, actor_id=actor.id, record_id=record_id)
     if record["platform"] == "kuaishou" and record["status"] == "failed":
         require_not_auditor(
@@ -719,6 +722,26 @@ _PUBLISH_CANDIDATE_SQL = """
 """
 
 
+def _pause_unauthorized(conn: BusinessConnection, record_id: str) -> bool:
+    # 领取和实际外发之间可能已到期或撤权，不能只在创建排期时检查。
+    invalid = conn.execute(
+        """
+        UPDATE publish_records r SET status='failed', lease_owner=NULL, lease_expires_at=NULL,
+            error_message='授权已变更，请重新确认发布',updated_at=clock_timestamp()
+        FROM users u JOIN tenants t ON t.id=coalesce(u.parent_user_id,u.id)
+        LEFT JOIN tenant_memberships m ON m.user_id=u.id AND m.tenant_id=t.id
+        LEFT JOIN sub_account_permissions p ON p.user_id=u.id
+        WHERE r.id=%s AND r.user_id=u.id AND r.status IN ('queued','publishing')
+            AND r.submitted_at IS NULL AND
+            (u.is_active<>1 OR t.status<>'ACTIVE' OR t.valid_until<=clock_timestamp()
+                OR m.user_id IS NULL OR m.revoked_at IS NOT NULL
+                OR NOT coalesce(p.allow_publish_accounts,false))
+        RETURNING r.id""",
+        (record_id,),
+    ).fetchone()
+    return invalid is not None
+
+
 def claim_publish_work(
     conn: BusinessConnection,
     *,
@@ -744,6 +767,8 @@ def claim_publish_work(
         if row is None:
             return None
         record = dict(row)
+        if _pause_unauthorized(conn, str(record["id"])):
+            return None
         lease_token = uuid4().hex
         submission_key = uuid4().hex
         claimed = conn.execute(
@@ -783,6 +808,8 @@ def mark_record_submitted(conn: BusinessConnection, *, record_id: str, lease_tok
     超租约隔离才知道结果未知（转人工核对）而不是安全重排。围栏与 finalize
     同构，租约丢失返回 False，由调用方记日志放弃。
     """
+    if _pause_unauthorized(conn, record_id):
+        return False
     cursor = conn.execute(
         """
         UPDATE publish_records
@@ -796,6 +823,8 @@ def mark_record_submitted(conn: BusinessConnection, *, record_id: str, lease_tok
 
 def mark_kuaishou_record_submitted(conn: BusinessConnection, *, work: PublishWork) -> bool:
     """在实际点击前确认租约和扫码账号仍有效，独立事务提交后才允许点击。"""
+    if _pause_unauthorized(conn, work.record_id):
+        return False
     cursor = conn.execute(
         """
         UPDATE publish_records r
@@ -918,7 +947,14 @@ def finalize_publish_work(
                         work.row.get("storage_state_enc"),
                     ),
                 )
-        elif work.row["platform"] != "kuaishou" and work.attempt_count < MAX_ATTEMPTS:
+        elif (
+            work.row["platform"] != "kuaishou"
+            and work.attempt_count < MAX_ATTEMPTS
+            # 在途回执可能跨越停复用或撤权。企业排期发出后只允许人工再次确认。
+            and not conn.execute(
+                "SELECT 1 FROM tenant_memberships WHERE user_id=%s", (work.row["user_id"],)
+            ).fetchone()
+        ):
             outcome = "queued"
             cursor = conn.execute(
                 f"""

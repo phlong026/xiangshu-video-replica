@@ -1,8 +1,8 @@
 """视频号分享链接解析：登录态通道把分享口令换成无水印直链与统计。
 
 协议为三步链：登录态校验（``/api/getuserinfo``）→ 分享链接换取预览参数
-（``/api/weixin/get_parse_result``，返回 ``playable_url`` 里的 token 与
-exportId）→ 预览详情（``finder-preview/api/feed/get_feed_info``，返回
+（``/api/weixin/get_parse_result``，返回预览令牌及作品标识）→ 预览详情
+（``finder-preview/api/feed/get_feed_info``，按预览链接形态传 eid 或 shortUri，返回
 标题/作者/时长/互动数据与 h264/h265 直链）。直链是明文 MP4，可直接下载，
 无需走加密流解密——这正是链接导入条目与关键词采集条目（加密流）在媒体
 管线里分道的原因。
@@ -57,6 +57,15 @@ def _parse_failed(
     message: str = "视频号链接无法解析，请确认链接可正常访问后重试。",
 ) -> ViralLinkError:
     return ViralLinkError(422, "VIRAL_WECHAT_PARSE_FAILED", message, retryable=False)
+
+
+def _preview_failed() -> ViralLinkError:
+    return ViralLinkError(
+        422,
+        "VIRAL_WECHAT_PREVIEW_FAILED",
+        "已识别视频号分享链接，暂时无法读取作品详情。请确认作品可访问后重试。",
+        retryable=False,
+    )
 
 
 def _auth_expired() -> ViralLinkError:
@@ -137,6 +146,8 @@ class WechatLinkCredentials:
 class _ParsedShare:
     token: str
     export_id: str
+    preview_id: str
+    short_uri: str
 
 
 @dataclass(frozen=True)
@@ -148,6 +159,7 @@ class WechatFeedSnapshot:
     """
 
     export_id: str
+    video_id: str
     share_url: str
     title: str
     description: str
@@ -223,7 +235,7 @@ def _feed_cover_url(feed_info: Mapping[str, Any]) -> str | None:
 
 
 def _feed_published_at(feed_info: Mapping[str, Any]) -> int | None:
-    for key in ("createTime", "create_time", "publishTime"):
+    for key in ("createTime", "create_time", "publishTime", "createtime"):
         value = feed_info.get(key)
         if isinstance(value, (int, float)) and value > 0:
             # 秒级与毫秒级时间戳都出现过：按量级归一到秒。
@@ -233,15 +245,16 @@ def _feed_published_at(feed_info: Mapping[str, Any]) -> int | None:
 
 
 def _snapshot_from_feed(
-    data: Mapping[str, Any], *, export_id: str, share_url: str
+    data: Mapping[str, Any], *, parsed: _ParsedShare, share_url: str
 ) -> WechatFeedSnapshot:
     feed_info = _nested(data, "feedInfo")
     if not feed_info:
-        raise _parse_failed()
+        raise _preview_failed()
     author_info = _nested(data, "authorInfo")
     description = strip_highlight(_first_str(feed_info, ("description", "desc", "title")))
     return WechatFeedSnapshot(
-        export_id=export_id,
+        export_id=parsed.export_id,
+        video_id=parsed.export_id or f"sph-{parsed.short_uri}",
         share_url=share_url,
         title=description[:200] or "视频号视频",
         description=description[:2000],
@@ -250,18 +263,22 @@ def _snapshot_from_feed(
         avatar_url=_first_str(author_info, ("headImgUrl", "avatar", "avatarUrl")) or None,
         video_url=_feed_video_url(feed_info),
         duration_ms=_feed_duration_ms(feed_info),
-        likes=_feed_count(feed_info, ("likeCount", "likes", "like_count")),
-        comments=_feed_count(feed_info, ("commentCount", "comments", "comment_count")),
-        shares=_feed_count(feed_info, ("forwardCount", "shareCount", "shares")),
-        collects=_feed_count(feed_info, ("favoriteCount", "favCount", "collectCount")),
+        likes=_feed_count(feed_info, ("likeCount", "likes", "like_count", "likeCountFmt")),
+        comments=_feed_count(
+            feed_info, ("commentCount", "comments", "comment_count", "commentCountFmt")
+        ),
+        shares=_feed_count(feed_info, ("forwardCount", "shareCount", "shares", "forwardCountFmt")),
+        collects=_feed_count(
+            feed_info, ("favoriteCount", "favCount", "collectCount", "favCountFmt")
+        ),
         published_at=_feed_published_at(feed_info),
     )
 
 
 def to_resolved_link(snapshot: WechatFeedSnapshot) -> ResolvedViralLink:
-    """快照 → 现有链接导入模型；native 带上 share_url/export_id 两把钥匙.
+    """快照 → 现有链接导入模型；原分享链接供媒体失效后重取.
 
-    share_url 供媒体管线在直链过期后重取，export_id 供统计链路识别条目。
+    短链预览可能只给 shortUri，此时保留其稳定入库 ID，避免把短链码当成 exportId。
     """
     metadata = ResolvedViralMetadata(
         author_avatar=snapshot.avatar_url,
@@ -272,9 +289,12 @@ def to_resolved_link(snapshot: WechatFeedSnapshot) -> ResolvedViralLink:
         published_at=snapshot.published_at,
         tags=tuple(extract_wechat_tags(snapshot.description)),
     )
+    native = {"share_url": snapshot.share_url}
+    if snapshot.export_id:
+        native["export_id"] = snapshot.export_id
     return ResolvedViralLink(
         platform="wechat_channels",
-        video_id=snapshot.export_id,
+        video_id=snapshot.video_id,
         title=snapshot.title,
         author=snapshot.author,
         cover_url=snapshot.cover_url,
@@ -283,7 +303,7 @@ def to_resolved_link(snapshot: WechatFeedSnapshot) -> ResolvedViralLink:
         duration_ms=snapshot.duration_ms,
         source_description=snapshot.description,
         metadata=metadata,
-        native={"share_url": snapshot.share_url, "export_id": snapshot.export_id},
+        native=native,
     )
 
 
@@ -327,7 +347,15 @@ class WechatLinkClient:
         self._user_id = ""
 
     def resolve(self, raw_url: str, *, purpose: str) -> ResolvedViralLink:
-        return to_resolved_link(self.fetch_snapshot(raw_url))
+        snapshot = self.fetch_snapshot(raw_url)
+        if not snapshot.video_url:
+            raise ViralLinkError(
+                422,
+                "VIRAL_WECHAT_MEDIA_UNAVAILABLE",
+                "已读取视频号作品信息，暂未取得可下载视频。请稍后重试或上传原视频文件。",
+                retryable=False,
+            )
+        return to_resolved_link(snapshot)
 
     def check_login(self) -> str:
         """校验登录态并返回用户 ID；失效抛 VIRAL_WECHAT_AUTH_EXPIRED."""
@@ -338,7 +366,7 @@ class WechatLinkClient:
         user_id = self._ensure_user_id()
         parsed = self._parse_share_url(share_url, user_id=user_id)
         feed = self._fetch_feed(parsed)
-        return _snapshot_from_feed(feed, export_id=parsed.export_id, share_url=share_url)
+        return _snapshot_from_feed(feed, parsed=parsed, share_url=share_url)
 
     def fetch_statistics(self, share_url: str) -> WechatVideoDetail:
         """统计刷新回落：只补互动数与展示字段，不触发媒体下载."""
@@ -379,6 +407,8 @@ class WechatLinkClient:
             return json.loads(body)
         except HTTPError as exc:
             if exc.code in (401, 403):
+                if url.startswith(f"{FINDER_PREVIEW_BASE_URL}/"):
+                    raise _preview_failed() from exc
                 raise _auth_expired() from exc
             raise _service_failed(exc.code) from exc
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
@@ -421,29 +451,48 @@ class WechatLinkClient:
         raw_inner = data.get("data") if isinstance(data, Mapping) else None
         inner: Mapping[str, Any] = raw_inner if isinstance(raw_inner, Mapping) else {}
         playable = _first_str(inner, ("playable_url", "playableUrl"))
-        query = parse_qs(urlsplit(playable).query)
+        try:
+            target = urlsplit(playable)
+        except ValueError as exc:
+            raise _parse_failed() from exc
+        query = parse_qs(target.query)
         token = (query.get("token") or [""])[0]
-        export_id = (
-            _first_str(inner, ("wx_export_id", "export_id")) or (query.get("eid") or [""])[0]
-        )
-        if not token or not export_id:
-            # 预览参数缺失：可能是内容无权限或上游字段变化，按链接问题上报。
+        preview_id = (query.get("eid") or [""])[0]
+        export_id = _first_str(inner, ("wx_export_id", "export_id")) or preview_id
+        short_uri = ""
+        if (
+            target.hostname == "channels.weixin.qq.com"
+            and target.path == "/finder-preview/pages/sph"
+        ):
+            short_uri = (query.get("id") or [""])[0]
+            if not short_uri.isascii() or not short_uri.isalnum():
+                raise _parse_failed()
+        if not token or not (export_id or short_uri):
             raise _parse_failed()
-        return _ParsedShare(token=token, export_id=export_id)
+        return _ParsedShare(
+            token=token,
+            export_id=export_id,
+            preview_id=preview_id or export_id,
+            short_uri=short_uri,
+        )
 
     def _fetch_feed(self, parsed: _ParsedShare) -> Mapping[str, Any]:
-        payload = json.dumps(
-            {"baseReq": {"generalToken": parsed.token}, "exportId": parsed.export_id}
-        ).encode()
+        # 预览凭据应和预览地址里的标识一起使用，入库仍沿用原来的作品标识。
+        target = (
+            {"shortUri": parsed.short_uri} if parsed.short_uri else {"exportId": parsed.preview_id}
+        )
+        payload = json.dumps({"baseReq": {"generalToken": parsed.token}, **target}).encode()
         headers = self._finder_headers(extra={"Content-Type": "application/json"})
         data = self._request_json(
             f"{FINDER_PREVIEW_BASE_URL}/finder-preview/api/feed/get_feed_info",
             headers=headers,
             payload=payload,
         )
-        feed = data.get("data") if isinstance(data, Mapping) else None
+        if not isinstance(data, Mapping) or data.get("errCode") not in (None, 0, "0"):
+            raise _preview_failed()
+        feed = data.get("data")
         if not isinstance(feed, Mapping):
-            raise _parse_failed()
+            raise _preview_failed()
         return feed
 
 

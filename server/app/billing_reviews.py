@@ -12,7 +12,7 @@ from app.admin_customer_metrics import utc_text_timestamp
 from app.admin_write_contract import http_error
 from app.billing_reports import UNMETERED_DELIVERED_CHARGE, date_bounds
 from app.db_portable import BusinessConnection, BusinessRow
-from app.usage_billing import resolve_wallet_owner
+from app.oral_delivery import has_direct_result
 
 ReviewKind = Literal["cost", "revenue", "legacy_settlement"]
 ReviewState = Literal["evidence", "review", "verified", "unverifiable"]
@@ -179,22 +179,39 @@ def _verified_revenue(
         raise http_error(
             409, "REVENUE_PROOF_REQUIRED", "找不到这笔业务对应的扣分记录，请保留待核对。"
         )
-    # 子账号可能换过主账号，优先使用业务冻结时的实际付款钱包。
-    reserved_wallets = conn.execute(
-        "SELECT DISTINCT user_id FROM wallet_transactions "
-        "WHERE billing_operation_id=%s AND type='RESERVE' LIMIT 2",
-        (operation["id"],),
+    # 历史终态补录可能没有冻结列。核对与迁移采用相同证据，冲突时禁止确认，
+    # 不得按今天的上级推断，也不能把持钥人的操作流水当作其出资证明。
+    lots = [part.lot_id for part in funding if part.lot_id is not None]
+    payers = conn.execute(
+        """
+        WITH original AS (
+            SELECT id,user_id,payer_user_id,api_key_id,pricing_snapshot_json
+            FROM billing_operations WHERE id=%s
+        ), evidence AS (
+            SELECT payer_user_id AS payer,true AS confirmed FROM original
+            UNION ALL
+            SELECT w.user_id,true FROM wallet_transactions w
+            JOIN original b ON b.id=w.billing_operation_id
+            WHERE w.type='RESERVE' AND w.api_key_id IS NULL AND b.api_key_id IS NULL
+            UNION ALL
+            -- 只有批次而没有预占或原报价，不得挪用其他账号的实收。
+            SELECT lot.user_id,lot.user_id=b.user_id FROM billing_credit_lots lot
+            CROSS JOIN original b WHERE lot.id=ANY(%s)
+            UNION ALL
+            SELECT u.id,true FROM original b JOIN users u ON u.id=CASE
+                WHEN pg_input_is_valid(b.pricing_snapshot_json,'jsonb')
+                THEN b.pricing_snapshot_json::jsonb->>'quote_wallet_owner_id' END
+        )
+        SELECT payer,bool_or(confirmed) AS confirmed FROM evidence
+        WHERE payer IS NOT NULL GROUP BY payer LIMIT 2
+        """,
+        (operation["id"], lots),
     ).fetchall()
-    if operation["user_id"] is None or len(reserved_wallets) > 1:
+    if operation["user_id"] is None or len(payers) != 1 or not payers[0]["confirmed"]:
         raise http_error(
             409, "REVENUE_PROOF_REQUIRED", "这笔扣分的付款钱包无法确认，请保留待核对。"
         )
-    wallet_owner = (
-        str(reserved_wallets[0]["user_id"])
-        if reserved_wallets
-        else resolve_wallet_owner(conn, str(operation["user_id"]))
-    )
-    lots = [part.lot_id for part in funding if part.lot_id is not None]
+    wallet_owner = str(payers[0]["payer"])
     rows = conn.execute(
         f"""
         SELECT lot.id, lot.credits, ro.merchant_order_no, ro.amount_fen,
@@ -285,7 +302,12 @@ def save_review(
                  OR (g.archive_status='ARCHIVED'
                      AND NULLIF(trim(video_asset.storage_uri),'') IS NOT NULL)))
               OR (oral.status='SUCCEEDED' AND NULLIF(trim(oral_asset.storage_uri),'') IS NOT NULL)
-            ) AND EXISTS (
+            ) AS delivered,
+            oral.status, oral.vendor_task_id, oral.provider_charge_state, oral.submission_state,
+            oral.duration_sec, oral.result_asset_id, oral.provider_result_url,
+            (t.task_id IS NULL AND oral.owner_user_id=t.user_id
+              AND oral.billing_round=t.billing_round) AS same_oral_order,
+            EXISTS (
               SELECT 1 FROM wallet_transactions m
               WHERE m.user_id=t.user_id AND m.billing_round=t.billing_round
                 AND m.billing_operation_id IS NULL AND m.type IN ('RESERVE','SETTLE','RELEASE')
@@ -293,7 +315,7 @@ def save_review(
                   OR (t.oral_task_id IS NOT NULL AND m.oral_task_id=t.oral_task_id))
               HAVING count(*) FILTER (WHERE m.type='RESERVE')=1
                 AND count(*) FILTER (WHERE m.type='SETTLE')=1 AND sum(m.reserved_delta)=0
-            ) AS verified_source
+            ) AS closed_ledger
             FROM wallet_transactions t
             LEFT JOIN generation_tasks g ON g.id=t.task_id
             LEFT JOIN oral_tasks oral ON oral.id=t.oral_task_id
@@ -336,7 +358,13 @@ def save_review(
     if state == "verified":
         if not evidence_ref:
             raise http_error(422, "BILLING_REVIEW_REFERENCE_REQUIRED", "请填写凭证编号。")
-        if kind == "legacy_settlement" and not operation["verified_source"]:
+        if kind == "legacy_settlement" and not (
+            operation["closed_ledger"]
+            and (
+                operation["delivered"]
+                or (operation["same_oral_order"] and has_direct_result(dict(operation)))
+            )
+        ):
             raise http_error(
                 409, "BILLING_REVIEW_EVIDENCE_REQUIRED", "请核实原任务、交付结果和冻结扣分流水。"
             )

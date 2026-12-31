@@ -266,13 +266,18 @@ def _write_permissions(
 ) -> None:
     """Persist feature permissions with one canonical 'unrestricted' spelling.
 
-    The full grant deletes the row (no row == unrestricted); anything
-    narrower upserts. Keeps 'no row' and 'all granted' from drifting apart.
+    旧账号全开删除行。公司账号保留明确授权，避免后续新增业务自动开放。
     """
-    if is_all_permissions(
-        businesses=businesses,
-        allow_api_keys=allow_api_keys,
-        allow_publish_accounts=allow_publish_accounts,
+    if (
+        is_all_permissions(
+            businesses=businesses,
+            allow_api_keys=allow_api_keys,
+            allow_publish_accounts=allow_publish_accounts,
+        )
+        and not conn.execute(
+            "SELECT 1 FROM tenants t JOIN users u ON u.parent_user_id=t.id WHERE u.id=%s",
+            (sub_account_id,),
+        ).fetchone()
     ):
         conn.execute("DELETE FROM sub_account_permissions WHERE user_id = %s", (sub_account_id,))
         return

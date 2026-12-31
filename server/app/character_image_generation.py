@@ -39,12 +39,16 @@ from app.character_identity import (
 )
 from app.db_pg import is_customer_production
 from app.db_portable import BusinessConnection, BusinessRow
-from app.external_calls import external_call_context
-from app.operation_costs import begin_operation_cost, complete_operation_cost
+from app.media_tools import (
+    MediaToolFailed,
+    MediaToolUnavailable,
+    normalize_photo_to_png,
+    resolve_media_binary,
+)
 from app.permissions import require_role, write_audit
 from app.storage import (
     StorageAdapter,
-    StorageBackendUnavailable,
+    StoredObject,
     require_storage_match,
     storage_object_ref_from_uri,
 )
@@ -58,6 +62,9 @@ CHARACTER_GENERATION_LEASE_SECONDS = 120
 MAX_CHARACTER_GENERATION_ATTEMPTS = 3
 CHARACTER_RETRY_BASE_SECONDS = 1
 GENERATABLE_CHARACTER_VERSION_STATUSES = {"DRAFT", "GENERATING", "FAILED", "REVIEWING"}
+# 候选图入库前的归一上限：与快捷五视图一致，足以覆盖 2K 出图。
+CHARACTER_IMAGE_NORMALIZE_MAX_EDGE = 4096
+CHARACTER_IMAGE_NORMALIZE_MAX_PIXELS = 100_000_000
 
 
 @dataclass(frozen=True)
@@ -326,7 +333,12 @@ def create_character_generation_tasks(
                 from app.usage_billing import accept_operation
 
                 accept_operation(
-                    conn, user_id=actor.id, service="character", source_id=task_id, units=1
+                    conn,
+                    user_id=actor.id,
+                    service="character",
+                    source_kind="character_generation_task",
+                    source_id=task_id,
+                    units=1,
                 )
         conn.execute(
             "UPDATE character_versions SET status = 'GENERATING' WHERE id = %s",
@@ -460,352 +472,92 @@ def acquire_character_generation_task(
     locked_until = (
         datetime.now(UTC) + timedelta(seconds=CHARACTER_GENERATION_LEASE_SECONDS)
     ).isoformat()
-    try:
-        finalize_expired_character_generation_leases(conn)
-        row = conn.execute(
-            """
-            UPDATE character_generation_tasks
-            SET status = 'RUNNING', attempt = attempt + 1,
-                locked_by = %s, locked_until = %s, next_poll_at = NULL,
-                started_at = COALESCE(started_at::timestamptz, CURRENT_TIMESTAMP),
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = (
-                SELECT id FROM character_generation_tasks
-                WHERE (
-                    status = 'PENDING'
-                    OR (
-                        status = 'RUNNING'
-                        AND locked_until IS NOT NULL
-                        AND locked_until::timestamptz <= now()
-                    )
+    finalize_expired_character_generation_leases(conn)
+    row = conn.execute(
+        """
+        UPDATE character_generation_tasks
+        SET status = 'RUNNING', attempt = attempt + 1,
+            locked_by = %s, locked_until = %s, next_poll_at = NULL,
+            started_at = COALESCE(started_at::timestamptz, CURRENT_TIMESTAMP),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = (
+            SELECT id FROM character_generation_tasks
+            WHERE (
+                status = 'PENDING'
+                OR (
+                    status = 'RUNNING'
+                    AND locked_until IS NOT NULL
+                    AND locked_until::timestamptz <= now()
                 )
-                  AND attempt < max_attempts
-                  AND (next_poll_at IS NULL OR next_poll_at::timestamptz <= now())
-                  AND (
-                      locked_until IS NULL
-                      OR locked_until::timestamptz <= now()
-                  )
-                ORDER BY created_at, id
-                LIMIT 1
-                FOR UPDATE SKIP LOCKED
             )
-            RETURNING *
-            """,
-            (worker_id, locked_until),
-        ).fetchone()
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+              AND attempt < max_attempts
+              AND (next_poll_at IS NULL OR next_poll_at::timestamptz <= now())
+              AND (
+                  locked_until IS NULL
+                  OR locked_until::timestamptz <= now()
+              )
+            ORDER BY created_at, id
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+        )
+        RETURNING *
+        """,
+        (worker_id, locked_until),
+    ).fetchone()
     return cast(BusinessRow | None, row)
 
 
 def finalize_expired_character_generation_leases(conn: BusinessConnection) -> None:
     rows = conn.execute(
         """
-        SELECT * FROM character_generation_tasks
-        WHERE status = 'RUNNING'
-          AND attempt >= max_attempts
-          AND locked_until IS NOT NULL
-          AND locked_until::timestamptz <= now()
-        ORDER BY created_at, id
+        UPDATE character_generation_tasks
+        SET status = 'FAILED', error_code = 'CHARACTER_LEASE_EXPIRED',
+            error_message_redacted = 'character generation lease expired',
+            completed_at = CURRENT_TIMESTAMP, locked_by = NULL,
+            locked_until = NULL, next_poll_at = NULL, updated_at = CURRENT_TIMESTAMP
+        WHERE id IN (
+            SELECT id FROM character_generation_tasks
+            WHERE status = 'RUNNING' AND attempt >= max_attempts
+              AND locked_until::timestamptz <= now()
+            ORDER BY created_at, id FOR UPDATE SKIP LOCKED
+        )
+        RETURNING *
         """
     ).fetchall()
-    if not rows:
-        return
-
-    error = CharacterImageProviderFailed(
-        "CHARACTER_LEASE_EXPIRED",
-        "character generation lease expired",
-        retriable=False,
-    )
     version_ids: set[str] = set()
     for task in rows:
-        conn.execute(
-            """
-            UPDATE character_generation_tasks
-            SET status = 'FAILED', error_code = %s, error_message_redacted = %s,
-                completed_at = CURRENT_TIMESTAMP, locked_by = NULL,
-                locked_until = NULL, next_poll_at = NULL,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s
-            """,
-            (error.code, error.message_redacted, str(task["id"])),
-        )
         insert_character_worker_audit(
             conn,
             task=task,
             action="character_generation.lease_expired",
-            metadata={"attempt": int(task["attempt"]), "error_code": error.code},
+            metadata={"attempt": int(task["attempt"]), "error_code": task["error_code"]},
         )
         version_ids.add(str(task["character_version_id"]))
-    for version_id in version_ids:
+    for version_id in sorted(version_ids):
         update_character_version_generation_status(conn, version_id=version_id)
 
 
-def run_next_character_generation_task(
-    conn: BusinessConnection,
-    *,
-    worker_id: str,
-    storage: StorageAdapter,
-    provider: CharacterImageProvider | None = None,
-    lease: BusinessRow | None = None,
-) -> CharacterGenerationTask | None:
-    if lease is None:
-        task = acquire_character_generation_task(conn, worker_id=worker_id)
-    else:
-        task = lease
-    if task is None:
-        return None
-    # 本任务的图片服务调用都归到这条人物视图记录（P0-9），重试轮次一并带上。
-    with external_call_context(
-        "CHARACTER_VIEW_IMAGE", str(task["id"]), attempt=int(task["attempt"])
-    ):
-        return _run_character_generation_task(
-            conn, worker_id=worker_id, storage=storage, provider=provider, task=task
-        )
-
-
-def _run_character_generation_task(
-    conn: BusinessConnection,
-    *,
-    worker_id: str,
-    storage: StorageAdapter,
-    provider: CharacterImageProvider | None,
-    task: BusinessRow,
-) -> CharacterGenerationTask | None:
-    cost_record_id = ""
-    cost_completed = False
-    try:
-        request = load_character_image_request(conn, task=task, storage=storage)
-        selected_provider = resolve_character_image_provider(
-            conn,
-            provider=provider,
-            provider_name=str(task["provider"]),
-        )
-        cost_record_id = begin_operation_cost(
-            conn,
-            source_type="character_generation_task",
-            source_id=f"{task['id']}:{task['attempt']}",
-            subject="character_sheet_image",
-            user_id=str(task["created_by"]),
-            metadata={"view_type": str(task["view_type"])},
-        )
-        result = selected_provider.generate_view(request)
-        complete_operation_cost(conn, record_id=cost_record_id, usage_amount=1)
-        cost_completed = True
-        validate_character_image_result(result)
-        try:
-            auto_quality = inspect_character_asset(result.content, view_type=request.view_type)
-        except ValueError as exc:
-            raise CharacterImageProviderFailed(
-                "CHARACTER_PROVIDER_INVALID_RESPONSE",
-                "character image provider returned an invalid response",
-                retriable=False,
-            ) from exc
-    except CharacterImageProviderFailed as exc:
-        if not cost_completed:
-            complete_operation_cost(conn, record_id=cost_record_id, usage_amount=None)
-        return finish_character_generation_failure(
-            conn,
-            task=task,
-            worker_id=worker_id,
-            error=exc,
-        )
-    except (KeyError, OSError, StorageBackendUnavailable, ValueError) as exc:
-        if not cost_completed:
-            complete_operation_cost(conn, record_id=cost_record_id, usage_amount=None)
-        logger.warning("Character source asset could not be read: %s", type(exc).__name__)
-        return finish_character_generation_failure(
-            conn,
-            task=task,
-            worker_id=worker_id,
-            error=CharacterImageProviderFailed(
-                "CHARACTER_STORAGE_UNAVAILABLE",
-                "character source or output storage is unavailable",
-                retriable=True,
-            ),
-        )
-
-    try:
-        require_character_generation_lease_owned(conn, task=task, worker_id=worker_id)
-        require_character_generation_context_active(conn, task=task)
-    except CharacterGenerationLeaseLost:
-        return record_stale_character_generation_result(
-            conn,
-            task=task,
-            worker_id=worker_id,
-            provider_task_id=result.provider_task_id,
-            cost_amount=result.cost_amount,
-        )
-    except CharacterImageProviderFailed as exc:
-        return finish_character_generation_failure(
-            conn,
-            task=task,
-            worker_id=worker_id,
-            error=exc,
-            provider_task_id=result.provider_task_id,
-            cost_amount=result.cost_amount,
-        )
-
-    core_asset_id = str(uuid4())
-    character_asset_id = str(uuid4())
+def view_source_uri(conn: BusinessConnection, task: BusinessRow) -> str:
+    require_view_access(conn, task)
     snapshot = decode_object(task["request_snapshot_json"])
-    object_key = generated_character_asset_key(
-        owner_user_id=str(snapshot["owner_user_id"]),
-        persona_id=str(snapshot["persona_id"]),
-        version_id=str(task["character_version_id"]),
-        view_type=cast(RequiredCharacterViewType, str(task["view_type"])),
-        asset_id=core_asset_id,
-    )
-    try:
-        stored = storage.put_object(object_key, result.content, content_type=result.content_type)
-    except (OSError, StorageBackendUnavailable, ValueError) as exc:
-        logger.warning("Character image could not be archived: %s", type(exc).__name__)
-        return finish_character_generation_failure(
-            conn,
-            task=task,
-            worker_id=worker_id,
-            error=CharacterImageProviderFailed(
-                "CHARACTER_STORAGE_UNAVAILABLE",
-                "character source or output storage is unavailable",
-                retriable=True,
-            ),
-            provider_task_id=result.provider_task_id,
-            cost_amount=result.cost_amount,
-        )
-
-    try:
-        require_character_generation_lease_owned(conn, task=task, worker_id=worker_id)
-        require_character_generation_context_active(conn, task=task)
-        conn.execute(
-            """
-            INSERT INTO assets (
-                id, project_id, kind, storage_uri, sha256, size_bytes,
-                content_type, created_by_user_id, metadata_json
-            )
-            VALUES (%s, NULL, 'character_generated_image', %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                core_asset_id,
-                stored.uri,
-                stored.sha256,
-                stored.size,
-                stored.content_type,
-                task["created_by"],
-                encode_json(
-                    {
-                        "candidate_number": int(task["candidate_number"]),
-                        "character_version_id": str(task["character_version_id"]),
-                        "generation_task_id": str(task["id"]),
-                        "view_type": str(task["view_type"]),
-                    }
-                ),
-            ),
-        )
-        conn.execute(
-            """
-            INSERT INTO character_assets (
-                id, character_version_id, asset_id, view_type,
-                candidate_number, generation_task_id, auto_quality_json,
-                review_status, is_published_selection
-            )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, 'NOT_REVIEWED', 0)
-            """,
-            (
-                character_asset_id,
-                str(task["character_version_id"]),
-                core_asset_id,
-                str(task["view_type"]),
-                int(task["candidate_number"]),
-                str(task["id"]),
-                encode_json(auto_quality),
-            ),
-        )
-        updated = conn.execute(
-            """
-            UPDATE character_generation_tasks
-            SET status = 'SUCCEEDED', provider_task_id = %s, error_code = NULL,
-                error_message_redacted = NULL, cost_amount = %s,
-                completed_at = CURRENT_TIMESTAMP,
-                locked_by = NULL, locked_until = NULL, next_poll_at = NULL,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
-            """,
-            (
-                result.provider_task_id,
-                result.cost_amount,
-                str(task["id"]),
-                worker_id,
-                int(task["attempt"]),
-            ),
-        )
-        if updated.rowcount != 1:
-            raise CharacterGenerationLeaseLost
-        from app.usage_billing import finish_source
-
-        finish_source(conn, str(task["id"]), units=1, succeeded=True)
-        update_character_version_generation_status(
-            conn,
-            version_id=str(task["character_version_id"]),
-        )
-        insert_character_worker_audit(
-            conn,
-            task=task,
-            action="character_generation.succeeded",
-            metadata={"character_asset_id": character_asset_id},
-        )
-        conn.commit()
-    except CharacterGenerationLeaseLost:
-        conn.rollback()
-        delete_character_object_quietly(storage, object_key)
-        return record_stale_character_generation_result(
-            conn,
-            task=task,
-            worker_id=worker_id,
-            provider_task_id=result.provider_task_id,
-            cost_amount=result.cost_amount,
-        )
-    except CharacterImageProviderFailed as exc:
-        conn.rollback()
-        delete_character_object_quietly(storage, object_key)
-        return finish_character_generation_failure(
-            conn,
-            task=task,
-            worker_id=worker_id,
-            error=exc,
-            provider_task_id=result.provider_task_id,
-            cost_amount=result.cost_amount,
-        )
-    except Exception:
-        conn.rollback()
-        delete_character_object_quietly(storage, object_key)
-        raise
-    return get_character_generation_task(conn, str(task["id"]))
-
-
-def load_character_image_request(
-    conn: BusinessConnection,
-    *,
-    task: BusinessRow,
-    storage: StorageAdapter,
-) -> CharacterImageRequest:
-    snapshot = decode_object(task["request_snapshot_json"])
-    require_character_generation_context_active(conn, task=task)
-    source_asset_id = str(snapshot.get("source_asset_id", ""))
-    source_asset = conn.execute(
-        "SELECT * FROM assets WHERE id = %s",
-        (source_asset_id,),
+    source = conn.execute(
+        "SELECT storage_uri FROM assets WHERE id = %s AND sha256 = %s",
+        (str(snapshot.get("source_asset_id", "")), str(snapshot.get("source_sha256", ""))),
     ).fetchone()
-    if source_asset is None or str(source_asset["sha256"]) != str(
-        snapshot.get("source_sha256", "")
-    ):
+    if source is None:
         raise CharacterImageProviderFailed(
             "CHARACTER_VERSION_SOURCE_MISSING",
             "character version source asset is missing or changed",
             retriable=False,
         )
-    reference = storage_object_ref_from_uri(str(source_asset["storage_uri"]))
+    return str(source["storage_uri"])
+
+
+def load_character_image_request(
+    storage: StorageAdapter, task: BusinessRow, source_uri: str
+) -> CharacterImageRequest:
+    reference = storage_object_ref_from_uri(source_uri)
+    snapshot = decode_object(task["request_snapshot_json"])
     require_storage_match(storage, reference)
     source_content = storage.get_object(reference.key)
     if hashlib.sha256(source_content).hexdigest() != str(snapshot.get("source_sha256", "")):
@@ -830,50 +582,145 @@ def load_character_image_request(
     )
 
 
-def require_character_generation_context_active(
-    conn: BusinessConnection,
-    *,
-    task: BusinessRow,
-) -> BusinessRow:
-    version = read_version_row(conn, str(task["character_version_id"]))
-    if str(version["status"]) not in GENERATABLE_CHARACTER_VERSION_STATUSES:
+def require_view_access(conn: BusinessConnection, task: BusinessRow) -> None:
+    # 每次跨出事务后都重读同一份租约和授权快照，不复用外呼前的权限。
+    current = conn.execute(
+        """
+        SELECT v.status AS version_status, i.status, i.authorization_status,
+               i.authorization_expires_at, i.source_quality_status
+        FROM character_generation_tasks t
+        JOIN character_versions v ON v.id = t.character_version_id
+        JOIN character_personas p ON p.id = v.persona_id
+        JOIN person_identities i ON i.id = p.identity_id
+        WHERE t.id = %s AND t.status = 'RUNNING' AND t.locked_by = %s AND t.attempt = %s
+        """,
+        (task["id"], task["locked_by"], task["attempt"]),
+    ).fetchone()
+    if current is None:
+        raise CharacterGenerationLeaseLost
+    if current["version_status"] not in GENERATABLE_CHARACTER_VERSION_STATUSES:
         raise CharacterImageProviderFailed(
             "CHARACTER_VERSION_NOT_GENERATABLE",
             "character version is not generatable",
             retriable=False,
         )
-    persona = read_persona_row(conn, str(version["persona_id"]))
-    identity = read_identity_row(conn, str(persona["identity_id"]))
-    if not effective_identity_is_active(identity):
+    if not effective_identity_is_active(current):
         raise CharacterImageProviderFailed(
             "IDENTITY_NOT_ACTIVE",
             "character identity is not active",
             retriable=False,
         )
-    return version
 
 
-def require_character_generation_lease_owned(
+def view_object_key(task: BusinessRow, core_asset_id: str) -> str:
+    snapshot = decode_object(task["request_snapshot_json"])
+    try:
+        return generated_character_asset_key(
+            owner_user_id=str(snapshot["owner_user_id"]),
+            persona_id=str(snapshot["persona_id"]),
+            version_id=str(task["character_version_id"]),
+            view_type=cast(RequiredCharacterViewType, str(task["view_type"])),
+            asset_id=core_asset_id,
+        )
+    except (KeyError, ValueError) as exc:
+        raise CharacterImageProviderFailed(
+            "CHARACTER_VERSION_SOURCE_MISSING",
+            "character version storage context is missing or invalid",
+            retriable=False,
+        ) from exc
+
+
+def inspect_view(
+    result: CharacterImageResult, request: CharacterImageRequest
+) -> tuple[CharacterImageResult, dict[str, object]]:
+    validate_character_image_result(result)
+    try:
+        result = _normalize_character_image_result(result)
+        return result, inspect_character_asset(result.content, view_type=request.view_type)
+    except ValueError as exc:
+        raise CharacterImageProviderFailed(
+            "CHARACTER_PROVIDER_INVALID_RESPONSE",
+            "character image provider returned an invalid response",
+            retriable=False,
+        ) from exc
+
+
+def publish_character_view(
     conn: BusinessConnection,
     *,
     task: BusinessRow,
-    worker_id: str,
+    result: CharacterImageResult,
+    auto_quality: dict[str, object],
+    core_asset_id: str,
+    stored: StoredObject,
 ) -> None:
-    current = conn.execute(
+    require_view_access(conn, task)
+    character_asset_id = str(uuid4())
+    conn.execute(
         """
-        SELECT status, locked_by, attempt
-        FROM character_generation_tasks
-        WHERE id = %s
+        INSERT INTO assets (
+            id, project_id, kind, storage_uri, sha256, size_bytes,
+            content_type, created_by_user_id, metadata_json
+        )
+        VALUES (%s, NULL, 'character_generated_image', %s, %s, %s, %s, %s, %s)
         """,
-        (str(task["id"]),),
-    ).fetchone()
-    if (
-        current is None
-        or str(current["status"]) != "RUNNING"
-        or str(current["locked_by"]) != worker_id
-        or int(current["attempt"]) != int(task["attempt"])
-    ):
+        (
+            core_asset_id,
+            stored.uri,
+            stored.sha256,
+            stored.size,
+            stored.content_type,
+            task["created_by"],
+            encode_json(
+                {
+                    "candidate_number": int(task["candidate_number"]),
+                    "character_version_id": str(task["character_version_id"]),
+                    "generation_task_id": str(task["id"]),
+                    "view_type": str(task["view_type"]),
+                }
+            ),
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO character_assets (
+            id, character_version_id, asset_id, view_type,
+            candidate_number, generation_task_id, auto_quality_json,
+            review_status, is_published_selection
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, 'NOT_REVIEWED', 0)
+        """,
+        (
+            character_asset_id,
+            str(task["character_version_id"]),
+            core_asset_id,
+            str(task["view_type"]),
+            int(task["candidate_number"]),
+            str(task["id"]),
+            encode_json(auto_quality),
+        ),
+    )
+    updated = conn.execute(
+        """
+        UPDATE character_generation_tasks
+        SET status = 'SUCCEEDED', provider_task_id = %s, error_code = NULL,
+            error_message_redacted = NULL, cost_amount = %s,
+            completed_at = CURRENT_TIMESTAMP,
+            locked_by = NULL, locked_until = NULL, next_poll_at = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
+        """,
+        (
+            result.provider_task_id,
+            result.cost_amount,
+            str(task["id"]),
+            task["locked_by"],
+            int(task["attempt"]),
+        ),
+    )
+    if updated.rowcount != 1:
         raise CharacterGenerationLeaseLost
+    _finish_view(conn, task, "succeeded", {"character_asset_id": character_asset_id})
 
 
 def delete_character_object_quietly(storage: StorageAdapter, object_key: str) -> None:
@@ -899,6 +746,38 @@ def character_image_content_matches(content_type: str, content: bytes) -> bool:
     return False
 
 
+def _normalize_character_image_result(result: CharacterImageResult) -> CharacterImageResult:
+    """非 PNG 候选图归一为标准 PNG 再入库。
+
+    供应商网关在不同模型下会返回 PNG/JPEG/WebP 任一格式，生成校验三种都放行，
+    但人工审核后的发布校验只接受 PNG——若原样入库，管理员会看到候选、批准后
+    却在最后一步失败。PNG 原样保留；归一失败是付费已发生的确定性失败，不再重试。
+    """
+    content_type = result.content_type.split(";", 1)[0].strip().lower()
+    if content_type == "image/png":
+        return result
+    try:
+        normalized = normalize_photo_to_png(
+            resolve_media_binary("ffmpeg"),
+            result.content,
+            exif_orientation=None,
+            max_edge=CHARACTER_IMAGE_NORMALIZE_MAX_EDGE,
+            max_pixels=CHARACTER_IMAGE_NORMALIZE_MAX_PIXELS,
+        )
+    except (MediaToolUnavailable, MediaToolFailed) as exc:
+        raise CharacterImageProviderFailed(
+            "CHARACTER_PROVIDER_INVALID_RESPONSE",
+            "character image provider returned an undecodable image",
+            retriable=False,
+        ) from exc
+    return CharacterImageResult(
+        content=normalized,
+        content_type="image/png",
+        provider_task_id=result.provider_task_id,
+        cost_amount=result.cost_amount,
+    )
+
+
 def validate_character_image_result(result: CharacterImageResult) -> None:
     if not character_image_content_matches(result.content_type, result.content):
         raise CharacterImageProviderFailed(
@@ -914,26 +793,49 @@ def validate_character_image_result(result: CharacterImageResult) -> None:
         )
 
 
-def finish_character_generation_failure(
-    conn: BusinessConnection,
-    *,
-    task: BusinessRow,
-    worker_id: str,
-    error: CharacterImageProviderFailed,
-    provider_task_id: str | None = None,
-    cost_amount: float | None = None,
-) -> CharacterGenerationTask:
-    attempt = int(task["attempt"])
-    max_attempts = int(task["max_attempts"])
-    should_retry = error.retriable and attempt < max_attempts
-    status = "PENDING" if should_retry else "FAILED"
-    next_poll_at = (
-        datetime.now(UTC)
-        + timedelta(seconds=CHARACTER_RETRY_BASE_SECONDS * (2 ** max(0, attempt - 1)))
-        if should_retry
-        else None
+def _finish_view(
+    conn: BusinessConnection, task: BusinessRow, outcome: str, metadata: dict[str, object]
+) -> None:
+    from app.usage_billing import finish_source
+
+    if outcome != "retry_scheduled":
+        succeeded = outcome == "succeeded"
+        finish_source(
+            conn,
+            str(task["id"]),
+            service="character",
+            source_kind="character_generation_task",
+            user_id=str(task["created_by"]),
+            units=int(succeeded),
+            succeeded=succeeded,
+        )
+    update_character_version_generation_status(conn, version_id=str(task["character_version_id"]))
+    insert_character_worker_audit(
+        conn, task=task, action=f"character_generation.{outcome}", metadata=metadata
     )
-    with conn:
+
+
+def fail_character_view(
+    conn: BusinessConnection,
+    task: BusinessRow,
+    error: CharacterImageProviderFailed | CharacterGenerationLeaseLost,
+    result: CharacterImageResult | None,
+) -> None:
+    attempt = int(task["attempt"])
+    if isinstance(error, CharacterGenerationLeaseLost):
+        metadata: dict[str, object] = {"attempt": attempt, "error_code": "CHARACTER_LEASE_LOST"}
+        if result:
+            metadata["cost_amount"] = result.cost_amount
+    else:
+        metadata = {"attempt": attempt, "error_code": error.code}
+        retry = error.retriable and attempt < int(task["max_attempts"])
+        status = "PENDING" if retry else "FAILED"
+        next_poll_at = (
+            datetime.now(UTC)
+            + timedelta(seconds=CHARACTER_RETRY_BASE_SECONDS * (2 ** max(0, attempt - 1)))
+            if retry
+            else None
+        )
         updated = conn.execute(
             """
             UPDATE character_generation_tasks
@@ -949,74 +851,25 @@ def finish_character_generation_failure(
                 status,
                 error.code,
                 error.message_redacted,
-                provider_task_id,
-                cost_amount,
+                result.provider_task_id if result else None,
+                result.cost_amount if result and result.cost_amount >= 0 else None,
                 status,
                 next_poll_at.isoformat() if next_poll_at is not None else None,
                 str(task["id"]),
-                worker_id,
+                task["locked_by"],
                 attempt,
             ),
         )
-        if updated.rowcount != 1:
-            insert_character_worker_audit(
-                conn,
-                task=task,
-                action="character_generation.stale_worker_ignored",
-                metadata={
-                    "attempt": attempt,
-                    "error_code": error.code,
-                    "worker_id": worker_id,
-                },
-            )
-            return get_character_generation_task(conn, str(task["id"]))
-        if not should_retry:
-            from app.usage_billing import finish_source
+        if updated.rowcount == 1:
+            _finish_view(conn, task, "retry_scheduled" if retry else "failed", metadata)
+            return
 
-            finish_source(conn, str(task["id"]), units=0, succeeded=False)
-        update_character_version_generation_status(
-            conn,
-            version_id=str(task["character_version_id"]),
-        )
-        insert_character_worker_audit(
-            conn,
-            task=task,
-            action=(
-                "character_generation.retry_scheduled"
-                if should_retry
-                else "character_generation.failed"
-            ),
-            metadata={"attempt": attempt, "error_code": error.code},
-        )
-    return get_character_generation_task(conn, str(task["id"]))
-
-
-def record_stale_character_generation_result(
-    conn: BusinessConnection,
-    *,
-    task: BusinessRow,
-    worker_id: str,
-    provider_task_id: str,
-    cost_amount: float,
-) -> CharacterGenerationTask:
-    error = CharacterImageProviderFailed(
-        "CHARACTER_LEASE_LOST",
-        "character generation result ignored after lease ownership changed",
-        retriable=False,
+    insert_character_worker_audit(
+        conn,
+        task=task,
+        action="character_generation.stale_worker_ignored",
+        metadata={**metadata, "worker_id": task["locked_by"]},
     )
-    with conn:
-        insert_character_worker_audit(
-            conn,
-            task=task,
-            action="character_generation.stale_worker_ignored",
-            metadata={
-                "attempt": int(task["attempt"]),
-                "cost_amount": cost_amount,
-                "error_code": error.code,
-                "worker_id": worker_id,
-            },
-        )
-    return get_character_generation_task(conn, str(task["id"]))
 
 
 def insert_character_worker_audit(
@@ -1048,47 +901,21 @@ def update_character_version_generation_status(
     *,
     version_id: str,
 ) -> None:
-    current = conn.execute(
-        "SELECT status FROM character_versions WHERE id = %s",
-        (version_id,),
-    ).fetchone()
-    if current is None or str(current["status"]) in {"PUBLISHED", "ARCHIVED"}:
-        return
-    counts = {
-        str(row["status"]): int(row["count"])
-        for row in conn.execute(
-            """
-            SELECT status, COUNT(*) AS count
-            FROM character_generation_tasks
-            WHERE character_version_id = %s
-            GROUP BY status
-            """,
-            (version_id,),
-        ).fetchall()
-    }
-    if counts.get("PENDING", 0) or counts.get("RUNNING", 0):
-        next_status = "GENERATING"
-    elif counts.get("SUCCEEDED", 0):
-        next_status = "REVIEWING"
-    else:
-        next_status = "FAILED"
+    # 同一版本下不同视图可并发完成。锁住父行后再用下一条语句的新快照计算终态。
+    conn.execute("SELECT id FROM character_versions WHERE id = %s FOR NO KEY UPDATE", (version_id,))
     conn.execute(
-        "UPDATE character_versions SET status = %s WHERE id = %s",
-        (next_status, version_id),
+        """
+        UPDATE character_versions SET status = (
+            SELECT CASE
+                WHEN bool_or(status IN ('PENDING', 'RUNNING')) THEN 'GENERATING'
+                WHEN bool_or(status = 'SUCCEEDED') THEN 'REVIEWING'
+                ELSE 'FAILED' END
+            FROM character_generation_tasks WHERE character_version_id = %s
+        )
+        WHERE id = %s AND status NOT IN ('PUBLISHED', 'ARCHIVED')
+        """,
+        (version_id, version_id),
     )
-
-
-def get_character_generation_task(
-    conn: BusinessConnection,
-    task_id: str,
-) -> CharacterGenerationTask:
-    row = conn.execute(
-        "SELECT * FROM character_generation_tasks WHERE id = %s",
-        (task_id,),
-    ).fetchone()
-    if row is None:
-        raise character_not_found("CHARACTER_GENERATION_TASK_NOT_FOUND", "角色生成任务不存在。")
-    return character_task_from_row(row)
 
 
 def require_character_provider_configured(
@@ -1102,7 +929,9 @@ def require_character_provider_configured(
     # 延迟导入：character_image_provider 顶层引用本模块的类型，避免成环。
     from app.character_image_provider import (
         APILIO_CHARACTER_PROVIDER,
+        METASO_H3_IMAGE_PROVIDER,
         load_apilio_character_provider,
+        load_metaso_h3_image_character_provider,
     )
 
     if provider_name == APILIO_CHARACTER_PROVIDER:
@@ -1112,6 +941,14 @@ def require_character_provider_configured(
             503,
             "CHARACTER_PROVIDER_NOT_CONFIGURED",
             "当前角色图片 Provider 尚未配置，请先在管理端保存图像服务配置。",
+        )
+    if provider_name == METASO_H3_IMAGE_PROVIDER:
+        if load_metaso_h3_image_character_provider(conn) is not None:
+            return
+        raise character_error(
+            503,
+            "CHARACTER_PROVIDER_NOT_CONFIGURED",
+            "H3 生图服务尚未配置密钥，请先在管理端保存 H3 API Key。",
         )
     raise character_error(
         503,
@@ -1154,7 +991,9 @@ def character_provider_for_name(
     # 延迟导入：character_image_provider 顶层引用本模块的类型，避免成环。
     from app.character_image_provider import (
         APILIO_CHARACTER_PROVIDER,
+        METASO_H3_IMAGE_PROVIDER,
         load_apilio_character_provider,
+        load_metaso_h3_image_character_provider,
     )
 
     if provider_name == APILIO_CHARACTER_PROVIDER:
@@ -1165,6 +1004,15 @@ def character_provider_for_name(
             "CHARACTER_PROVIDER_NOT_CONFIGURED",
             "character image provider is not configured",
             # 配置是可恢复状态：任务回队列等管理员补齐，而不是立即判死。
+            retriable=True,
+        )
+    if provider_name == METASO_H3_IMAGE_PROVIDER:
+        h3_configured = load_metaso_h3_image_character_provider(conn) if conn is not None else None
+        if h3_configured is not None:
+            return h3_configured
+        raise CharacterImageProviderFailed(
+            "CHARACTER_PROVIDER_NOT_CONFIGURED",
+            "character image provider is not configured",
             retriable=True,
         )
     raise CharacterImageProviderFailed(

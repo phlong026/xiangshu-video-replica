@@ -84,6 +84,14 @@ def test_local_integrate_gates_and_rollback(tmp_path: Path, gate: str) -> None:
     )
     npm.chmod(0o755)
     env["PATH"] = str(tools) + os.pathsep + env["PATH"]
+    # 工作区里留一份更旧的门禁日志；本轮门禁的证据写在 CI_SHARD_LOG_DIR。
+    stale_logs = tmp_path / ".shard-logs"
+    stale_logs.mkdir()
+    (stale_logs / "full-gate-1.log").write_text("old\n", encoding="utf-8")
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    (evidence_dir / "full-gate-9.log").write_text("new\n", encoding="utf-8")
+    env["CI_SHARD_LOG_DIR"] = str(evidence_dir)
     command = [bash, "scripts/local-integrate.sh", "feature"]
     if gate != "full":
         command.extend(["--incremental-gate", "gate.sh"])
@@ -101,6 +109,13 @@ def test_local_integrate_gates_and_rollback(tmp_path: Path, gate: str) -> None:
         message = git("log", "main", "-1", "--format=%B")
         if gate == "full":
             assert "Local gate: check:full PASS" in message
+            # Git Bash 会混用路径分隔符，仍须精确指向本轮唯一的日志。
+            evidence = [
+                Path(line.removeprefix("Evidence: "))
+                for line in message.splitlines()
+                if line.startswith("Evidence: ")
+            ]
+            assert evidence == [evidence_dir / "full-gate-9.log"]
         else:
             assert "NOT rerun" in message
             assert "check:full PASS" not in message

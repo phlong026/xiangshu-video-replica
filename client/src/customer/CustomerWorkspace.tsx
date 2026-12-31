@@ -18,6 +18,7 @@ import {
   customerUpdateProfile,
 } from "../api";
 import { clearAccountResidue } from "../studio/draftResidue";
+import { clearPageCache } from "../studio/pageCache";
 import { StudioWorkspace } from "../studio/StudioWorkspace";
 import { CustomerAnnouncementCenter } from "./CustomerAnnouncementCenter";
 import { useCustomerConfirm } from "./CustomerConfirmDialog";
@@ -140,7 +141,12 @@ export function CustomerWorkspace({
   // replays effects while retaining state, so async rebinding leaves a gap.
   useLayoutEffect(() => {
     if (!currentCredential) return;
-    return attachCustomerSessionToken(currentCredential.token);
+    const release = attachCustomerSessionToken(currentCredential.token);
+    return () => {
+      release();
+      // 解绑、过期与换号同样卸载工作区，保留可恢复的草稿、支付单和幂等记录。
+      clearPageCache();
+    };
   }, [currentCredential]);
 
   useEffect(() => {

@@ -25,7 +25,8 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Protocol
@@ -60,6 +61,30 @@ def http_error(status: int, code: str, message: str) -> HTTPException:
     """The admin-domain error envelope: result-code metric + JSON detail."""
     set_current_result_code(code)
     return HTTPException(status_code=status, detail={"code": code, "message": message})
+
+
+def write_admin_audit(
+    conn: psycopg.Connection,
+    *,
+    actor_user_id: str,
+    action: str,
+    entity_type: str,
+    entity_id: str,
+    metadata: dict[str, object] | str,
+    compact: bool = False,
+) -> None:
+    """沿用调用方事务。已编码的元数据保留原始字节，包括排序、转义和空格。"""
+    if isinstance(metadata, str):
+        metadata_json = metadata
+    else:
+        metadata_json = json.dumps(
+            metadata, ensure_ascii=False, separators=(",", ":") if compact else None
+        )
+    conn.execute(
+        "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, entity_id, metadata_json) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (str(uuid.uuid4()), actor_user_id, action, entity_type, entity_id, metadata_json),
+    )
 
 
 def transaction_now_iso(conn: psycopg.Connection) -> str:
@@ -106,7 +131,7 @@ def request_hash(route: str, path_params: Mapping[str, str], body: BaseModel) ->
     """
     canonical: dict[str, object] = {
         "route": route,
-        "path_params": {name: path_params[name] for name in sorted(path_params)},
+        "path_params": dict(path_params),
         "body": body.model_dump(mode="json"),
     }
     if route.startswith("PATCH "):
@@ -116,17 +141,11 @@ def request_hash(route: str, path_params: Mapping[str, str], body: BaseModel) ->
         if explicit_nulls:
             # 保留既有普通请求指纹；显式清空必须与省略字段区分，否则重放会执行错语义。
             canonical["explicit_null_fields"] = explicit_nulls
-    payload = json.dumps(
-        canonical,
-        separators=(",", ":"),
-        sort_keys=True,
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return business_request_hash(canonical)
 
 
 def business_request_hash(content: Mapping[str, object]) -> str:
-    """业务事实指纹不包含操作者或请求封套，以便跨会话安全重放。"""
+    """按键排序，保留现有快照使用的紧凑 UTF-8 编码。"""
     payload = json.dumps(content, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -232,33 +251,38 @@ class DeferredHTTPWriteError(Exception):
         self.body: dict[str, object] = {"detail": {"code": code, "message": message}}
 
 
-def write_with_idempotency(
-    request: Request,
-    response: Response,
-    actor: AdminWriteActor,
-    body: AdminWriteContract,
-    business: Callable[[psycopg.Connection, str], dict[str, object]],
-    *,
-    success_status: int,
-    unavailable_code: str = "ACTIVATION_SERVICE_UNAVAILABLE",
-    unavailable_message: str = "Activation code management requires the PostgreSQL runtime.",
-) -> dict[str, object]:
-    """Run one admin write behind the idempotency snapshot layer.
+@dataclass(frozen=True)
+class AdminService:
+    """同一服务的读写共用不可用响应。身份、权限和业务校验仍由路由声明。"""
 
-    ``business`` receives the transaction connection and the request id and
-    returns the response payload; the payload is snapshotted before commit.
-    Callers keep plaintext codes out of it (No-Go red line) — the download
-    path bypasses this layer precisely because its response must not persist.
+    unavailable_code: str
+    unavailable_message: str
 
-    The 503 fail-closed code/message defaults to the activation lane; each
-    domain passes its own so the §13.2 client tables stay unambiguous.
-    """
-    idempotency_key, _reason = require_write_contract(request, body)
-    route = canonical_route(request)
-    fingerprint = request_hash(route, dict(request.path_params), body)
-    request_id = get_or_create_request_id(request)
-    try:
-        with pg_transaction() as conn:
+    @contextmanager
+    def transaction(self) -> Iterator[psycopg.Connection]:
+        try:
+            with pg_transaction() as conn:
+                yield conn
+        except (RuntimeError, MissingDatabaseConfigError) as exc:
+            # 其他 ValueError 是程序错误，不能伪装成服务不可用。
+            raise http_error(503, self.unavailable_code, self.unavailable_message) from exc
+
+    def write(
+        self,
+        request: Request,
+        response: Response,
+        actor: AdminWriteActor,
+        body: AdminWriteContract,
+        business: Callable[[psycopg.Connection, str], dict[str, object]],
+        *,
+        success_status: int = 200,
+    ) -> dict[str, object]:
+        """业务和快照一起提交。明文激活码下载禁止走快照路径。"""
+        idempotency_key, _reason = require_write_contract(request, body)
+        route = canonical_route(request)
+        fingerprint = request_hash(route, dict(request.path_params), body)
+        request_id = get_or_create_request_id(request)
+        with self.transaction() as conn:
             placeholder = begin_idempotent_write(
                 conn,
                 actor_user_id=actor.user_id,
@@ -312,19 +336,18 @@ def write_with_idempotency(
             )
             response.headers[REQUEST_ID_HEADER] = request_id
             deferred_error = deferred
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        # The PG runtime is unavailable (internal SQLite deployments) or the
-        # idempotency envelope state is malformed: fail closed. A bare
-        # ValueError deliberately does NOT map to 503 — MissingDatabaseConfigError
-        # is the only expected ValueError subclass here; any other ValueError is
-        # a real bug and surfaces as a 500 (assessment A3).
-        raise http_error(503, unavailable_code, unavailable_message) from exc
-    if deferred_error is not None:
-        # Re-raised only after the commit: the HTTPException handler builds a
-        # fresh response, so the request-id header set above does not ride it
-        # (the plain-raise error paths behave the same way).
-        raise HTTPException(
-            status_code=deferred_error.status_code,
-            detail=deferred_error.body["detail"],
-        ) from deferred_error
-    return payload
+        if deferred_error is not None:
+            # Re-raised only after the commit: the HTTPException handler builds a
+            # fresh response, so the request-id header set above does not ride it
+            # (the plain-raise error paths behave the same way).
+            raise HTTPException(
+                status_code=deferred_error.status_code,
+                detail=deferred_error.body["detail"],
+            ) from deferred_error
+        return payload
+
+
+# 保留历史上未单独指定 503 响应的路由契约。
+write_with_idempotency = AdminService(
+    "ACTIVATION_SERVICE_UNAVAILABLE", "Activation code management requires the PostgreSQL runtime."
+).write

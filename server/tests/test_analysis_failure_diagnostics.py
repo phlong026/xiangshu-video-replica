@@ -135,7 +135,7 @@ def test_provider_error_does_not_tell_users_to_retry_what_cannot_be_retried() ->
 
 
 def test_rate_limited_and_network_failures_keep_their_actionable_wording() -> None:
-    """限流和断网本来就有好文案，这次改动不能把它们弄丢。"""
+    """限流的文案本来就可执行，后续改动不能把它弄丢。"""
     limited = analysis_provider_error(
         AnalysisProviderFailed("429", http_status=429, failure_phase=HTTP_FAILURE_PHASE)
     )
@@ -143,12 +143,70 @@ def test_rate_limited_and_network_failures_keep_their_actionable_wording() -> No
     assert "限流" in str(limited.detail["message"])
     assert limited.status_code == 429
 
-    offline = analysis_provider_error(
-        AnalysisProviderFailed("URLError", failure_phase="network", retryable=True)
+
+def test_network_failure_wording_does_not_blame_the_customer_network() -> None:
+    """拆解请求由服务端发起：超时或断连是服务端到上游的问题，与客户网络无关。
+
+    近 30 天 8 个拆解任务因上游 240 秒无响应而失败，文案却让客户「检查网络」，
+    客户无从自救。超时与连接失败分开说，都只建议稍后重试。
+    """
+    timed_out = analysis_provider_error(
+        AnalysisProviderFailed(
+            "视频分析请求失败（TimeoutError）",
+            failure_phase="network",
+            retryable=True,
+            upstream_diagnostic={"failure_kind": "timeout"},
+        )
     )
-    assert isinstance(offline.detail, dict)
-    assert "网络" in str(offline.detail["message"])
-    assert offline.status_code == 503
+    assert isinstance(timed_out.detail, dict)
+    assert timed_out.detail["code"] == "ANALYSIS_PROVIDER_UNREACHABLE"
+    assert timed_out.detail["message"] == "视频拆解服务响应超时，请稍后重试。"
+    assert timed_out.status_code == 503
+
+    refused = analysis_provider_error(
+        AnalysisProviderFailed(
+            "视频分析请求失败（URLError）",
+            failure_phase="network",
+            retryable=True,
+            upstream_diagnostic={"failure_kind": "connect"},
+        )
+    )
+    assert isinstance(refused.detail, dict)
+    assert refused.detail["message"] == "暂时无法连接视频拆解服务，请稍后重试。"
+    assert refused.status_code == 503
+
+
+@pytest.mark.parametrize(
+    ("http_status", "reason"),
+    [
+        (413, "openai_error"),
+        (
+            500,
+            "get file data from '[已脱敏地址]' failed: "
+            "file size exceeds maximum allowed size: 64MB",
+        ),
+    ],
+)
+def test_oversized_reference_video_gets_an_actionable_message(
+    http_status: int, reason: str
+) -> None:
+    """参考视频过大时上游只回状态码或一段技术原因，客户看不出该怎么办。
+
+    生产上 39MB 的参考视频被 413 拒绝、66MB 以上报超过 64MB，成功过的最大体积
+    又有 43.6MB——没有可靠阈值，文案不写数字，只引导压缩或剪辑。
+    """
+    mapped = analysis_provider_error(
+        AnalysisProviderFailed(
+            f"视频拆解服务拒绝了请求（HTTP {http_status}）：{reason}",
+            http_status=http_status,
+            failure_phase=HTTP_FAILURE_PHASE,
+            upstream_diagnostic={"http_status": http_status, "reason": reason},
+        )
+    )
+    detail = mapped.detail
+    assert isinstance(detail, dict)
+    assert detail["code"] == "ANALYSIS_PROVIDER_FAILED"
+    assert detail["message"] == "参考视频文件过大，云端无法拆解；请压缩或剪辑视频后重试。"
 
 
 def test_http_rejection_exposes_a_structured_diagnostic_for_persistence(

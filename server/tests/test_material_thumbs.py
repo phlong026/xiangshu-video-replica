@@ -770,6 +770,102 @@ def test_image_probe_survives_thumbnail_failure(lane_env: str, pg: psycopg.Conne
     assert probed.thumbnail_jpeg is None
 
 
+def _record_oversized_video_transcode(
+    monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, object]]
+) -> None:
+    """把探测到的尺寸伪造成 4K，并记下传给兼容转码的参数。
+
+    夹具视频只有 1280×720；真实按 4K 转码既慢又吃内存，这里只核对调用方请求
+    的画幅与预设，转码本体仍按夹具原尺寸真实执行。
+    """
+    from dataclasses import replace
+
+    from app import materials
+
+    real_inspect = materials.inspect_media_bytes
+    real_normalize = materials.normalize_generated_video
+
+    def oversized_inspect(content: bytes, **kwargs: object):
+        inspected = real_inspect(content, **kwargs)
+        return replace(inspected, width=3840, height=2160)
+
+    def record_normalize(content: bytes, **kwargs: object):
+        calls.append(kwargs)
+        inspected = real_inspect(content, suffix=".mp4", expected_type="video")
+        return real_normalize(content, target_width=inspected.width, target_height=inspected.height)
+
+    monkeypatch.setattr(materials, "inspect_media_bytes", oversized_inspect)
+    monkeypatch.setattr(materials, "normalize_generated_video", record_normalize)
+
+
+def test_video_upload_probe_fits_compatible_copy_within_hd_canvas(
+    lane_env: str, pg: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """视频素材的兼容件按「长边 ≤1920、短边 ≤1080」等比收窄，并用更快的编码预设。
+
+    2026-12-18 生产三次全站 500 的元凶：4K 素材按原分辨率转码，单个 ffmpeg 约
+    2GB（本机复测 1494MB/6 秒片），7.4GB 宿主被拖进 OOM 与交换分区抖动；同一
+    片段降到 1080p 后实测 284MB。兼容件只用于播放与口播输入，不需要 4K。
+    """
+    from app import materials
+
+    storage = FakeStorageAdapter(provider="fake", bucket="matthumbs-tests")
+    content = make_test_video()
+    bus = BusinessConnection.postgres(pg)
+    intent = materials.create_material_upload_intent(
+        bus,
+        actor=employee_actor(),
+        storage=storage,
+        request=materials.MaterialUploadIntentRequest(
+            filename="clip.mp4", content_type="video/mp4", size_bytes=len(content)
+        ),
+    )
+    storage.put_object(intent.storage_key, content, content_type="video/mp4")
+    prepared = materials.prepare_material_upload(
+        bus, actor=employee_actor(), asset_id=intent.asset_id
+    )
+    calls: list[dict[str, object]] = []
+    _record_oversized_video_transcode(monkeypatch, calls)
+
+    probed = materials.probe_material_upload(prepared, storage=storage)
+
+    assert probed.compatible_asset_id is not None
+    # 画幅收窄交给转码函数按显示方向完成：调用方不得自行预算 1080p，那会绕过
+    # 「旋转 90° 时交换宽高」的处理，把竖拍视频塞进横屏画布留黑边。
+    assert [(call["target_width"], call["target_height"]) for call in calls] == [(3840, 2160)]
+    assert [call["cap_within_hd"] for call in calls] == [True]
+    assert [call["preset"] for call in calls] == ["veryfast"]
+
+
+def test_derivative_rebuild_fits_compatible_copy_within_hd_canvas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """缺失的兼容件就地重建时走同一画幅规则——这条路径同样跑在 API 进程里。"""
+    from app import materials
+
+    storage = FakeStorageAdapter(provider="fake", bucket="matthumbs-tests")
+    content = make_test_video()
+    object_key = "materials/original/employee_1/asset-1/source.mp4"
+    storage.put_object(object_key, content, content_type="video/mp4")
+    calls: list[dict[str, object]] = []
+    _record_oversized_video_transcode(monkeypatch, calls)
+
+    rebuilt = materials._rebuild_registered_video_derivative(
+        actor=employee_actor(),
+        storage=storage,
+        original_asset_id="asset-1",
+        object_key=object_key,
+        size_bytes=len(content),
+    )
+
+    assert rebuilt is not None and rebuilt["size_bytes"] > 0
+    # 画幅收窄交给转码函数按显示方向完成：调用方不得自行预算 1080p，那会绕过
+    # 「旋转 90° 时交换宽高」的处理，把竖拍视频塞进横屏画布留黑边。
+    assert [(call["target_width"], call["target_height"]) for call in calls] == [(3840, 2160)]
+    assert [call["cap_within_hd"] for call in calls] == [True]
+    assert [call["preset"] for call in calls] == ["veryfast"]
+
+
 def test_attach_records_thumbnail_key_for_image_assets(
     lane_env: str, pg: psycopg.Connection, fake_storage: FakeStorageAdapter
 ) -> None:

@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from urllib.error import HTTPError
 
 import pytest
 
-from app.payment_provider import MerchantConfig, OrderCloseUnsupported
+from app.payment_provider import (
+    DeploymentConfig,
+    MerchantConfig,
+    OrderCloseUnsupported,
+    OrderQueryError,
+)
 from app.zpay import (
     ZPayDeploymentConfig,
     ZPayMerchantConfig,
@@ -103,3 +109,89 @@ def test_zpay_query_distinguishes_rate_limit_from_gateway_error() -> None:
         )
 
     assert error.value.status_code == 429
+
+
+class _QueryResponse:
+    status = 200
+    headers: dict[str, str] = {}
+
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def __enter__(self) -> _QueryResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+    def read(self, amount: int = -1) -> bytes:
+        return self._body if amount < 0 else self._body[:amount]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_reason"),
+    [
+        ({"code": 0, "msg": "订单编号不存在"}, "order_not_found"),
+        ({"code": 0, "msg": "签名错误"}, None),
+    ],
+)
+def test_zpay_order_query_classifies_missing_order(
+    payload: dict[str, object], expected_reason: str | None
+) -> None:
+    """网关明确回"订单编号不存在"时给出机器可读 reason，区别于其他拒绝。"""
+    deployment = ZPayDeploymentConfig(
+        gateway_url="https://pay.example.test/submit",
+        query_url="https://pay.example.test/api",
+        notify_url="https://video.example.test/notify",
+        return_url="https://video.example.test/return",
+    )
+    merchant = ZPayMerchantConfig(pid="test-merchant", key="fixture", channel="alipay")
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def opener(_request: object, *, timeout: float) -> _QueryResponse:
+        del timeout
+        return _QueryResponse(body)
+
+    with pytest.raises(ZPayOrderQueryError) as error:
+        ZPayOrderQueryClient(opener=opener).query_order(
+            merchant=merchant, deployment=deployment, merchant_order_no="TEST-ORDER"
+        )
+    assert error.value.reason_code == expected_reason
+
+
+def test_zpay_provider_propagates_order_not_found_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = ZPayProvider()
+    deployment = DeploymentConfig(
+        notify_url="https://video.example.test/notify",
+        return_url="https://video.example.test/return",
+        gateway_url="https://pay.example.test/submit",
+    )
+    merchant = MerchantConfig(provider="zpay", raw={}, allowed_channels=("alipay",))
+    monkeypatch.setattr(
+        provider,
+        "_to_zpay_merchant",
+        lambda _merchant: ZPayMerchantConfig(pid="test-merchant", key="fixture", channel="alipay"),
+    )
+    monkeypatch.setattr(
+        provider,
+        "_to_zpay_deployment",
+        lambda _deployment: ZPayDeploymentConfig(
+            gateway_url=deployment.gateway_url,
+            query_url="https://pay.example.test/api",
+            notify_url=deployment.notify_url,
+            return_url=deployment.return_url,
+        ),
+    )
+
+    def rejected(self: object, **kwargs: object) -> object:
+        del self, kwargs
+        raise ZPayOrderQueryError("ZPay rejected the order query", reason_code="order_not_found")
+
+    monkeypatch.setattr(ZPayOrderQueryClient, "query_order", rejected)
+    with pytest.raises(OrderQueryError) as error:
+        provider.query_order(
+            merchant=merchant, deployment=deployment, merchant_order_no="OLD-ORDER"
+        )
+    assert error.value.reason_code == "order_not_found"

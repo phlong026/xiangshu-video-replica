@@ -318,6 +318,112 @@ def owner() -> CurrentUser:
     return CurrentUser(id="admin_u", username="admin_u", display_name="管理员", role="admin")
 
 
+def test_mixed_record_fields_and_auditor_redaction(records_dsn, seeded, owner):
+    from app.control_routes import list_generation_records
+
+    with psycopg.connect(records_dsn) as raw:
+        raw.execute(
+            """
+            INSERT INTO person_identities(id,owner_user_id,display_name,status)
+            VALUES ('person',%s,'人物','ACTIVE');
+            """,
+            (seeded["user"],),
+        )
+        raw.execute(
+            """
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json,status)
+            SELECT 'batch',project_id,created_by_user_id,'batch','hash','{}','QUEUED'
+            FROM analysis_tasks WHERE id=%s
+            """,
+            (seeded["ok"],),
+        )
+        raw.execute(
+            """
+            INSERT INTO generation_tasks(id,batch_id,generation_mode,provider,model,status,
+                archive_status,actual_cost,estimated_cost,provider_result_url,provider_task_id)
+            VALUES ('video','batch','I2V','metaso','video-model','SUCCEEDED','DIRECT',
+                0,8,'fake://video',' vendor '),
+                ('legacy','batch','I2V','fake_h3','old','FAILED','PENDING',NULL,4,NULL,NULL);
+            INSERT INTO versions(id,project_id,kind,version_number,payload_json,created_by_user_id)
+            SELECT 'first-version',project_id,'first_frame_candidates',1,
+                '{"candidates":[{"asset_id":"preview"}]}',created_by_user_id
+            FROM generation_batches WHERE id='batch';
+            INSERT INTO first_frame_tasks(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_json,result_json,status,result_version_id)
+            SELECT 'first',project_id,created_by_user_id,'first','hash','{"model":"request"}',
+                '{"execution":{"provider":"fake"}}','SUCCEEDED','first-version'
+            FROM generation_batches WHERE id='batch';
+            INSERT INTO character_sheet_tasks(id,created_by_user_id,identity_id,idempotency_key,
+                request_hash,request_json,operation,source_storage_uri,source_content_type,
+                source_sha256,source_size_bytes,status,result_json)
+            SELECT 'sheet',owner_user_id,id,'sheet','hash','{}','CREATE','fake://source',
+                'image/png',repeat('f',64),9,'SUCCEEDED',
+                '{"generation_source":"uploaded","contact_sheet_asset_id":"preview"}'
+            FROM person_identities WHERE id='person';
+            INSERT INTO oral_avatars(id,identity_id,owner_user_id,title,status,source_kind,
+                source_asset_id)
+            SELECT 'avatar','person',created_by_user_id,'分身','READY','VIDEO',asset_id
+            FROM analysis_tasks WHERE result_version_id IS NOT NULL;
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,reserved_credits,charged_credits,
+                state,completed_at)
+            SELECT 'clone-op',owner_user_id,'avatar_clone','oral',id,'{}','call',1,3,3,
+                'SUCCEEDED',now() FROM oral_avatars WHERE id='avatar';
+            INSERT INTO billing_attempts(id,operation_id,attempt_key,service,provider,
+                unit,cost_fen,state)
+            VALUES ('clone-attempt','clone-op','first','avatar_clone','demo','call',30,'ACTUAL')
+            """
+        )
+        raw.execute(
+            """
+            INSERT INTO oral_tasks(id,owner_user_id,identity_id,avatar_id,mode,title,status,
+                estimated_cost_fen,idempotency_key,vendor_task_id,error_message,updated_at)
+            SELECT 'oral',owner_user_id,identity_id,id,'TTS','口播','FAILED',1,'oral',
+                'vendor-oral','upstream overloaded','2026-09-21 12:00:00'
+            FROM oral_avatars WHERE id='avatar'
+            """
+        )
+        conn = BusinessConnection.postgres(raw)
+        page = list_generation_records(conn, owner, user_id=seeded["user"], limit=30, offset=0)
+        auditor = CurrentUser("auditor", "auditor", "审计员", "auditor")
+        audited = list_generation_records(conn, auditor, user_id=seeded["user"], limit=30, offset=0)
+        raw.rollback()
+
+    assert page.total == audited.total == 11
+    rows = {row.record_id: row for row in page.items}
+    video = rows["video"]
+    assert video.has_preview and video.provider_reference == "vendor"
+    assert (video.provider_cost, video.provider_cost_status) == (0, "ESTIMATED")
+    assert rows["legacy"].provider_cost == 4 and not rows["legacy"].has_preview
+    first = rows["first"]
+    assert (first.provider, first.model, first.result_reference) == (
+        "fake",
+        "request",
+        "first-version",
+    )
+    sheet = rows["sheet"]
+    assert (sheet.provider, sheet.project_id, sheet.result_reference) == ("uploaded", None, None)
+    for item in (first, sheet):
+        assert item.has_preview and item.provider_cost_status == "NOT_APPLICABLE"
+    avatar = rows["avatar"]
+    assert avatar.status == "SUCCEEDED" and avatar.operation == "AVATAR_CLONE"
+    assert avatar.charged_credits == 3
+    assert avatar.provider_cost is None and avatar.provider_cost_status == "UNAVAILABLE"
+    oral = rows["oral"]
+    assert (
+        oral.provider_reference == "vendor-oral" and oral.provider_message == "upstream overloaded"
+    )
+    assert oral.error_code == "ORAL_TASK_FAILED" and oral.error_message != oral.provider_message
+    assert oral.completed_at == "2026-09-21 12:00:00"
+    for original, redacted in zip(page.items, audited.items, strict=True):
+        expected = original.model_dump()
+        expected.update(
+            error_message=None, provider_message=None, upstream_reason=None, has_preview=False
+        )
+        assert redacted.model_dump() == expected
+
+
 def test_analysis_records_expose_failure_diagnostics_and_settled_evidence(
     records_dsn: str, seeded: dict[str, str], owner: CurrentUser
 ) -> None:

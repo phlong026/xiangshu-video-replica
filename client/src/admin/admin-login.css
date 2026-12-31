@@ -5,7 +5,15 @@
  * 契约见 entryContract.test.ts）。布局参考 Stripe / Vercel / 阿里云 RAM
  * 等运营后台登录门的共性：左品牌价值区 + 右表单卡，窄屏折叠单列。 */
 
-.admin-shell--gate {
+.admin-shell.admin-shell--gate {
+  --admin-bg:
+    radial-gradient(circle at 20% 35%, #282118, transparent 42%), #131313;
+  --admin-panel-strong: #1d1c1a;
+  --admin-copy-faint: #a49e95;
+  --admin-line: #37332d;
+  --admin-line-strong: #474136;
+  --admin-accent: var(--brand-accent, #c6a45f);
+  --admin-accent-strong: var(--brand-accent, #e0c17c);
   display: grid;
   place-items: center;
   padding: 24px;
@@ -31,7 +39,7 @@
 }
 
 .admin-login__brand-mark img {
-  width: min(100%, 260px);
+  width: 68px;
   height: auto;
   object-fit: contain;
   filter: invert(1) grayscale(1) sepia(1) saturate(3) hue-rotate(355deg);
@@ -52,46 +60,12 @@
   line-height: 1.8;
 }
 
-.admin-login__points {
-  display: grid;
-  gap: 10px;
-  margin: 0;
-  padding: 0;
-  color: var(--admin-copy-faint);
-  font-size: var(--font-label);
-  line-height: 1.7;
-  list-style: none;
-}
-
-.admin-login__points li {
-  position: relative;
-  padding-left: 18px;
-}
-
-.admin-login__points li::before {
-  content: "";
-  position: absolute;
-  top: 8px;
-  left: 0;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--admin-accent);
-  opacity: 0.75;
-}
-
 .admin-login__card {
   display: grid;
   gap: 14px;
   border: 1px solid var(--admin-line);
-  border-radius: 28px;
-  background:
-    linear-gradient(
-      180deg,
-      rgba(255, 255, 255, 0.03),
-      rgba(255, 255, 255, 0.01)
-    ),
-    var(--admin-panel-strong);
+  border-radius: 14px;
+  background: var(--admin-panel-strong);
   box-shadow: var(--admin-shadow);
   padding: clamp(24px, 3vw, 36px);
   backdrop-filter: blur(18px);
@@ -130,7 +104,7 @@
 .admin-login__control input {
   border: 1px solid var(--admin-line-strong);
   border-radius: 10px;
-  background: rgba(9, 12, 18, 0.55);
+  background: #131313;
   color: var(--admin-copy);
   caret-color: var(--admin-accent);
   min-height: 42px;
@@ -150,7 +124,7 @@
 .admin-login__control input:-webkit-autofill,
 .admin-login__control input:-webkit-autofill:hover,
 .admin-login__control input:-webkit-autofill:focus {
-  -webkit-box-shadow: 0 0 0 1000px #090c12 inset;
+  -webkit-box-shadow: 0 0 0 1000px #131313 inset;
   -webkit-text-fill-color: var(--admin-copy);
   caret-color: var(--admin-accent);
 }
@@ -225,12 +199,11 @@
 .admin-login__submit {
   min-height: 44px;
   margin-top: 4px;
-  background: linear-gradient(
-    135deg,
-    var(--admin-accent-strong),
-    var(--admin-accent)
+  background: var(
+    --brand-primary,
+    linear-gradient(135deg, var(--admin-accent-strong), var(--admin-accent))
   );
-  color: #201a0d;
+  color: var(--brand-ink, #201a0d);
   font-weight: 700;
 }
 
@@ -250,7 +223,7 @@
 
 .admin-login__link {
   background: transparent;
-  color: var(--admin-copy-faint);
+  color: var(--admin-accent-strong);
   font-size: var(--font-label);
   padding: 4px 0;
 }
@@ -260,12 +233,45 @@
 }
 
 @media (max-width: 900px) {
+  .admin-shell.admin-shell--gate {
+    padding: 16px;
+  }
   .admin-login {
     grid-template-columns: minmax(0, 1fr);
     width: min(460px, 100%);
+    gap: 24px;
   }
+  .admin-login__brand {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+  }
+  .admin-login__brand-mark img {
+    width: 48px;
+  }
+  .admin-login__card {
+    padding: 22px;
+  }
+}
 
-  .admin-login__points {
-    display: none;
+.admin-login__brand {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.admin-login__brand-mark strong {
+  color: var(--admin-accent);
+  font-size: var(--font-section);
+}
+.admin-login__brand-mark .brand-logo {
+  height: 68px;
+  flex: none;
+}
+@media (max-width: 900px) {
+  .admin-login__brand:has(.brand-logo) {
+    flex-direction: column;
+  }
+  .admin-login__brand-mark .brand-logo {
+    height: 48px;
   }
 }

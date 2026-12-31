@@ -4,7 +4,7 @@ import type {
   AlertNotificationPolicy,
   AlertRecipientCandidate,
 } from "../api.admin";
-import { GENERATION_RECORD_TYPE_LABELS } from "./ui/vocabulary";
+import { ALERT_RECORD_TYPE_LABELS } from "./ui/vocabulary";
 import "./alert-rules.css";
 
 export const ALERT_LABELS: Record<string, string> = {
@@ -13,7 +13,17 @@ export const ALERT_LABELS: Record<string, string> = {
   reconciliation: "资金对账",
   sensitive_events: "高敏操作",
   collection_budget: "采集预算80%",
+  provider_balance_error: "余额不足",
+  uncertain_generation_review: "成片待核对超时",
 };
+
+// 出现一次就该报的类别：数量阈值固定为 1，不提供输入，免得值守以为要凑样本。
+const FIXED_COUNT_KEYS = [
+  "failure_rate",
+  "collection_budget",
+  "provider_balance_error",
+  "uncertain_generation_review",
+];
 
 export function AlertRuleEditor({
   policies,
@@ -40,7 +50,8 @@ export function AlertRuleEditor({
         key: key as AlertNotificationPolicy["key"],
         enabled: true,
         threshold_count: 1,
-        window_minutes: 1440,
+        // 与服务端默认一致：余额不足的告警在充值后一小时内自行消退，其余 24 小时。
+        window_minutes: key === "provider_balance_error" ? 60 : 1440,
         channel: "email" as const,
         recipient_user_id: null,
       },
@@ -70,7 +81,7 @@ export function AlertRuleEditor({
         <h3>类型与错误码独立失败率</h3>
         {(rules ?? []).map((r) => (
           <p key={`${r.record_type}:${r.error_code ?? "*"}`}>
-            {GENERATION_RECORD_TYPE_LABELS[r.record_type] ?? "任务"} ·{" "}
+            {ALERT_RECORD_TYPE_LABELS[r.record_type] ?? "任务"} ·{" "}
             {r.error_code ?? "本类型整体"} · 阈值{r.threshold_percent}% ·
             最小样本{r.min_sample_size}
           </p>
@@ -96,7 +107,7 @@ export function AlertRuleEditor({
             />
             {ALERT_LABELS[policy.key]}启用
           </label>
-          {!["failure_rate", "collection_budget"].includes(policy.key) ? (
+          {!FIXED_COUNT_KEYS.includes(policy.key) ? (
             <label>
               {ALERT_LABELS[policy.key]}数量阈值
               <input
@@ -176,13 +187,11 @@ export function AlertRuleEditor({
                 patchRule(index, { record_type: e.target.value })
               }
             >
-              {Object.entries(GENERATION_RECORD_TYPE_LABELS).map(
-                ([key, label]) => (
-                  <option key={key} value={key}>
-                    {label}
-                  </option>
-                ),
-              )}
+              {Object.entries(ALERT_RECORD_TYPE_LABELS).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
             </select>
           </label>
           <label>

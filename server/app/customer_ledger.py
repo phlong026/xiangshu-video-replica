@@ -17,7 +17,7 @@ from typing import Any, Literal, cast
 
 import psycopg
 
-from app.billing_catalog import SERVICES
+from app.billing_catalog import SERVICES, VIDEO_SERVICES
 from app.sql_pagination import PAGE_CLAUSE
 from app.wallet_routes import (
     LedgerOutcome,
@@ -68,29 +68,53 @@ LEDGER_KEY_ORG_MATCH = (
     "WHERE sub.id = k.user_id AND sub.parent_user_id = wt.user_id))"
 )
 
-LEDGER_ROW_FROM = (
+_VIDEO_SERVICE_SQL = "op.service IN (" + ", ".join(f"'{s}'" for s in VIDEO_SERVICES) + ")"
+
+_KEYED_FROM = (
     " FROM wallet_transactions wt LEFT JOIN customer_api_keys k ON k.id = "
     "wt.api_key_id AND " + LEDGER_KEY_ORG_MATCH + " "
     "LEFT JOIN billing_operations op ON op.id=wt.billing_operation_id "
-    "AND (op.user_id=wt.user_id OR op.user_id=wt.actor_user_id) "
-    "LEFT JOIN recharge_orders credit_order ON credit_order.id = wt.recharge_order_id "
+    "AND op.user_id=COALESCE(wt.actor_user_id,wt.user_id) "
+    "AND (op.user_id=wt.user_id OR EXISTS (SELECT 1 FROM users sub "
+    "WHERE sub.id=op.user_id AND sub.parent_user_id=wt.user_id)) "
+)
+
+# 早期流水用原任务号合并周期。分项计费后只认本次 operation 的视频来源，
+# 同号其他服务、冲突的直接引用或无法核实创建人的批次都不补任务链接。
+LEDGER_TASK_ID_SQL = "CASE WHEN wt.billing_operation_id IS NULL THEN wt.task_id ELSE g.id END"
+LEDGER_TRANSACTION_FROM = (
+    _KEYED_FROM
+    + f"""
+    LEFT JOIN (generation_tasks g JOIN generation_batches b ON b.id=g.batch_id)
+      ON g.id=CASE
+          WHEN wt.billing_operation_id IS NULL THEN wt.task_id
+          WHEN {_VIDEO_SERVICE_SQL} AND wt.oral_task_id IS NULL
+            AND (wt.task_id IS NULL OR wt.task_id=op.source_id) THEN op.source_id
+        END
+      AND b.created_by_user_id=COALESCE(op.user_id,wt.actor_user_id,wt.user_id)
+"""
+)
+
+LEDGER_ROW_FROM = (
+    LEDGER_TRANSACTION_FROM
+    + "LEFT JOIN recharge_orders credit_order ON credit_order.id = wt.recharge_order_id "
     "AND credit_order.user_id = wt.user_id "
     "LEFT JOIN admin_adjustments credit_adjustment ON "
     "credit_adjustment.recharge_order_id = credit_order.id "
     "AND credit_adjustment.target_user_id = wt.user_id WHERE "
 )
 
-LEDGER_ROW_SELECT = """
+LEDGER_ROW_SELECT = f"""
             SELECT wt.id, wt.user_id, wt.type, wt.available_delta, wt.reserved_delta,
-                   wt.recharge_order_id, wt.task_id, wt.oral_task_id,
+                   wt.recharge_order_id, {LEDGER_TASK_ID_SQL}, wt.oral_task_id,
                    wt.billing_round, wt.created_at,
                    wt.api_key_id, k.token_group_id, k.label, k.credential_version, wt.auth_source,
                    wt.pricing_snapshot_json,
-                   (SELECT task.batch_id FROM generation_tasks task WHERE task.id = wt.task_id),
+                   g.batch_id,
                    CASE WHEN wt.type = 'CHARGE' THEN
                      COALESCE(credit_adjustment.source_document_type, credit_order.provider)
                    END, wt.billing_operation_id,
-                   (SELECT o.service FROM billing_operations o WHERE o.id=wt.billing_operation_id),
+                   op.service,
                    wt.actor_user_id,
                    (SELECT u.display_name FROM users u WHERE u.id=wt.actor_user_id),
                    -- P1-7：配对态按全量账本算，组内每行同值。分页把 RESERVE 与
@@ -127,11 +151,8 @@ def ledger_filter_clauses(
 ) -> tuple[list[str], list[object]]:
     """流水筛选 → SQL 子句与参数（**列表与 CSV 导出共用**）。
 
-    这两条路径此前各拼一套，于是同一组筛选在两边语义不同：导出「视频生成」查
-    ``op.service = 'video'`` 而列表查 ``task_id IS NOT NULL OR service IN
-    (video_768p, video_2k)``；``historical`` 一边映射成 ``IS NULL`` 一边做等值比较；
-    时间上界一边开区间一边闭区间。客户看到的现象是「界面有行、导出的 CSV 只有表头」。
-    共用一份是唯一能让两边不漂移的写法——新增筛选项只需要改这里一处。
+    仅无 operation 的早期周期按任务列分类。分项计费按服务分类，即使任务已缺失，
+    也要保留实际发生的消费，且同号的其他业务不能混入视频筛选。
     """
     # T29 组织范围：子 key 的归属行落在子账号名下（fk_wallet_api_key_owner），
     # 母账号的账单必须是「本人 ∪ 直接子账号」的并集，否则子 key 行全部隐身。
@@ -156,8 +177,10 @@ def ledger_filter_clauses(
     if business:
         clauses.append(
             {
-                "video": "(wt.task_id IS NOT NULL OR op.service IN ('video_768p','video_2k'))",
-                "oral": "(wt.oral_task_id IS NOT NULL OR op.service = 'oral')",
+                "video": f"((wt.billing_operation_id IS NULL AND wt.task_id IS NOT NULL) "
+                f"OR {_VIDEO_SERVICE_SQL})",
+                "oral": "((wt.billing_operation_id IS NULL AND wt.oral_task_id IS NOT NULL) "
+                "OR op.service = 'oral')",
                 "recharge": "wt.type = 'CHARGE'",
             }.get(business, "op.service = %s")
         )
@@ -250,14 +273,6 @@ def entry_key_of(row: WalletTransactionResponse) -> tuple[bool, str]:
     return False, row.id
 
 
-_KEYED_FROM = (
-    " FROM wallet_transactions wt "
-    "LEFT JOIN customer_api_keys k ON k.id = wt.api_key_id AND " + LEDGER_KEY_ORG_MATCH + " "
-    "LEFT JOIN billing_operations op ON op.id = wt.billing_operation_id "
-    "AND (op.user_id = wt.user_id OR op.user_id = wt.actor_user_id) WHERE "
-)
-
-
 def _has_row_sql(ledger_type: str) -> str:
     """条目 ``e`` 在全量账本里是否有 ``ledger_type`` 这一笔。
 
@@ -312,6 +327,7 @@ def entry_ctes(clauses: Sequence[str]) -> str:
         "CASE WHEN wt.billing_operation_id IS NULL AND "
         f"{_IS_CYCLE_SQL} THEN wt.billing_round END AS legacy_round"
         + _KEYED_FROM
+        + "WHERE "
         + " AND ".join(clauses)
         + "), entries AS (SELECT entry_key, bool_or(is_cycle) AS is_cycle, "
         "MAX(ledger_sequence) AS seq, MAX(created_at) AS latest_at, MAX(id) AS latest_id, "
@@ -480,11 +496,12 @@ def read_ledger_page(
             + "(wt.user_id = %s OR wt.user_id IN "
             + "(SELECT id FROM users WHERE parent_user_id = %s)) AND ("
             + " OR ".join(branches)
-            + ") ORDER BY (wt.ledger_sequence IS NULL), wt.ledger_sequence ASC, "
+            + ") AND (%s::text IS NULL OR wt.actor_user_id=%s) "
+            + "ORDER BY (wt.ledger_sequence IS NULL), wt.ledger_sequence ASC, "
             "wt.created_at ASC, wt.id ASC",
             # row_params 的首位本就是旧「单 owner」占位的参数，恰好复用为
             # 组织范围的第一个 owner 参数。
-            [wallet_owner_id, *row_params],
+            [wallet_owner_id, *row_params, sub_account_id, sub_account_id],
         ).fetchall()
         items = assemble_entries(page, [ledger_row_response(row) for row in rows])
 

@@ -21,15 +21,18 @@ import { GenerationRecordsPage } from "./admin/GenerationRecordsPage";
 import { GlobalSearch } from "./admin/GlobalSearch";
 import { OverviewPage } from "./admin/OverviewPage";
 import { PublishStatsPage } from "./admin/PublishStatsPage";
+import { ReplicaPipelinesPage } from "./admin/ReplicaPipelinesPage";
 import { ReportsPage } from "./admin/ReportsPage";
 import { SoftwareLicensesPage } from "./admin/SoftwareLicensesPage";
 import { SupportTicketsPage } from "./admin/SupportTicketsPage";
 import { SystemSettingsPage } from "./admin/SystemSettingsPage";
 import { TeamManagementSection } from "./admin/TeamManagementSection";
+import { TenantsPage } from "./admin/TenantsPage";
 import { TrainingMaterialsPage } from "./admin/TrainingMaterialsPage";
 import { shanghaiDate } from "./admin/ui/vocabulary";
 import { ViralAcquirePage } from "./admin/ViralAcquirePage";
 import { WorkerObservationsPage } from "./admin/WorkerObservationsPage";
+import companyIcon from "./assets/icons/house.svg";
 import "./admin/admin-account-diagnosis.css";
 import "./admin/admin-login.css";
 import "./admin/admin-training-materials.css";
@@ -49,7 +52,6 @@ import {
   readPublishStatsEnabled,
   recoverAdminPassword,
 } from "./api.admin";
-import zhongshuBrandLogo from "./assets/brand/zhongshu-logo-mark.svg";
 import activityIcon from "./assets/icons/activity.svg";
 import bellIcon from "./assets/icons/bell.svg";
 import chartIcon from "./assets/icons/chart-no-axes-combined.svg";
@@ -60,6 +62,7 @@ import flameIcon from "./assets/icons/flame.svg";
 import gaugeIcon from "./assets/icons/gauge.svg";
 import trainingIcon from "./assets/icons/graduation-cap.svg";
 import dashboardIcon from "./assets/icons/layout-dashboard.svg";
+import listVideoIcon from "./assets/icons/list-video.svg";
 import megaphoneIcon from "./assets/icons/megaphone.svg";
 import ticketIcon from "./assets/icons/message-square-warning.svg";
 import radarIcon from "./assets/icons/radar.svg";
@@ -73,6 +76,8 @@ import alertIcon from "./assets/icons/triangle-alert.svg";
 import userCogIcon from "./assets/icons/user-cog.svg";
 import usersIcon from "./assets/icons/users-round.svg";
 import walletIcon from "./assets/icons/wallet.svg";
+import { BrandLogo } from "./BrandIdentity";
+import { companyHint, forgetCompanyHint } from "./branding";
 
 type AuthPhase =
   | "checking"
@@ -101,6 +106,7 @@ export type AdminTab =
   | "reports"
   | "funds"
   | "customersMgmt"
+  | "tenants"
   | "softwareLicenses"
   | "customerLifecycle"
   | "announcements"
@@ -111,6 +117,7 @@ export type AdminTab =
   | "generationRecords"
   | "generationFailures"
   | "workerObservations"
+  | "replicaPipelines"
   | "accountDiagnosis"
   | "externalCalls"
   | "viralAcquire"
@@ -149,6 +156,11 @@ const tabGroups: Array<{
     id: "customers",
     label: "客户",
     tabs: [
+      {
+        id: "tenants",
+        label: "公司管理",
+        helper: "公司开通、授权期限与账务核对",
+      },
       {
         id: "customersMgmt",
         label: "客户列表",
@@ -204,6 +216,11 @@ const tabGroups: Array<{
         id: "workerObservations",
         label: "队列观测",
         helper: "任务积压、高龄任务与隔离区",
+      },
+      {
+        id: "replicaPipelines",
+        label: "一键复刻任务",
+        helper: "全站复刻任务进度与失败原因",
       },
       {
         id: "accountDiagnosis",
@@ -267,6 +284,7 @@ const tabPageTitles: Record<AdminTab, string> = {
   reports: "报表中心",
   funds: "资金中心",
   customersMgmt: "客户列表",
+  tenants: "公司管理",
   softwareLicenses: "软件授权",
   customerLifecycle: "客户运营",
   announcements: "公告与消息",
@@ -277,6 +295,7 @@ const tabPageTitles: Record<AdminTab, string> = {
   generationRecords: "生成记录",
   generationFailures: "失败诊断",
   workerObservations: "队列观测",
+  replicaPipelines: "一键复刻任务",
   accountDiagnosis: "诊断监控",
   externalCalls: "接口调用日志",
   viralAcquire: "爆款视频获取",
@@ -304,6 +323,7 @@ const tabReadPoints: Partial<Record<AdminTab, string>> = {
   generationFailures: "generation.read",
   accountDiagnosis: "generation.read",
   workerObservations: "generation.read",
+  replicaPipelines: "generation.read",
   alerts: "generation.read",
   externalCalls: "generation.read",
   viralAcquire: "content.read",
@@ -321,6 +341,7 @@ const navigationIcons: Record<AdminTab, string> = {
   reports: fileSpreadsheetIcon,
   funds: walletIcon,
   customersMgmt: usersIcon,
+  tenants: companyIcon,
   softwareLicenses: shieldCheckIcon,
   customerLifecycle: userCogIcon,
   announcements: megaphoneIcon,
@@ -331,6 +352,7 @@ const navigationIcons: Record<AdminTab, string> = {
   generationRecords: clapperboardIcon,
   generationFailures: alertIcon,
   workerObservations: activityIcon,
+  replicaPipelines: listVideoIcon,
   accountDiagnosis: gaugeIcon,
   externalCalls: serverCogIcon,
   viralAcquire: flameIcon,
@@ -488,6 +510,17 @@ function resetWorkspaceScroll() {
   }
 }
 
+function LoginBrand() {
+  return (
+    <section className="admin-login__brand">
+      <div className="admin-login__brand-mark">
+        <BrandLogo />
+      </div>
+      <h1>运营管理后台</h1>
+    </section>
+  );
+}
+
 export function AdminApp() {
   const [authPhase, setAuthPhase] = useState<AuthPhase>("checking");
   const [actor, setActor] = useState<AdminActorInfo | null>(null);
@@ -631,6 +664,7 @@ export function AdminApp() {
   const signedIn = actor !== null && authPhase === "ready";
   useEffect(() => {
     if (!signedIn) return;
+    forgetCompanyHint();
     let active = true;
     void readPublishStatsEnabled()
       .then((result) => {
@@ -862,13 +896,7 @@ export function AdminApp() {
     return (
       <main className="admin-shell admin-shell--gate">
         <div className="admin-login">
-          <section className="admin-login__brand">
-            <div className="admin-login__brand-mark">
-              <img alt="众墅之家" src={zhongshuBrandLogo} />
-            </div>
-            <h1>运营管理后台</h1>
-          </section>
-
+          <LoginBrand />
           <section className="admin-login__card" aria-label="后台登录">
             {error ? <PageBanner tone="error">{error}</PageBanner> : null}
             {notice ? <PageBanner tone="notice">{notice}</PageBanner> : null}
@@ -942,6 +970,16 @@ export function AdminApp() {
                 >
                   {authPending === "login" ? "正在登录…" : "登录后台"}
                 </button>
+                <a
+                  href={
+                    companyHint()
+                      ? `/admin/?companyAdmin=1&company=${companyHint()}`
+                      : "/admin/?companyAdmin=1"
+                  }
+                  className="admin-login__link"
+                >
+                  公司管理员登录
+                </a>
               </form>
             ) : null}
 
@@ -1088,11 +1126,15 @@ export function AdminApp() {
   const readOnlyFor = (point: string) => readOnly || !can(point);
   // 没有读权限的页面不渲染（地址栏手输进来也一样），显示说明而不是空白。
   const viewAllowed = (() => {
+    if (activeTab === "tenants")
+      return actor.role === "admin" && actor.is_super_admin === true;
     const point = tabReadPoints[activeTab];
     return point ? can(point) : true;
   })();
   const viewTab: AdminTab | null = viewAllowed ? activeTab : null;
   const tabVisible = (tab: AdminTab) => {
+    if (tab === "tenants")
+      return actor.role === "admin" && actor.is_super_admin === true;
     if (
       tab === "externalCalls" &&
       !(actor.role === "admin" && actor.is_super_admin)
@@ -1171,7 +1213,7 @@ export function AdminApp() {
           >
             <div className="admin-sidebar__top">
               <div className="admin-brand">
-                <img alt="众墅之家" src={zhongshuBrandLogo} />
+                <BrandLogo />
                 <span>AI 即创 · 运营管理后台</span>
               </div>
             </div>
@@ -1308,6 +1350,7 @@ export function AdminApp() {
 
             {/* 一个层级只导航一次（整改 T08）：总览不再放与左侧菜单重复的快捷栏，
               经营分析、生成记录也不再渲染与菜单同名的页内页签。 */}
+            {viewTab === "tenants" ? <TenantsPage /> : null}
             {viewTab === "overview" ? (
               <OverviewPage
                 readOnly={readOnly}
@@ -1492,6 +1535,9 @@ export function AdminApp() {
             ) : null}
             {viewTab === "workerObservations" ? (
               <WorkerObservationsPage readOnly={readOnly} />
+            ) : null}
+            {viewTab === "replicaPipelines" ? (
+              <ReplicaPipelinesPage readOnly={readOnly} />
             ) : null}
             {viewTab === "accountDiagnosis" ? (
               <AdminAccountDiagnosisPage readOnly={readOnly} />

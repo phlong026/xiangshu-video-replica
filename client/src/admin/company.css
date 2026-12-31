@@ -1,0 +1,161 @@
+.company-portal .company-body {
+  display: grid;
+  gap: 18px;
+  width: min(1140px, 100%);
+  grid-template-columns: minmax(0, 1fr);
+  margin: auto;
+}
+.company-portal .admin-header,
+.company-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 0;
+}
+.company-portal .admin-actions {
+  align-items: center;
+}
+.company-portal .admin-login__brand-mark h1 {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.company-portal .admin-login__brand-mark img.brand-logo {
+  filter: none;
+  mix-blend-mode: normal;
+}
+.company-portal a {
+  color: var(--brand-accent, var(--admin-accent-strong));
+}
+.company-portal button:not(.admin-login__submit) {
+  border: 1px solid var(--admin-line-strong);
+  background: var(--admin-panel-strong);
+  color: var(--admin-copy);
+  padding: 8px 14px;
+  border-radius: 8px;
+}
+.company-portal button:hover:not(:disabled) {
+  border-color: var(--brand-accent, var(--admin-accent));
+}
+.company-portal .admin-login__submit {
+  background: var(--brand-primary, var(--admin-accent));
+  color: var(--brand-ink, #141311);
+}
+.company-portal .admin-table-wrap {
+  overflow: auto;
+}
+.company-portal table {
+  white-space: nowrap;
+}
+.company-portal small {
+  display: block;
+  color: var(--admin-copy-soft);
+}
+.company-charges > button:first-child {
+  float: right;
+}
+.company-charges select {
+  max-width: 100%;
+  padding: 8px;
+  border: 1px solid var(--admin-line);
+  border-radius: 8px;
+  color: var(--admin-copy);
+  background: var(--admin-panel-strong);
+}
+.company-charges .admin-actions {
+  flex-wrap: wrap;
+}
+.company-charges summary {
+  cursor: pointer;
+  padding-block: 10px;
+}
+.company-charges ol {
+  margin: 0;
+  padding: 0;
+}
+.company-charges li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding-block: 12px;
+  border-top: 1px solid var(--admin-line);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.company-bar h2,
+.company-fields p {
+  margin: 0;
+}
+.company-metrics {
+  margin: 0;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 172px), 1fr));
+}
+.company-metrics div {
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--admin-line);
+  background: var(--admin-panel-strong);
+}
+.company-metrics dt {
+  color: var(--admin-copy-soft);
+}
+.company-metrics dd {
+  margin: 10px 0 0;
+  font-size: 22px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.company-fields {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.company-grants {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(136px, 1fr));
+  gap: 8px;
+}
+.company-portal .admin-dialog label {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+}
+.company-portal .admin-dialog label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+}
+.company-portal .admin-dialog input:not([type="checkbox"]),
+.company-fields textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 9px;
+  border-radius: 8px;
+  border: 1px solid var(--admin-line-strong);
+  background: var(--admin-bg);
+  color: var(--admin-copy);
+}
+.company-portal .admin-dialog input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--brand-primary, var(--admin-accent));
+}
+@media (max-width: 620px) {
+  .admin-shell.company-portal {
+    padding: 16px;
+  }
+  .company-portal .admin-dialog-overlay {
+    padding: 12px;
+  }
+  .company-portal .admin-dialog {
+    padding: 16px;
+  }
+}

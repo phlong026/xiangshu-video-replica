@@ -2,8 +2,11 @@ import { lazy, Suspense, useEffect, useState } from "react";
 // 客户 lane 基础与账户屏样式（F-01/P0-1 修复）：客户制品不含 styles.css，
 // 全局 reset、:root 令牌与激活/登录/配对等屏样式必须随本入口加载。
 import "./customer/customer-access.css";
+import { PublicBranding } from "./BrandIdentity";
+import { companyQuery, forgetCompanyHint } from "./branding";
 import { AccountAccessPage } from "./customer/AccountAccessPage";
 import { useAppUpdate } from "./customer/appUpdate";
+import { CustomerBrandGate } from "./customer/CustomerBrandGate";
 import { CustomerWelcomePage } from "./customer/CustomerWelcomePage";
 import { ForgotPasswordPage } from "./customer/ForgotPasswordPage";
 
@@ -12,6 +15,7 @@ import { SessionConflictDialog } from "./customer/SessionConflictDialog";
 import {
   type CustomerCredentialStore,
   customerCredentialStore,
+  isTauriRuntime,
   type RememberedLogin,
   useCustomerSession,
 } from "./customer/useCustomerSession";
@@ -93,6 +97,15 @@ function CustomerShell() {
 
 function CustomerSessionShell({ store }: { store: CustomerCredentialStore }) {
   const session = useCustomerSession(store);
+  useEffect(() => {
+    if (
+      session.screen === "session-expired" ||
+      session.screen === "session-replaced" ||
+      session.screen === "device-revoked" ||
+      (session.screen === "workspace" && !session.user)
+    )
+      forgetCompanyHint();
+  }, [session.screen, session.user]);
   const [accessOpen, setAccessOpen] = useState(
     () =>
       window.location.pathname === "/login" ||
@@ -149,13 +162,13 @@ function CustomerSessionShell({ store }: { store: CustomerCredentialStore }) {
     };
   }, []);
   function openAccess(mode: "login" | "register") {
-    window.history.pushState(null, "", `/${mode}`);
+    window.history.pushState(null, "", `/${mode}${companyQuery()}`);
     setAccessMode(mode);
     setAccessView("access");
     setAccessOpen(true);
   }
   function openForgotPassword() {
-    window.history.pushState(null, "", "/forgot");
+    window.history.pushState(null, "", `/forgot${companyQuery()}`);
     setAccessView("forgot");
     setAccessOpen(true);
   }
@@ -165,14 +178,16 @@ function CustomerSessionShell({ store }: { store: CustomerCredentialStore }) {
       return (
         <main className="centered-shell">
           <section className="login-card" aria-live="polite">
-            <span className="eyebrow">众墅之家 · AI 即创</span>
+            <span className="eyebrow">
+              {companyQuery() ? "创作工作台" : "众墅之家 · AI 即创"}
+            </span>
             <p className="login-hint">正在检查本机登录状态…</p>
           </section>
         </main>
       );
     case "login":
       return (
-        <>
+        <PublicBranding>
           {session.error && (
             <div className="customer-session-notice" role="alert">
               {session.error.message}
@@ -186,10 +201,11 @@ function CustomerSessionShell({ store }: { store: CustomerCredentialStore }) {
             // null 而不是退回欢迎页，否则读金库的这一瞬会闪出另一个屏。
             remembered === undefined ? null : (
               <AccountAccessPage
+                canRemember={isTauriRuntime()}
                 initialMode={accessMode}
                 onModeChange={openAccess}
                 onForgotPassword={openForgotPassword}
-                remembered={remembered}
+                remembered={companyQuery() ? null : remembered}
                 onSubmit={async (input) => {
                   await session.loginWithPassword(input);
                   // 只有登录成功才写入：登录失败时保存一份错口令，下次预填的就是
@@ -212,57 +228,74 @@ function CustomerSessionShell({ store }: { store: CustomerCredentialStore }) {
                 }}
                 onHome={() => {
                   setAccessOpen(false);
-                  window.history.replaceState(null, "", "/#studio/workbench");
+                  window.history.replaceState(
+                    null,
+                    "",
+                    `/${companyQuery()}#studio/workbench`,
+                  );
                 }}
               />
             )
           ) : (
             <CustomerWelcomePage onLogin={() => openAccess("login")} />
           )}
-        </>
+        </PublicBranding>
       );
     case "binding-conflict":
       // The conflict screen only exists with conflict metadata; the reducer
       // and this component dispatch together, so a null conflict here means
       // the dialog already cancelled and the screen fell back to login.
-      return session.conflict === null ? (
-        <LoginPage
-          onRetryLogin={() => void session.retryLogin()}
-          isBusy={session.isBusy}
-          error={session.error}
-          conflict={session.conflict}
-        />
-      ) : (
-        <SessionConflictDialog
-          conflict={session.conflict}
-          // FE-03: a failed switch must be visible. Independent switchError —
-          // the 409 that opened this screen also sits in session.error, and
-          // reusing it would show "切换失败" before any switch attempt.
-          error={session.switchError}
-          onCancel={session.cancelSessionSwitch}
-          // Return the switch promise: the dialog awaits onSwitch to keep
-          // its buttons disabled, so a discarded promise would let a second
-          // click start another switch with a new idempotency key.
-          onSwitch={() => session.switchSession()}
-        />
+      return (
+        <PublicBranding>
+          {session.conflict === null ? (
+            <LoginPage
+              onRetryLogin={() => void session.retryLogin()}
+              isBusy={session.isBusy}
+              error={session.error}
+              conflict={session.conflict}
+            />
+          ) : (
+            <SessionConflictDialog
+              conflict={session.conflict}
+              // FE-03: a failed switch must be visible. Independent switchError —
+              // the 409 that opened this screen also sits in session.error, and
+              // reusing it would show "切换失败" before any switch attempt.
+              error={session.switchError}
+              onCancel={session.cancelSessionSwitch}
+              // Return the switch promise: the dialog awaits onSwitch to keep
+              // its buttons disabled, so a discarded promise would let a second
+              // click start another switch with a new idempotency key.
+              onSwitch={() => session.switchSession()}
+            />
+          )}
+        </PublicBranding>
       );
     case "workspace":
-      // The workspace screen is only reachable after activate/login set the
-      // identity; the checking fallback below is unreachable in practice.
-      return session.user === null ? null : (
-        <Suspense fallback={<p role="status">正在加载工作台…</p>}>
-          <CustomerWorkspace
-            user={session.user}
-            sessionRuntime={session.sessionRuntime}
-            onLogout={session.logout}
-            store={store}
-            // F-01 review (P0-3): the workspace calls this when it lost the
-            // session locally (missing token / 401 without a lifecycle event).
-            // restartAfterExpiry is a guarded no-op from the workspace screen —
-            // the dedicated local expiry lands on the expired terminal instead.
-            onSessionExpired={session.expireSessionLocally}
-          />
-        </Suspense>
+      return session.user === null ? (
+        <main className="centered-shell" role="status">
+          正在退出登录…
+        </main>
+      ) : (
+        <CustomerBrandGate
+          user={session.user}
+          store={store}
+          onLogout={session.logout}
+          onExpired={session.expireSessionLocally}
+        >
+          <Suspense fallback={<p role="status">正在加载工作台…</p>}>
+            <CustomerWorkspace
+              user={session.user}
+              sessionRuntime={session.sessionRuntime}
+              onLogout={session.logout}
+              store={store}
+              // F-01 review (P0-3): the workspace calls this when it lost the
+              // session locally (missing token / 401 without a lifecycle event).
+              // restartAfterExpiry is a guarded no-op from the workspace screen —
+              // the dedicated local expiry lands on the expired terminal instead.
+              onSessionExpired={session.expireSessionLocally}
+            />
+          </Suspense>
+        </CustomerBrandGate>
       );
     case "session-expired":
       return (

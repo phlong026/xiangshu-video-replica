@@ -10,6 +10,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, cast
 from uuid import uuid4
 
+import cv2
+import numpy as np
 import psycopg
 import qrcode  # type: ignore[import-untyped]
 from fastapi import (
@@ -57,6 +59,8 @@ from app.customer_ledger import (
     ENTRY_KEY_SQL,
     LEDGER_ROW_FROM,
     LEDGER_ROW_SELECT,
+    LEDGER_TASK_ID_SQL,
+    LEDGER_TRANSACTION_FROM,
     LedgerBusiness,
     LedgerOutcomeFilter,
     disable_jit,
@@ -93,6 +97,7 @@ from app.settings import (
 from app.sql_pagination import PAGE_CLAUSE
 from app.sub_account_permissions import SERVICE_FEATURE
 from app.sub_account_quota import read_quota_used
+from app.tenant_guard import ledger_actor, spendable
 from app.usage_billing import resolve_wallet_owner
 from app.wallet_routes import (
     ConsumptionByBusinessItem,
@@ -1084,13 +1089,21 @@ def _native_order_deadline(
 def _native_payment_code_response(
     order_no: str, amount_fen: int, credits: int, code_url: str
 ) -> CustomerPaymentCodeResponse:
-    buffer = io.BytesIO()
-    qrcode.make(code_url).save(buffer, format="PNG")
+    qr = qrcode.QRCode()
+    qr.add_data(code_url)
+    # 矩阵已含四格静区，按原来的每格十像素放大，避免插值产生灰边。
+    modules = np.where(qr.get_matrix(), 0, 255).astype(np.uint8)
+    pixels = cv2.resize(
+        modules, None, fx=qr.box_size, fy=qr.box_size, interpolation=cv2.INTER_NEAREST
+    )
+    ok, png = cv2.imencode(".png", pixels, [cv2.IMWRITE_PNG_BILEVEL, 1])
+    if not ok:
+        raise RuntimeError("支付二维码编码失败")
     return CustomerPaymentCodeResponse(
         order_no=order_no,
         amount_fen=amount_fen,
         credits=credits,
-        qr_image_url="data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii"),
+        qr_image_url="data:image/png;base64," + base64.b64encode(png).decode("ascii"),
         payment_url=code_url,
     )
 
@@ -1271,9 +1284,10 @@ def read_customer_wallet(request: Request) -> WalletResponse:
                     "message": "The controlled payment rehearsal is not configured safely.",
                 },
             ) from exc
+        available, reserved = spendable(conn, wallet_owner_id, user_id, int(row[0]), int(row[1]))
         return WalletResponse(
-            available_credits=int(row[0]),
-            reserved_credits=int(row[1]),
+            available_credits=available,
+            reserved_credits=reserved,
             # Keep the legacy response field for desktop compatibility; on
             # the customer lane it represents the effective sale price.
             internal_unit_price_fen=billing["charged_unit_price_fen"],
@@ -1327,6 +1341,7 @@ def list_customer_wallet_transactions(
         # the organisation sits on the master's wallet (T2.10), including a
         # sub-account's consumption (attributed through actor_user_id).
         wallet_owner_id = resolve_wallet_owner(BusinessConnection.postgres(conn), user_id)
+        sub_account_id = ledger_actor(conn, wallet_owner_id, user_id, sub_account_id)
         clauses, params = ledger_filter_clauses(
             wallet_owner_id=wallet_owner_id,
             sub_account_id=sub_account_id,
@@ -1427,6 +1442,7 @@ def list_customer_wallet_ledger(
     with customer_read_transaction(request) as (conn, user_id):
         # 与余额、逐笔流水同一套钱包归属：子账号的消费记在母账号钱包上。
         wallet_owner_id = resolve_wallet_owner(BusinessConnection.postgres(conn), user_id)
+        sub_account_id = ledger_actor(conn, wallet_owner_id, user_id, sub_account_id)
         return read_ledger_page(
             conn,
             wallet_owner_id=wallet_owner_id,
@@ -1525,6 +1541,7 @@ def export_customer_wallet_transactions_csv(
         raise HTTPException(422, detail="结束时间必须晚于开始时间。")
     with customer_read_transaction(request) as (conn, user_id):
         wallet_owner_id = resolve_wallet_owner(BusinessConnection.postgres(conn), user_id)
+        sub_account_id = ledger_actor(conn, wallet_owner_id, user_id, sub_account_id)
         clauses, params = ledger_filter_clauses(
             wallet_owner_id=wallet_owner_id,
             sub_account_id=sub_account_id,
@@ -1553,21 +1570,21 @@ def export_customer_wallet_transactions_csv(
             )
             entry_params = [*params, wallet_owner_id, wallet_owner_id, *outcome_args]
             params = []
+            if sub_account_id:
+                where_sql += " AND wt.actor_user_id=%s"
+                params.append(sub_account_id)
         sql = entry_prefix + (
             # 「金额」不再是单列：SETTLE 行的金额记在 reserved_delta 上（available_delta
             # 恒为 0），只导一列会让每一笔真实消费都显示成 0。导两列与界面一致。
             "SELECT wt.created_at, wt.type, wt.available_delta, wt.reserved_delta, "
-            "op.service, k.label, wt.task_id, k.credential_version, wt.auth_source, "
+            f"op.service, k.label, {LEDGER_TASK_ID_SQL}, k.credential_version, wt.auth_source, "
             "(SELECT u.display_name FROM users u WHERE u.id=wt.actor_user_id) as actor_name "
-            "FROM wallet_transactions wt "
-            "LEFT JOIN customer_api_keys k ON k.id = wt.api_key_id AND "
-            # T29：与列表同款组织归属条件（key 属钱包 owner 或其子账号），
-            # 否则子 key 行的标签在 CSV 与列表两侧不一致。
-            "(k.user_id = wt.user_id OR EXISTS (SELECT 1 FROM users sub "
-            "WHERE sub.id = k.user_id AND sub.parent_user_id = wt.user_id)) "
-            # 别名必须是 op：共用筛选子句里写的是 op.service（列表侧一直用的别名）。
-            "LEFT JOIN billing_operations op ON op.id=wt.billing_operation_id "
-            "WHERE " + where_sql + " ORDER BY wt.created_at DESC LIMIT %s OFFSET %s"
+            + LEDGER_TRANSACTION_FROM
+            + "WHERE "
+            + where_sql
+            # 同一事务的流水时间可能相同，分页必须对并列行给出唯一顺序。
+            + " ORDER BY wt.created_at DESC, wt.ledger_sequence DESC NULLS LAST, wt.id DESC"
+            + " LIMIT %s OFFSET %s"
         )
         rows = conn.execute(sql, [*entry_params, *params, limit, offset]).fetchall()
         # 静默截断会让客户以为拿到的是全量账；与 billing_routes 同款信号头。
@@ -1633,6 +1650,7 @@ def customer_consumption_by_business(
     """
     with customer_read_transaction(request) as (conn, user_id):
         wallet_owner_id = resolve_wallet_owner(BusinessConnection.postgres(conn), user_id)
+        personal = ledger_actor(conn, wallet_owner_id, user_id, None)
         rows = conn.execute(
             "SELECT COALESCE(op.service, 'other') AS business, "
             "COALESCE(SUM(-wt.reserved_delta), 0) AS credits "
@@ -1641,11 +1659,11 @@ def customer_consumption_by_business(
             # T29 组织范围：子 key 归属行落在子账号名下，不并入会漏计。
             "WHERE (wt.user_id = %s OR wt.user_id IN "
             "(SELECT id FROM users WHERE parent_user_id = %s)) "
-            "AND wt.type = 'SETTLE' "
+            "AND (%s::text IS NULL OR wt.actor_user_id=%s) AND wt.type = 'SETTLE' "
             "AND wt.created_at::timestamptz >= now() - make_interval(days => %s) "
             "GROUP BY 1 HAVING COALESCE(SUM(-wt.reserved_delta), 0) > 0 "
             "ORDER BY 2 DESC",
-            (wallet_owner_id, wallet_owner_id, days),
+            (wallet_owner_id, wallet_owner_id, personal, personal, days),
         ).fetchall()
     # 合并在 Python 侧做：SERVICE_FEATURE 是既有唯一权威的科目→业务映射，在 SQL 里
     # 再写一份 CASE 就等于又开了一处会漂移的口径。科目数是个位数量级，代价可忽略。
@@ -1805,7 +1823,11 @@ def read_customer_center_summary(
         # wallet (T2.10). The response keeps naming the caller.
         wallet_owner_id = resolve_wallet_owner(BusinessConnection.postgres(conn), ctx.user_id)
         # T29 组织范围：子 key 归属行落在子账号名下，累计按「本人 ∪ 直接子账号」。
-        org_scope = "(user_id = %s OR user_id IN (SELECT id FROM users WHERE parent_user_id = %s))"
+        personal = ledger_actor(conn, wallet_owner_id, ctx.user_id, None)
+        org_scope = (
+            "(user_id = %s OR user_id IN (SELECT id FROM users WHERE parent_user_id = %s))"
+            " AND (%s::text IS NULL OR wt.actor_user_id=%s)"
+        )
         row = conn.execute(
             "SELECT available_credits, reserved_credits, "
             "(SELECT COALESCE(SUM(-wt.reserved_delta), 0) FROM wallet_transactions wt "
@@ -1817,9 +1839,13 @@ def read_customer_center_summary(
             (
                 wallet_owner_id,
                 wallet_owner_id,
+                personal,
+                personal,
+                personal or wallet_owner_id,
                 wallet_owner_id,
                 wallet_owner_id,
-                wallet_owner_id,
+                personal,
+                personal,
                 wallet_owner_id,
             ),
         ).fetchone()
@@ -1827,10 +1853,13 @@ def read_customer_center_summary(
             raise HTTPException(
                 404, detail={"code": "WALLET_NOT_FOUND", "message": "账号钱包不存在。"}
             )
+        available, reserved = spendable(
+            conn, wallet_owner_id, ctx.user_id, int(row[0]), int(row[1])
+        )
         return CustomerCenterSummaryResponse(
             user_id=ctx.user_id,
-            available_credits=int(row[0]),
-            reserved_credits=int(row[1]),
+            available_credits=available,
+            reserved_credits=reserved,
             total_consumed_credits=int(row[2]),
             total_returned_credits=int(row[4]),
             active_tokens=int(row[3]),

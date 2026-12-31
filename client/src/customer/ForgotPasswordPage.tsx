@@ -5,7 +5,7 @@ import {
   customerResetPassword,
   customerVisibleErrorMessage,
 } from "../api";
-import zhongshuLogoMark from "../assets/brand/zhongshu-logo-mark.svg";
+import { AccountStory } from "../BrandIdentity";
 import { Icon } from "../studio/ui";
 import "./account-access.css";
 
@@ -125,21 +125,11 @@ export function ForgotPasswordPage({ onBack }: { onBack(): void }) {
       >
         <Icon name="back" /> 返回登录
       </button>
-      <section className="account-access-story" aria-label="众墅之家 AI 即创">
-        <div className="account-official-brand">
-          <img src={zhongshuLogoMark} alt="众墅之家" />
-          <span>AI 即创</span>
-        </div>
-        <div className="account-access-message">
-          <h1>
-            忘了密码
-            <br />
-            找回来继续创作
-          </h1>
-          <i aria-hidden="true" />
-          <p>众墅之家 · AI 即创</p>
-        </div>
-      </section>
+      <AccountStory>
+        忘了密码
+        <br />
+        找回来继续创作
+      </AccountStory>
       <section
         className="account-access-form-panel"
         aria-labelledby="account-access-title"

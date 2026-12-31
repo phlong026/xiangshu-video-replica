@@ -9,7 +9,15 @@ import {
 import { StrictMode, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "../api";
+import { measureStudio } from "../test/measureStudio";
+import {
+  batchFixture,
+  oralFixture,
+  replicaFixture,
+  taskFactsFixture,
+} from "../test/studioTaskFacts";
 import { saveReplicaPreference } from "./AdaptiveReplicaSetup";
+import { selectTasks } from "./live";
 import { createState, patchStudioDraft } from "./state";
 import type {
   StudioAsset,
@@ -52,11 +60,6 @@ const {
   getAssetDownloadUrl,
   getStudioNotificationPreferences,
   updateStudioNotificationPreferences,
-  PUBLISH_PLATFORM_LABELS,
-  connectPublishAccount,
-  loadPublishAccounts,
-  removePublishAccount,
-  requestPublishAccountVerify,
   extractLocalVideoAudio,
   findActiveReplicaPipeline,
   initiateUploadedReplicaPipeline,
@@ -73,7 +76,13 @@ const {
   })),
   listReplicaPipelineCharacters: vi.fn(async () => ({
     characters: [
-      { characterVersionId: "cv-upload", name: "默认人物", versionNumber: 1 },
+      {
+        characterVersionId: "cv-upload",
+        name: "默认人物",
+        versionNumber: 1,
+        appearanceType: "scene",
+        baseCharacterVersionIds: ["base-upload"],
+      },
     ],
   })),
   fetchReplicaPipeline: vi.fn(async () => ({
@@ -135,13 +144,6 @@ const {
   })),
   getStudioNotificationPreferences: vi.fn(),
   updateStudioNotificationPreferences: vi.fn(),
-  // C5 发布账号（第一阶段）：live.ts 的这几个导出在测试里由替身接管。
-  // PUBLISH_PLATFORM_LABELS 是常量映射而非函数，给出同形状字面量即可。
-  PUBLISH_PLATFORM_LABELS: { douyin: "抖音", wechat_channels: "视频号" },
-  connectPublishAccount: vi.fn(),
-  loadPublishAccounts: vi.fn(),
-  removePublishAccount: vi.fn(),
-  requestPublishAccountVerify: vi.fn(),
 }));
 
 const {
@@ -199,7 +201,8 @@ vi.mock("../api", async (importOriginal) => ({
   saveViralFavorite,
   removeViralFavorite,
 }));
-vi.mock("./live", () => ({
+vi.mock("./live", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./live")>()),
   loadTaskPreview,
   loadViralVideos,
   uploadWorkbenchSourceVideo,
@@ -214,11 +217,6 @@ vi.mock("./live", () => ({
   loadMoreOralTasks,
   loadMoreReplicaTasks,
   loadStudioTaskDetail,
-  PUBLISH_PLATFORM_LABELS,
-  connectPublishAccount,
-  loadPublishAccounts,
-  removePublishAccount,
-  requestPublishAccountVerify,
 }));
 
 import {
@@ -265,6 +263,7 @@ function data(
     videos,
     homepageVideos: videos.filter((video) => video.homepageFeatured === true),
     tasks,
+    taskFacts: taskFactsFixture(tasks),
     projects: [],
     errors: [],
     materials: [],
@@ -337,12 +336,26 @@ describe("V1.4 任务详情真实成片预览", () => {
       result_asset_id: "archived-1",
     });
     createGenerationResultPreviewUrl.mockResolvedValueOnce("/signed/archive");
-    render(<TaskDetailPage />);
+    const view = render(<TaskDetailPage />);
     const save = await screen.findByRole("button", { name: "保存成片" });
+    // 自动核对的结论不在任务详情的成片上展示。
+    expect(
+      screen.queryByText(/普通话发音核对证据不足/),
+    ).not.toBeInTheDocument();
+    expect(view.container.querySelector("video")).toHaveAttribute(
+      "src",
+      "/signed/direct",
+    );
     expect(screen.getByRole("button", { name: "去发布管理" })).toBeDisabled();
     fireEvent.click(save);
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "去发布管理" })).toBeEnabled(),
+    );
+    await waitFor(() =>
+      expect(view.container.querySelector("video")).toHaveAttribute(
+        "src",
+        "/signed/archive",
+      ),
     );
     fireEvent.click(screen.getByRole("button", { name: "去发布管理" }));
     expect(archiveGenerationTask).toHaveBeenCalledExactlyOnceWith(
@@ -513,7 +526,7 @@ describe("V1.4 任务详情真实成片预览", () => {
     };
     loadStudioTaskDetail
       .mockRejectedValueOnce(new Error("任务不存在或无权访问"))
-      .mockResolvedValueOnce(loaded);
+      .mockResolvedValueOnce({ kind: "oral_task", row: oralFixture(loaded) });
     const value = studio("oral-deep", {
       state: {
         ...createState("task-detail"),
@@ -537,9 +550,14 @@ describe("V1.4 任务详情真实成片预览", () => {
   });
 
   it("A到B再到A及账号切换时忽略所有旧详情响应", async () => {
-    const oldA = deferred<StudioTask>();
-    const oldB = deferred<StudioTask>();
-    const currentA = deferred<StudioTask>();
+    const detailFixture = (task: StudioTask) => ({
+      ...batchFixture(task),
+      stale: false,
+      tasks: [],
+    });
+    const oldA = deferred<import("./live").TaskDetail>();
+    const oldB = deferred<import("./live").TaskDetail>();
+    const currentA = deferred<import("./live").TaskDetail>();
     loadStudioTaskDetail
       .mockReturnValueOnce(oldA.promise)
       .mockReturnValueOnce(oldB.promise)
@@ -567,13 +585,22 @@ describe("V1.4 任务详情真实成片预览", () => {
     view.rerender(<TaskDetailPage />);
 
     await act(async () => {
-      oldA.resolve({ ...taskA, id: "a" });
-      oldB.resolve({ ...taskB, id: "b" });
+      oldA.resolve({
+        kind: "generation_batch",
+        row: detailFixture({ ...taskA, id: "a" }),
+      });
+      oldB.resolve({
+        kind: "generation_batch",
+        row: detailFixture({ ...taskB, id: "b" }),
+      });
       await Promise.resolve();
     });
     expect(updateData).not.toHaveBeenCalled();
     await act(async () => {
-      currentA.resolve({ ...taskA, id: "a" });
+      currentA.resolve({
+        kind: "generation_batch",
+        row: detailFixture({ ...taskA, id: "a" }),
+      });
       await Promise.resolve();
     });
     expect(updateData).toHaveBeenCalledOnce();
@@ -581,7 +608,7 @@ describe("V1.4 任务详情真实成片预览", () => {
 
   it("同ID换账号时首屏隐藏旧详情且旧预览不得写入新账号", async () => {
     const preview = deferred<StudioAsset | undefined>();
-    const detailB = deferred<StudioTask>();
+    const detailB = deferred<import("./live").TaskDetail>();
     const updateData = vi.fn();
     const layoutSnapshots: string[] = [];
     let value = studio(taskA.id, {
@@ -599,9 +626,12 @@ describe("V1.4 任务详情真实成片预览", () => {
     });
     loadStudioTaskDetail
       .mockResolvedValueOnce({
-        ...taskA,
-        backendKind: "generation_batch",
-        backendId: taskA.id,
+        kind: "generation_batch",
+        row: batchFixture({
+          ...taskA,
+          backendKind: "generation_batch",
+          backendId: taskA.id,
+        }),
       })
       .mockReturnValueOnce(detailB.promise);
     loadTaskPreview.mockReturnValue(preview.promise);
@@ -729,11 +759,55 @@ describe("V1.4 任务详情真实成片预览", () => {
     const update = vi.mocked(value.updateData).mock.calls[0][0];
     const next = update(value.data);
     expect(next.assets).toContainEqual(asset);
-    expect(next.tasks.find((item) => item.id === taskA.id)?.resultId).toBe(
-      asset.id,
+    expect(
+      selectTasks(next.taskFacts, value.data.tasks).find(
+        (item) => item.id === taskA.id,
+      )?.resultId,
+    ).toBe(asset.id);
+    expect(
+      selectTasks(next.taskFacts, value.data.tasks).find(
+        (item) => item.id === taskB.id,
+      )?.resultId,
+    ).toBe(undefined);
+  });
+
+  it("同一复刻任务切换重生成批次后换成新视频", async () => {
+    const task = { ...taskA, backendKind: "replica_pipeline" as const };
+    let value = studio(task.id, { data: data([task]) });
+    useStudio.mockImplementation(() => value);
+    loadTaskPreview
+      .mockResolvedValueOnce({
+        id: "direct-task-original",
+        name: "旧片",
+        kind: "video",
+        url: "/signed/original",
+        source: "任务中心",
+        group: "任务结果",
+        saved: false,
+      })
+      .mockResolvedValueOnce({
+        id: "direct-task-new",
+        name: "新片",
+        kind: "video",
+        url: "/signed/new-result",
+        source: "任务中心",
+        group: "任务结果",
+        saved: false,
+      });
+    const view = render(<TaskDetailPage />);
+    await waitFor(() =>
+      expect(view.container.querySelector("video")).toHaveAttribute(
+        "src",
+        "/signed/original",
+      ),
     );
-    expect(next.tasks.find((item) => item.id === taskB.id)?.resultId).toBe(
-      undefined,
+    value = { ...value, data: data([{ ...task, batchId: "new-batch" }]) };
+    view.rerender(<TaskDetailPage />);
+    await waitFor(() =>
+      expect(view.container.querySelector("video")).toHaveAttribute(
+        "src",
+        "/signed/new-result",
+      ),
     );
   });
 
@@ -931,7 +1005,10 @@ describe("V1.4 任务详情真实成片预览", () => {
       status: "partial",
       deliverableCount: 3,
     };
-    loadStudioTaskDetail.mockResolvedValue(partial);
+    loadStudioTaskDetail.mockResolvedValue({
+      kind: "generation_batch",
+      row: batchFixture(partial),
+    });
     loadTaskPreview.mockReturnValue(new Promise(() => {}));
     useStudio.mockReturnValue(
       studio(taskA.id, {
@@ -962,7 +1039,10 @@ describe("V1.4 任务详情真实成片预览", () => {
       status: "uncertain",
       deliverableCount: 0,
     };
-    loadStudioTaskDetail.mockResolvedValue(uncertain);
+    loadStudioTaskDetail.mockResolvedValue({
+      kind: "generation_batch",
+      row: batchFixture(uncertain),
+    });
     useStudio.mockReturnValue(
       studio(taskA.id, {
         state: {
@@ -987,6 +1067,193 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(
       screen.queryByRole("button", { name: "预览成片" }),
     ).not.toBeInTheDocument();
+    expect(loadTaskPreview).not.toHaveBeenCalled();
+  });
+
+  it("口播详情直接显示预览封面，共用一次查单完成播放、下载和复制，切换用户清除", async () => {
+    const [task] = selectTasks({
+      oral: [
+        {
+          ...oralFixture({ ...taskA, id: "oral-direct", backendId: "direct" }),
+          result_asset_id: null,
+          available_actions: ["direct_result"],
+        },
+      ],
+    });
+    const value = studio(task.id, { data: data([task]) });
+    useStudio.mockReturnValue(value);
+    const url = "https://hfcdn.lingverse.co/test/video.mp4?signature=a%2Bb&b=1";
+    const renewed = url.replace("a%2Bb", "new");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ url }))
+      .mockResolvedValueOnce(Response.json({ url: renewed }))
+      .mockResolvedValueOnce(Response.json({}, { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const writeText = vi.fn(async () => {});
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      const view = render(
+        <StrictMode>
+          <TaskDetailPage />
+        </StrictMode>,
+      );
+      const frame = await screen.findByTitle<HTMLIFrameElement>("口播原片播放");
+      expect(frame).toHaveClass("studio-result-preview");
+      expect(frame).toHaveAttribute("sandbox", "allow-same-origin");
+      expect(frame.srcdoc).toContain('name="referrer" content="no-referrer"');
+      expect(frame.srcdoc).not.toContain(url);
+      // jsdom 不会加载 srcdoc，手动触发文档就绪。
+      fireEvent.load(frame);
+      const video = frame.contentDocument?.querySelector("video");
+      if (!video) throw new Error("未显示成片预览");
+      expect(video.src).toBe(url);
+      expect(video.controls).toBe(true);
+      expect(video.autoplay).toBe(false);
+      expect(video.preload).toBe("metadata");
+      expect(video.closest(".video-preview")).toBeTruthy();
+      expect(
+        screen.queryByRole("button", {
+          name: /在线播放|获取成片链接|保存成片|去发布管理/,
+        }),
+      ).toBeNull();
+      const link = screen.getByRole("link", { name: "下载原片" });
+      expect(link).toHaveAttribute("href", url);
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+      const reminder = "视频生成后，请尽快下载原片。";
+      expect(screen.getByText(reminder)).toBeVisible();
+      fireEvent.click(video);
+      fireEvent.click(screen.getByRole("button", { name: "复制链接" }));
+      expect(writeText).toHaveBeenCalledWith(url);
+      expect(value.updateData).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      fireEvent.error(video);
+      expect(screen.getByText(/播放失败/)).toBeVisible();
+      expect(screen.getByText(reminder)).toBeVisible();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+      const next = await screen.findByTitle<HTMLIFrameElement>("口播原片播放");
+      fireEvent.load(next);
+      expect(next.contentDocument?.querySelector("video")?.src).toBe(renewed);
+      expect(screen.getByRole("link", { name: "下载原片" })).toHaveAttribute(
+        "href",
+        renewed,
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(retryStudioTask).not.toHaveBeenCalled();
+      expect(loadTaskPreview).not.toHaveBeenCalled();
+      useStudio.mockReturnValue({
+        ...value,
+        user: { ...value.user, id: "other" },
+      });
+      view.rerender(
+        <StrictMode>
+          <TaskDetailPage />
+        </StrictMode>,
+      );
+      expect(screen.queryByTitle("口播原片播放")).toBeNull();
+      expect(screen.queryByRole("link", { name: "下载原片" })).toBeNull();
+      await screen.findByText("暂时无法获取成片链接，请稍后重试。");
+      useStudio.mockReturnValue({
+        ...value,
+        user: { ...value.user, role: "auditor" },
+      });
+      view.rerender(
+        <StrictMode>
+          <TaskDetailPage />
+        </StrictMode>,
+      );
+      expect(screen.getByText("当前账号仅可查看任务状态。")).toBeVisible();
+      expect(screen.queryByText(reminder)).toBeNull();
+      expect(screen.queryByTitle("口播原片播放")).toBeNull();
+      expect(screen.queryByRole("button", { name: "重新获取链接" })).toBeNull();
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("口播直链获取失败后可重试，拒绝非网页链接", async () => {
+    const [task] = selectTasks({
+      oral: [
+        {
+          ...oralFixture({ ...taskA, id: "oral-direct", backendId: "direct" }),
+          result_asset_id: null,
+          available_actions: ["direct_result"],
+        },
+      ],
+    });
+    useStudio.mockReturnValue(studio(task.id, { data: data([task]) }));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({}, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({}, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ url: "javascript:alert(1)" }))
+      .mockResolvedValueOnce(
+        Response.json({ url: "http://example.invalid/video" }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          url: "https://hfcdn.lingverse.co.example.invalid/video",
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ url: "https://hfcdn.lingverse.co/test/video" }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      render(<TaskDetailPage />);
+      await screen.findByText("成片链接暂不可用，请刷新任务状态后重试。");
+      fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+      await screen.findByText("暂时无法获取成片链接，请稍后重试。");
+      fireEvent.click(
+        await screen.findByRole("button", { name: "重新获取链接" }),
+      );
+      await screen.findByText("成片链接无效，请重新获取。");
+      expect(screen.queryByRole("link", { name: "下载原片" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+      await screen.findByText("成片链接无效，请重新获取。");
+      expect(screen.queryByRole("link", { name: "下载原片" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+      await screen.findByText("成片链接无效，请重新获取。");
+      expect(screen.queryByRole("link", { name: "下载原片" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+      expect(
+        await screen.findByRole("link", { name: "下载原片" }),
+      ).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("口播链接准备失败时通过任务重试恢复领取", async () => {
+    const [task] = selectTasks({
+      oral: [
+        {
+          ...oralFixture({ ...taskA, id: "oral-failed", backendId: "failed" }),
+          status: "ARCHIVE_FAILED",
+          result_asset_id: null,
+          available_actions: ["archive_retry"],
+        },
+      ],
+    });
+    const value = studio(task.id, { data: data([task]) });
+    useStudio.mockReturnValue(value);
+    render(<TaskDetailPage />);
+    expect(screen.queryByRole("button", { name: "重试归档" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "下载成片" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "去发布管理" })).toBeNull();
+    expect(screen.getByText("成片链接准备失败，请重新获取。")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+    expect(retryStudioTask).toHaveBeenCalledWith(task);
+    await waitFor(() => expect(value.refresh).toHaveBeenCalled());
     expect(loadTaskPreview).not.toHaveBeenCalled();
   });
 
@@ -1036,6 +1303,198 @@ describe("V1.4 任务详情真实成片预览", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("首帧结果不明时核对原复刻详情，不跳到没有该任务的成片批次列表", async () => {
+    const pending: StudioTask = {
+      id: "pipe-uncertain",
+      backendId: "pipe-uncertain",
+      backendKind: "replica_pipeline",
+      backendStatus: "FIRST_FRAMING",
+      type: "视频复刻",
+      status: "uncertain",
+      title: "原首帧待核对",
+      submitted: "2026-12-03T12:00:00Z",
+      progressLabel: "首帧结果待核对",
+      submissionUncertain: true,
+    };
+    const value = studio(pending.id, {
+      state: {
+        ...createState("task-detail"),
+        selectedTaskId: pending.id,
+        selectedTaskKind: "replica_pipeline",
+        selectedTaskBackendId: pending.id,
+      },
+      data: data([pending]),
+    });
+    loadStudioTaskDetail.mockResolvedValue({
+      kind: "replica_pipeline",
+      row: replicaFixture(pending),
+    });
+    useStudio.mockReturnValue(value);
+    render(<TaskDetailPage />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "核对任务状态" }),
+    );
+    expect(value.openLive).not.toHaveBeenCalled();
+    expect(loadStudioTaskDetail).toHaveBeenCalledTimes(2);
+    expect(
+      await screen.findByText(/首帧结果待核对.*无需重复提交/),
+    ).toBeVisible();
+    expect(retryStudioTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["FIRST_FRAMING", true, undefined, false],
+    ["GENERATING", true, undefined, false],
+    ["NEEDS_REVIEW_SETTLED", false, false, false],
+    ["NEEDS_REVIEW_SETTLED", false, true, true],
+    ["NEEDS_REVIEW_SETTLED", false, undefined, true],
+  ] as const)(
+    "复刻再创作入口遵守回执和重做许可，%s / %s / %s",
+    (backendStatus, submissionUncertain, canRegenerate, visible) => {
+      const task: StudioTask = {
+        ...taskA,
+        type: "视频复刻",
+        backendKind: "replica_pipeline",
+        status: "uncertain",
+        backendStatus,
+        submissionUncertain,
+        canRegenerate,
+      };
+      useStudio.mockReturnValue(studio(task.id, { data: data([task]) }));
+      render(<TaskDetailPage />);
+      for (const name of ["调整脚本", "更换素材", "新建草稿"])
+        expect(Boolean(screen.queryByRole("button", { name }))).toBe(visible);
+    },
+  );
+
+  it("成片恢复同步时，列表与详情只保留查看结果，不再引导重做", () => {
+    const task: StudioTask = {
+      ...taskA,
+      type: "视频复刻",
+      backendKind: "replica_pipeline",
+      backendStatus: "NEEDS_REVIEW_SETTLED",
+      status: "uncertain",
+      progressLabel: "待核对",
+      progressStep: 4,
+      progressTotal: 5,
+      deliverableCount: 2,
+      quantity: 2,
+    };
+    useStudio.mockReturnValue(studio(task.id, { data: data([task]) }));
+    loadTaskPreview.mockReturnValue(new Promise(() => {}));
+    const view = render(<TasksPage />);
+    expect(screen.getByText(/成片已恢复，正在同步/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "查看结果" })).toBeVisible();
+    view.rerender(<TaskDetailPage />);
+    expect(screen.getByText(/成片已恢复，正在同步/)).toBeVisible();
+    expect(screen.queryByText(/其余任务的提交结果待核对/)).toBeNull();
+    expect(
+      screen.queryByRole("button", {
+        name: /调整脚本|更换素材|新建草稿|核对任务状态/,
+      }),
+    ).toBeNull();
+  });
+
+  it("打开复刻详情后阶段推进会更新预占、结算和原项目入口", async () => {
+    const initial: StudioTask = {
+      id: "pipe-live",
+      backendId: "pipe-live",
+      backendKind: "replica_pipeline",
+      backendStatus: "IMPORTING",
+      status: "running",
+      type: "视频复刻",
+      title: "复刻进度更新",
+      submitted: "2026-12-03T12:00:00Z",
+      feeSummary: { settledCredits: 0, reservedCredits: 6, newCredits: 0 },
+    };
+    const failed: StudioTask = {
+      ...initial,
+      status: "failed",
+      backendStatus: "FAILED",
+      projectId: "real-project",
+    };
+    const value = studio(initial.id, {
+      state: {
+        ...createState("task-detail"),
+        selectedTaskId: initial.id,
+        selectedTaskKind: "replica_pipeline",
+        selectedTaskBackendId: initial.id,
+      },
+      data: data([initial]),
+      updateData: (update) => {
+        const store = update(value.data);
+        value.data = { ...store, tasks: selectTasks(store.taskFacts) };
+      },
+    });
+    loadStudioTaskDetail
+      .mockResolvedValueOnce({
+        kind: "replica_pipeline",
+        row: replicaFixture(initial),
+      })
+      .mockResolvedValue({
+        kind: "replica_pipeline",
+        row: replicaFixture({
+          ...failed,
+          sourceAssetId: "imported-video",
+          feeSummary: { settledCredits: 30, reservedCredits: 0, newCredits: 0 },
+        }),
+      });
+    useStudio.mockReturnValue(value);
+    const view = render(<TaskDetailPage />);
+    expect(await screen.findByText("6 积分")).toBeVisible();
+    value.data = data([failed]);
+    view.rerender(<TaskDetailPage />);
+    expect(await screen.findByText("30 积分")).toBeVisible();
+    expect(screen.queryByText("6 积分")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "打开原项目继续" }),
+    ).toBeVisible();
+    value.data = data([
+      { ...value.data.tasks[0], updatedAt: "2026-12-03T12:00:01Z" },
+    ]);
+    view.rerender(<TaskDetailPage />);
+    expect(loadStudioTaskDetail).toHaveBeenCalledTimes(2);
+    // 深链先取到详情、工作区首屏列表后返回，同一终态的列表没有详情专属字段。
+    value.data = data([{ ...failed, feeSummary: undefined }]);
+    view.rerender(<TaskDetailPage />);
+    expect(await screen.findByText("30 积分")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "打开原项目继续" }),
+    ).toBeVisible();
+    view.rerender(<TaskDetailPage />);
+    expect(loadStudioTaskDetail.mock.calls.length).toBeLessThanOrEqual(3);
+  });
+
+  it("一键复刻按原授权列出含成片的实扣、预占和剩余上限", () => {
+    const replica: StudioTask = {
+      id: "pipeline-total-cost",
+      backendId: "pipeline-total-cost",
+      backendKind: "replica_pipeline",
+      title: "复刻任务",
+      type: "视频复刻",
+      status: "running",
+      submitted: "2026-12-03T12:00:00Z",
+      feeSummary: {
+        settledCredits: 8,
+        reservedCredits: 0,
+        newCredits: 0,
+        totalAuthorization: {
+          maxCredits: 50,
+          settledCredits: 8,
+          reservedCredits: 30,
+          newCredits: 0,
+        },
+      },
+    };
+    useStudio.mockReturnValue(studio(replica.id, { data: data([replica]) }));
+    render(<TaskDetailPage />);
+    expect(screen.getByText("最高授权")).toBeVisible();
+    expect(screen.getByText("50 积分")).toBeVisible();
+    expect(screen.getByText("30 积分")).toBeVisible();
+    expect(screen.getByText("可能新增")).toBeVisible();
+    expect(screen.queryByText(/仅汇总视频拆解/)).toBeNull();
+  });
+
   it("失败复刻无生成批次时仍显示预处理账单、首帧对照并可回原项目", async () => {
     const failedReplica: StudioTask = {
       id: "pipeline-failed-billing",
@@ -1081,6 +1540,10 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(screen.getByRole("heading", { name: "费用汇总" })).toBeVisible();
     expect(screen.getByText("8 积分")).toBeVisible();
     expect(screen.getByText("3 积分")).toBeVisible();
+    expect(screen.getByText(/不会自动.*扣费/)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /调整脚本|更换素材|新建草稿/ }),
+    ).toBeNull();
     expect(
       screen.getByText(
         "仅汇总视频拆解与人物首帧处理费用；成片生成费用按生成批次另行结算。",
@@ -1103,15 +1566,59 @@ describe("V1.4 任务详情真实成片预览", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "打开原项目继续" }));
-    expect(value.patchDraft).toHaveBeenCalledWith(
-      {
+    // 就地改当前草稿会把别的项目已改写的文案和首帧字段带进原项目：改为新建草稿。
+    expect(value.patchDraft).not.toHaveBeenCalled();
+    expect(value.navigate).toHaveBeenCalledWith("replica", {
+      draft: expect.objectContaining({
         projectId: "project-original",
         sourceId: "source-upload-original",
         sourceAssetId: "source-upload-original",
+      }),
+    });
+    const draft = vi.mocked(value.navigate).mock.calls[0]?.[1]?.draft;
+    expect(draft?.id).not.toBe(value.state.draft.id);
+    expect(draft?.firstFrameId).toBeUndefined();
+  });
+
+  it("当前草稿就是原项目时，打开原项目继续沿用当前草稿", async () => {
+    const failedReplica: StudioTask = {
+      id: "pipeline-failed-same",
+      backendId: "pipeline-failed-same",
+      backendKind: "replica_pipeline",
+      projectId: "project-same",
+      sourceAssetId: "source-same",
+      title: "同一项目的复刻",
+      type: "视频复刻",
+      status: "failed",
+      submitted: "2026-12-03T12:00:00Z",
+      failure: {
+        code: "FIRST_FRAME_FAILED",
+        message: "首帧生成失败",
+        retryable: false,
       },
-      { persistNow: true },
+    };
+    const base = createState("task-detail");
+    const currentDraft = {
+      ...base.draft,
+      projectId: "project-same",
+      sourceAssetId: "source-same",
+      prompt: "已经改过的文案",
+    };
+    const value = studio(failedReplica.id, {
+      data: data([failedReplica]),
+      state: { ...base, selectedTaskId: failedReplica.id, draft: currentDraft },
+    });
+    useStudio.mockReturnValue(value);
+
+    render(<TaskDetailPage />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "打开原项目继续" }),
     );
-    expect(value.navigate).toHaveBeenCalledWith("replica");
+    expect(value.patchDraft).not.toHaveBeenCalled();
+    expect(value.navigate).toHaveBeenCalledWith("replica", {
+      draft: currentDraft,
+    });
   });
 });
 
@@ -1249,6 +1756,16 @@ describe("V1.4 工作台首页爆款精选", () => {
       "精选视频 1",
       "精选视频 5",
     ]);
+    const replicate = within(panel).getByRole("button", {
+      name: "一键复刻：精选视频 2",
+    });
+    expect(replicate).toHaveTextContent(/^一键复刻$/);
+    fireEvent.click(replicate);
+    expect(value.navigate).toHaveBeenCalledWith("viral-detail", {
+      selectedVideoId: videos[1].id,
+      returnTo: "workbench",
+      viralReplicateIntent: true,
+    });
     // 点标题进详情，返回目标为工作台。
     fireEvent.click(within(panel).getByRole("button", { name: "精选视频 2" }));
     expect(value.navigate).toHaveBeenCalledWith("viral-detail", {
@@ -2044,7 +2561,7 @@ describe("V1.4 工作台上传与创作入口", () => {
       });
       useStudio.mockReturnValue(value);
       saveReplicaPreference(value.user.id, "guide-v1", "1");
-      saveReplicaPreference(value.user.id, "short-character", "cv-upload");
+      saveReplicaPreference(value.user.id, "short-character", "base-upload");
       readVideoDuration.mockResolvedValue(duration);
       uploadWorkbenchSourceVideo.mockResolvedValue({
         projectId: "proj-1",
@@ -2061,6 +2578,10 @@ describe("V1.4 工作台上传与创作入口", () => {
       await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
       expect(initiateUploadedReplicaPipeline).not.toHaveBeenCalled();
       expect(confirm.mock.calls[0]?.[0]).toContain(`最高 ${total} 积分`);
+      expect(listReplicaPipelineCharacters).toHaveBeenLastCalledWith("proj-1");
+      expect(quoteReplicaTotal).toHaveBeenLastCalledWith(
+        expect.objectContaining({ characterVersionId: "cv-upload" }),
+      );
       confirm.mockReturnValue(true);
       fireEvent.click(entry);
       await waitFor(() =>
@@ -2111,7 +2632,7 @@ describe("V1.4 工作台上传与创作入口", () => {
       });
       useStudio.mockReturnValue(value);
       saveReplicaPreference(value.user.id, "guide-v1", "1");
-      saveReplicaPreference(value.user.id, "short-character", "cv-upload");
+      saveReplicaPreference(value.user.id, "short-character", "base-upload");
       uploadWorkbenchSourceVideo.mockResolvedValue({
         projectId: "proj-recovery",
         assetId: "asset-recovery",
@@ -2574,6 +3095,69 @@ describe("V1.4 工作台上传与创作入口", () => {
     expect(value.refresh).toHaveBeenCalledTimes(1);
   });
 
+  it("阶段三导入：解析到复刻每次只交接一次，换来源后的迟到结果和无权限结果不写草稿", async () => {
+    const value = workbench();
+    useStudio.mockReturnValue(value);
+    resolveViralLink.mockResolvedValue({
+      item: { platform: "douyin", videoId: "source", title: "参考" },
+      importIdempotencyKey: "resolved-key",
+    });
+    const ready = {
+      status: "SUCCEEDED" as const,
+      projectId: "project",
+      sourceAssetId: "asset",
+      canAnalyze: true,
+    };
+    createViralImportTask.mockResolvedValue(ready);
+    render(<WorkbenchPage />);
+    const input = screen.getByLabelText("视频链接");
+    const button = screen.getByRole("button", { name: "开始复刻" });
+    const change = (id: string) =>
+      fireEvent.change(input, {
+        target: { value: `https://v.douyin.com/${id}/` },
+      });
+    change("first");
+    const click = async () => {
+      await act(async () => {
+        fireEvent.click(button);
+      });
+    };
+    const counts = () => ({
+      resolutions: resolveViralLink.mock.calls.length,
+      imports: createViralImportTask.mock.calls.length,
+      writes: vi.mocked(value.patchDraft).mock.calls.length,
+      navigations: vi.mocked(value.navigate).mock.calls.length,
+    });
+    await measureStudio("viral-handoff", click, counts);
+    const completed = counts().resolutions;
+    expect(completed).toBeGreaterThan(0);
+    expect(counts()).toEqual({
+      resolutions: completed,
+      imports: completed,
+      writes: completed,
+      navigations: completed,
+    });
+    expect(value.state.draft.sourceAssetId).toBe("asset");
+    const late = deferred<typeof ready>();
+    createViralImportTask.mockReturnValueOnce(late.promise);
+    await click();
+    expect(button).toBeDisabled();
+    change("second");
+    await act(async () => late.resolve(ready));
+    createViralImportTask.mockResolvedValueOnce({
+      ...ready,
+      canAnalyze: false,
+    });
+    await click();
+    expect(value.notify).toHaveBeenCalledWith("该来源暂不支持视频复刻");
+    expect(counts()).toEqual({
+      resolutions: completed + 2,
+      imports: completed + 2,
+      writes: completed,
+      navigations: completed,
+    });
+  });
+
   it("链接输入切换后忽略上一请求的迟到响应", async () => {
     const value = workbench();
     useStudio.mockReturnValue(value);
@@ -2893,6 +3477,267 @@ describe("V1.4 任务中心列表", () => {
     });
   }
 
+  it.each([40, 2000])(
+    "工作台基准：%i 条历史任务筛选同时保留状态、类型与分页计数",
+    async (size) => {
+      let statusReads = 0;
+      const tasks = Array.from({ length: size }, (_, i): StudioTask => {
+        const task = [runningTask, queuedTask, failedTask, doneTask][i % 4];
+        const status = i < 4 ? task.status : i % 2 ? "uncertain" : "cancelled";
+        return {
+          ...task,
+          id: `history-${i}`,
+          backendKind: ["generation_batch", "replica_pipeline", "oral_task"][
+            i % 3
+          ] as StudioTask["backendKind"],
+          get status() {
+            statusReads++;
+            return status;
+          },
+        };
+      });
+      const value = tasksPage({
+        data: {
+          ...data(tasks),
+          pagination: {
+            generationTasks: { nextCursor: "batch-next", total: size },
+            replicaTasks: { nextCursor: "replica-next", total: size },
+            oralTasks: { loaded: 20, total: size },
+          },
+        },
+      });
+      useStudio.mockReturnValue({ ...value, data: data(tasks.slice(0, 4)) });
+      const view = render(<TasksPage />);
+      fireEvent.click(screen.getByRole("tab", { name: "进行中 2" }));
+      useStudio.mockReturnValue(value);
+      await measureStudio(
+        `task-filter-${size}`,
+        () => view.rerender(<TasksPage />),
+        () => ({ statusReads }),
+      );
+      expect(screen.getByText("共 2 条任务")).toBeVisible();
+      expect(
+        screen.getByRole("tab", { name: `待处理 ${size / 2 - 1}` }),
+      ).toBeVisible();
+      expect(
+        screen.getByText(`普通批次已加载 ${Math.ceil(size / 3)} / ${size}`),
+      ).toBeVisible();
+      expect(
+        screen.getByText(
+          `复刻任务已加载 ${Math.floor((size + 1) / 3)} / ${size}`,
+        ),
+      ).toBeVisible();
+      expect(screen.getByText(`口播任务已加载 20 / ${size}`)).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "类型：全部类型" }));
+      fireEvent.click(screen.getByRole("option", { name: "数字人口播 1" }));
+      expect(screen.getByText("共 1 条任务")).toBeVisible();
+      expect(screen.getByText(runningTask.title)).toBeVisible();
+      expect(screen.queryByText(queuedTask.title)).toBeNull();
+      expect(value.updateData).not.toHaveBeenCalled();
+      expect(loadMoreGenerationTasks).not.toHaveBeenCalled();
+      expect(loadMoreReplicaTasks).not.toHaveBeenCalled();
+      expect(loadMoreOralTasks).not.toHaveBeenCalled();
+    },
+  );
+
+  it("筛选和无关更新不重扫历史任务，轮询替换列表后重新统计", () => {
+    let reads = 0;
+    const history = Array.from(
+      { length: 2000 },
+      (_, index): StudioTask => ({
+        ...doneTask,
+        id: `old-${index}`,
+        get status() {
+          reads++;
+          return "cancelled" as const;
+        },
+      }),
+    );
+    const value = tasksPage();
+    useStudio.mockReturnValue(value);
+    const view = render(<TasksPage />);
+    fireEvent.click(screen.getByRole("tab", { name: "进行中 2" }));
+    const tasks = [runningTask, ...history, queuedTask, failedTask, doneTask];
+    useStudio.mockReturnValue({ ...value, data: data(tasks) });
+    view.rerender(<TasksPage />);
+    reads = 0;
+    const attention = screen.getByRole("tab", { name: "待处理 1" });
+    const active = screen.getByRole("tab", { name: "进行中 2" });
+    fireEvent.click(attention);
+    expect(screen.getByText(failedTask.title)).toBeVisible();
+    fireEvent.click(active);
+    view.rerender(<TasksPage />);
+    expect(screen.getByText("共 2 条任务")).toBeVisible();
+    expect(reads).toBe(0);
+    useStudio.mockReturnValue({
+      ...value,
+      data: data([{ ...runningTask, status: "uncertain" }, ...tasks.slice(1)]),
+    });
+    view.rerender(<TasksPage />);
+    expect(screen.getByRole("tab", { name: "待处理 2" })).toBeVisible();
+    expect(screen.getByText("共 1 条任务")).toBeVisible();
+    expect(screen.queryByText(runningTask.title)).toBeNull();
+    expect(screen.getByText(queuedTask.title)).toBeVisible();
+  });
+
+  it("相同任务快照在跨日、进展过期或换号后更新时间和操作权限", () => {
+    const batch: StudioTask = {
+      ...queuedTask,
+      backendKind: "generation_batch",
+      createdByUserId: "owner",
+      updatedAt: "2026-09-06T09:59:00",
+    };
+    const value = tasksPage({
+      data: data([batch, doneTask]),
+      user: { id: "owner" } as StudioContextValue["user"],
+    });
+    useStudio.mockReturnValue(value);
+    const view = render(<TasksPage />);
+    expect(screen.getByText("今天 09:25")).toBeVisible();
+    expect(screen.queryByText(/上次进展/)).toBeNull();
+    expect(screen.getByRole("button", { name: "取消任务" })).toBeEnabled();
+    vi.setSystemTime(new Date("2026-09-06T10:01:01"));
+    view.rerender(<TasksPage />);
+    expect(screen.getByText("上次进展 今天 09:59")).toBeVisible();
+    vi.setSystemTime(new Date("2026-09-07T00:01:00"));
+    view.rerender(<TasksPage />);
+    expect(screen.getByText("昨天 09:25")).toBeVisible();
+    expect(screen.getByText("上次进展 昨天 09:59")).toBeVisible();
+    useStudio.mockReturnValue({
+      ...value,
+      user: { ...value.user, id: "guest" },
+    });
+    view.rerender(<TasksPage />);
+    expect(screen.queryByRole("button", { name: "取消任务" })).toBeNull();
+  });
+
+  it("工作台基准：40 行任务中编辑一条并取消，保留其它行和原始名称", async () => {
+    let unchangedReads = 0;
+    const batch: StudioTask = {
+      ...doneTask,
+      backendKind: "generation_batch",
+      title: "庭院设计",
+    };
+    const other = Array.from({ length: 39 }, (_, index) => ({
+      ...doneTask,
+      id: `other-${index}`,
+      get title() {
+        unchangedReads++;
+        return `院落-${index}`;
+      },
+    }));
+    const value = tasksPage({ data: data([batch, ...other]) });
+    useStudio.mockReturnValue(value);
+    render(<TasksPage />);
+    const row = screen.getByText(batch.title).closest("tr") as HTMLElement;
+    const firstButton = () => row.querySelector("button") as HTMLButtonElement;
+    expect(firstButton()).toHaveTextContent("重命名");
+    const initialReads = unchangedReads;
+    await measureStudio(
+      "task-open-cancel",
+      () => {
+        fireEvent.click(firstButton());
+        const input = row.querySelector("input") as HTMLInputElement;
+        fireEvent.change(input, { target: { value: "" } });
+        expect(firstButton()).toBeDisabled();
+        fireEvent.keyDown(input, { key: "Escape" });
+      },
+      () => ({ unchangedReads }),
+    );
+    expect(unchangedReads).toBe(initialReads);
+    expect(screen.getByText(batch.title)).toBeVisible();
+    expect(screen.getByText("院落-38")).toBeVisible();
+    expect(value.updateData).not.toHaveBeenCalled();
+  });
+
+  it("工作台基准：2000 条历史任务切换页签和更名输入", async () => {
+    let reads = 0;
+    const history = Array.from(
+      { length: 1998 },
+      (_, index): StudioTask => ({
+        ...doneTask,
+        id: `history-${index}`,
+        get status() {
+          reads++;
+          return index < 39 ? "completed" : "cancelled";
+        },
+      }),
+    );
+    const generation: StudioTask = {
+      ...doneTask,
+      id: "generation-name",
+      backendKind: "generation_batch",
+      type: "视频生成",
+      title: "原名称",
+    };
+    const value = tasksPage();
+    useStudio.mockReturnValue(value);
+    const view = render(<TasksPage />);
+    const active = screen.getByRole("tab", { name: "进行中 2" });
+    const attention = screen.getByRole("tab", { name: "待处理 1" });
+    const completed = screen.getByRole("tab", { name: "已完成" });
+    fireEvent.click(active);
+    useStudio.mockReturnValue({
+      ...value,
+      data: data([generation, ...history, runningTask, failedTask]),
+    });
+    view.rerender(<TasksPage />);
+    await measureStudio(
+      "task-tabs",
+      () => {
+        fireEvent.click(attention);
+        fireEvent.click(active);
+      },
+      () => ({ reads }),
+    );
+    expect(screen.getByText("共 1 条任务")).toBeVisible();
+    fireEvent.click(completed);
+    expect(screen.getByText("共 40 条任务")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "重命名" }));
+    const input = screen.getByLabelText("重命名 原名称");
+    let name = "";
+    await measureStudio(
+      "task-rename",
+      (index) => {
+        name = `庭院${index}`;
+        fireEvent.change(input, { target: { value: name } });
+      },
+      () => ({ reads }),
+    );
+    expect(input).toHaveValue(name);
+    expect(renameStudioGenerationTask).not.toHaveBeenCalled();
+  });
+
+  it("待核对或部分完成的可交付成片保留在成片页，已取消和无结果的口播不入列", () => {
+    const available: StudioTask = {
+      ...queuedTask,
+      backendKind: "replica_pipeline",
+      status: "uncertain",
+      deliverableCount: 1,
+    };
+    useStudio.mockReturnValue(
+      tasksPage({
+        data: data([
+          available,
+          {
+            ...failedTask,
+            status: "partial",
+            backendKind: "generation_batch",
+            deliverableCount: 1,
+          },
+          { ...doneTask, status: "cancelled" },
+          { ...runningTask, status: "uncertain", backendKind: "oral_task" },
+        ]),
+      }),
+    );
+    render(<TasksPage worksOnly />);
+    expect(screen.getByText("已加载 2 条成片记录")).toBeVisible();
+    expect(screen.getByText(queuedTask.title)).toBeVisible();
+    expect(screen.getByText(failedTask.title)).toBeVisible();
+    expect(screen.queryByText(doneTask.title)).toBeNull();
+    expect(screen.queryByText(runningTask.title)).toBeNull();
+  });
+
   it("状态页签展示进行中/待处理计数", () => {
     useStudio.mockReturnValue(tasksPage());
     render(<TasksPage />);
@@ -2987,6 +3832,8 @@ describe("V1.4 任务中心列表", () => {
 
     const row = screen.getByText(queuedReplica.title).closest("tr");
     expect(within(row as HTMLElement).getByText("等待调度")).toBeVisible();
+    expect(screen.getByRole("button", { name: "查看详情" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "取消任务" })).toBeNull();
     expect(
       within(row as HTMLElement).queryByRole("progressbar"),
     ).not.toBeInTheDocument();
@@ -3056,7 +3903,15 @@ describe("V1.4 任务中心列表", () => {
       title: "原视频名称",
       type: "视频生成",
     };
-    const value = tasksPage({ data: data([generationTask]) });
+    let reads = 0;
+    const other: StudioTask = {
+      ...failedTask,
+      get status() {
+        reads++;
+        return "failed" as const;
+      },
+    };
+    const value = tasksPage({ data: data([generationTask, other]) });
     useStudio.mockReturnValue(value);
     renameStudioGenerationTask.mockResolvedValue({
       ...generationTask,
@@ -3065,9 +3920,25 @@ describe("V1.4 任务中心列表", () => {
     render(<TasksPage />);
 
     fireEvent.click(screen.getByRole("button", { name: "重命名" }));
+    const input = screen.getByLabelText("重命名 原视频名称");
+    const save = screen.getByRole("button", { name: "保存名称" });
+    fireEvent.change(input, { target: { value: " " } });
+    expect(save).toBeDisabled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(renameStudioGenerationTask).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "乡墅" } });
+    expect(save).toBeEnabled();
+    reads = 0;
     fireEvent.change(screen.getByLabelText("重命名 原视频名称"), {
       target: { value: "乡墅庭院成片" },
     });
+    expect(reads).toBe(0);
+    fireEvent.click(screen.getByRole("tab", { name: "待处理 1" }));
+    expect(screen.queryByLabelText("重命名 原视频名称")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "全部" }));
+    expect(screen.getByLabelText("重命名 原视频名称")).toHaveValue(
+      "乡墅庭院成片",
+    );
     fireEvent.click(screen.getByRole("button", { name: "保存名称" }));
 
     await waitFor(() =>
@@ -3078,6 +3949,53 @@ describe("V1.4 任务中心列表", () => {
     );
     expect(value.updateData).toHaveBeenCalled();
     expect(value.notify).toHaveBeenCalledWith("视频名称已更新。");
+  });
+
+  it("更名失败保留输入，切换和取消后恢复对应任务原标题", async () => {
+    const first: StudioTask = {
+      ...doneTask,
+      backendKind: "generation_batch",
+      title: "第一条",
+    };
+    const second = { ...first, id: "second", title: "第二条" };
+    const value = tasksPage({ data: data([first, second]) });
+    useStudio.mockReturnValue(value);
+    const pending = deferred<StudioTask>();
+    renameStudioGenerationTask.mockReset().mockReturnValueOnce(pending.promise);
+    const view = render(<TasksPage />);
+    const rename = (title: string) => {
+      const row = screen.getByRole("row", { name: new RegExp(title) });
+      fireEvent.click(within(row).getByRole("button", { name: "重命名" }));
+      return screen.getByLabelText(`重命名 ${title}`);
+    };
+    const input = rename(first.title);
+    fireEvent.compositionStart(input);
+    fireEvent.input(input, { target: { value: "xin" }, isComposing: true });
+    fireEvent.compositionEnd(input, { data: "新" });
+    fireEvent.input(input, { target: { value: "  新名称  " } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(renameStudioGenerationTask).toHaveBeenCalledWith(first, "新名称");
+    expect(screen.getByRole("button", { name: "保存中…" })).toBeDisabled();
+    fireEvent.change(input, { target: { value: "提交后继续编辑" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(renameStudioGenerationTask).toHaveBeenCalledTimes(1);
+    await act(async () => pending.reject(new Error("保存失败")));
+    expect(value.notify).toHaveBeenCalledWith("保存失败");
+    expect(value.updateData).not.toHaveBeenCalled();
+    expect(input).toHaveValue("提交后继续编辑");
+    useStudio.mockReturnValue({ ...value, data: data([second]) });
+    view.rerender(<TasksPage />);
+    expect(screen.queryByLabelText("重命名 第一条")).toBeNull();
+    useStudio.mockReturnValue(value);
+    view.rerender(<TasksPage />);
+    expect(screen.getByLabelText("重命名 第一条")).toHaveValue(
+      "提交后继续编辑",
+    );
+    const next = rename(second.title);
+    expect(next).toHaveValue(second.title);
+    fireEvent.keyDown(next, { key: "Escape" });
+    expect(screen.queryByLabelText("重命名 第二条")).toBeNull();
+    expect(rename(first.title)).toHaveValue(first.title);
   });
 
   it("普通视频批次支持从任务列表删除，且需二次确认", async () => {
@@ -3202,6 +4120,65 @@ describe("V1.4 任务中心列表", () => {
     expect(value.updateData).not.toHaveBeenCalled();
   });
 
+  it("三路分页互斥，失败不推进游标，重试只更新对应页", async () => {
+    const pending = deferred<never>();
+    const value = tasksPage({
+      data: {
+        ...data([]),
+        pagination: {
+          generationTasks: { nextCursor: "batch-next", total: 21 },
+          replicaTasks: { nextCursor: "replica-next", total: 22 },
+          oralTasks: { loaded: 20, total: 23 },
+        },
+      },
+    });
+    useStudio.mockReturnValue(value);
+    loadMoreReplicaTasks.mockReturnValueOnce(pending.promise);
+    render(<TasksPage />);
+    fireEvent.click(screen.getByRole("button", { name: "加载更多复刻任务" }));
+    expect(
+      screen.getByRole("button", { name: "加载复刻任务中…" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "加载更多普通批次" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "加载更多口播任务" }),
+    ).toBeDisabled();
+    pending.reject(new Error(" "));
+    await waitFor(() =>
+      expect(value.notify).toHaveBeenCalledWith(
+        "加载更多复刻任务失败，请重试。",
+      ),
+    );
+    expect(value.updateData).not.toHaveBeenCalled();
+    loadMoreReplicaTasks.mockResolvedValueOnce({
+      items: [replicaFixture(queuedTask)],
+      nextCursor: null,
+      total: 22,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "加载更多复刻任务" }));
+    await waitFor(() => expect(value.updateData).toHaveBeenCalledOnce());
+    expect(loadMoreReplicaTasks.mock.calls).toEqual([
+      ["replica-next"],
+      ["replica-next"],
+    ]);
+    expect(loadMoreGenerationTasks).not.toHaveBeenCalled();
+    expect(loadMoreOralTasks).not.toHaveBeenCalled();
+    const next = vi.mocked(value.updateData).mock.calls[0][0](value.data);
+    expect(next.pagination).toEqual({
+      ...value.data.pagination,
+      replicaTasks: { nextCursor: null, total: 22 },
+    });
+    expect(selectTasks(next.taskFacts)).toEqual([
+      expect.objectContaining({
+        id: queuedTask.id,
+        title: queuedTask.title,
+        status: queuedTask.status,
+      }),
+    ]);
+  });
+
   it("普通批次和口播任务使用独立历史游标且按 id 去重追加", async () => {
     const value = tasksPage({
       data: {
@@ -3214,12 +4191,14 @@ describe("V1.4 任务中心列表", () => {
     });
     useStudio.mockReturnValue(value);
     loadMoreGenerationTasks.mockResolvedValue({
-      items: [runningTask, queuedTask],
+      batches: [batchFixture(runningTask), batchFixture(queuedTask)],
       nextCursor: null,
       total: 21,
     });
     loadMoreOralTasks.mockResolvedValue({
-      items: [{ ...doneTask, id: "oral-deep", backendKind: "oral_task" }],
+      items: [
+        oralFixture({ ...doneTask, id: "oral-deep", backendKind: "oral_task" }),
+      ],
       loaded: 21,
       total: 21,
     });
@@ -3231,11 +4210,9 @@ describe("V1.4 任务中心列表", () => {
     );
     const generationUpdate = vi.mocked(value.updateData).mock.calls[0]?.[0];
     const generationData = generationUpdate?.(value.data);
-    expect(generationData?.tasks.map((task) => task.id)).toEqual([
-      queuedTask.id,
-      runningTask.id,
-      doneTask.id,
-    ]);
+    expect(
+      selectTasks(generationData?.taskFacts).map((task) => task.id),
+    ).toEqual([queuedTask.id, runningTask.id, `oral-${doneTask.id}`]);
 
     fireEvent.click(screen.getByRole("button", { name: "加载更多口播任务" }));
     await waitFor(() => expect(loadMoreOralTasks).toHaveBeenCalledWith(20));
@@ -3251,6 +4228,8 @@ describe("V1.4 任务中心列表", () => {
       type: "视频生成",
       status: "completed",
       submitted: "2026-12-03T12:00:00Z",
+      quantity: 2,
+      createdByUserId: "author",
       deliverableCount: 1,
       resultId: "result-page-2",
       credits: { charged: 12, refunded: 0 },
@@ -3284,7 +4263,7 @@ describe("V1.4 任务中心列表", () => {
     });
     useStudio.mockReturnValue(value);
     loadMoreReplicaTasks.mockResolvedValue({
-      items: [pipelineTask],
+      items: [replicaFixture(pipelineTask)],
       nextCursor: null,
       total: 2,
     });
@@ -3296,18 +4275,23 @@ describe("V1.4 任务中心列表", () => {
     );
     const update = vi.mocked(value.updateData).mock.calls[0]?.[0];
     const updated = update?.(value.data);
-    expect(updated?.tasks).toEqual([
+    expect(selectTasks(updated?.taskFacts)).toEqual([
       expect.objectContaining({
         id: pipelineTask.id,
         backendKind: "replica_pipeline",
         title: pipelineTask.title,
         sourceLabel: "抖音",
         progressStep: 5,
+        quantity: 2,
+        createdByUserId: "author",
         deliverableCount: 1,
         resultId: "result-page-2",
         credits: { charged: 12, refunded: 0 },
       }),
-      sameTimeTask,
+      expect.objectContaining({
+        id: sameTimeTask.id,
+        submitted: sameTimeTask.submitted,
+      }),
     ]);
   });
 
@@ -3325,6 +4309,7 @@ describe("V1.4 任务中心列表", () => {
       progressStep: 3,
       progressTotal: 5,
       sourceLabel: "视频号",
+      poster: "/poster-later.jpg",
     };
     const linkedBatchStub: StudioTask = {
       id: pipelineTask.id,
@@ -3335,6 +4320,7 @@ describe("V1.4 任务中心列表", () => {
       type: "视频生成",
       status: "completed",
       submitted: pipelineTask.submitted,
+      quantity: 4,
       deliverableCount: 2,
       resultId: "result-later",
       poster: "/poster-later.jpg",
@@ -3350,7 +4336,7 @@ describe("V1.4 任务中心列表", () => {
     });
     useStudio.mockReturnValue(value);
     loadMoreGenerationTasks.mockResolvedValue({
-      items: [linkedBatchStub],
+      batches: [batchFixture(linkedBatchStub)],
       nextCursor: null,
       total: 2,
     });
@@ -3362,13 +4348,14 @@ describe("V1.4 任务中心列表", () => {
     );
     const update = vi.mocked(value.updateData).mock.calls[0]?.[0];
     const updated = update?.(value.data);
-    expect(updated?.tasks).toEqual([
+    expect(selectTasks(updated?.taskFacts)).toEqual([
       expect.objectContaining({
         id: pipelineTask.id,
         title: pipelineTask.title,
         progressLabel: pipelineTask.progressLabel,
         progressStep: 3,
         sourceLabel: "视频号",
+        quantity: 4,
         deliverableCount: 2,
         resultId: "result-later",
         poster: "/poster-later.jpg",

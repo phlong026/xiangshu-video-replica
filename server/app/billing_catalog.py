@@ -5,13 +5,22 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.db_portable import BusinessConnection
 
+if TYPE_CHECKING:
+    from app.customer_pricing import PricingConfig
+    from app.discount_service import DiscountRecord
+
 Unit = Literal["second", "image", "call"]
+MAX_BILLABLE_UNITS = 2_147_483_647
+
+
+class CreditOverflow(ValueError):
+    """按冻结的价格计算出的积分超出账本范围。"""
 
 
 @dataclass(frozen=True)
@@ -63,6 +72,8 @@ SERVICES: dict[str, Service] = {
     "cos": Service("云存储", "call", "cos", "infrastructure", False, True),
     "zpay": Service("支付通道", "call", "zpay", "infrastructure", False, True),
 }
+
+VIDEO_SERVICES = ("video_768p", "video_768p_long", "video_2k")
 
 # Existing cost hooks refer to these provider subjects; they share the same tariff.
 COST_SUBJECTS = {
@@ -157,7 +168,7 @@ def amount(value: Decimal | str | int | float) -> Decimal:
         result = Decimal(str(value))
     except InvalidOperation as exc:
         raise ValueError("计费用量格式不正确") from exc
-    if not result.is_finite() or result < 0 or result > Decimal("2147483647"):
+    if not result.is_finite() or result < 0 or result > MAX_BILLABLE_UNITS:
         raise ValueError("计费用量必须是有限非负数且不超出允许范围")
     return result.quantize(Decimal("0.000001"))
 
@@ -184,7 +195,7 @@ def calculate_credits(
         ),
     )
     if credits > 2_147_483_647:
-        raise ValueError("积分金额超出允许范围")
+        raise CreditOverflow("积分金额超出允许范围")
     return credits
 
 
@@ -232,21 +243,20 @@ def unconfigured_cost_services(conn: BusinessConnection) -> list[str]:
 
 
 def read_tariff(conn: BusinessConnection, service: str) -> Tariff | None:
-    if service not in SERVICES:
+    return read_tariffs(conn, [service]).get(service)
+
+
+def read_tariffs(conn: BusinessConnection, services: list[str]) -> dict[str, Tariff]:
+    if any(service not in SERVICES for service in services):
         raise ValueError("未知计费科目")
-    row = conn.execute(
-        "SELECT enabled, unit_credits, unit_cost_fen, unit_rounding, version "
-        "FROM billing_tariffs WHERE service = %s FOR SHARE",
-        (service,),
-    ).fetchone()
-    if row is None:
-        return None
-    return Tariff(
-        **{
-            key: row[key]
-            for key in ("enabled", "unit_credits", "unit_cost_fen", "unit_rounding", "version")
-        }
-    )
+    rows = conn.execute(
+        "SELECT service, enabled, unit_credits, unit_cost_fen, unit_rounding, version "
+        "FROM billing_tariffs WHERE service = ANY(%s) ORDER BY service FOR SHARE",
+        (services,),
+    ).fetchall()
+    return {
+        row["service"]: Tariff(**{key: row[key] for key in Tariff.model_fields}) for row in rows
+    }
 
 
 def retail_snapshot(
@@ -263,18 +273,23 @@ def retail_snapshot(
     + ``discount_source``（客户权益来源 token；平台口径更强时为 None）；
     结算侧只读快照重算，事后改折扣配置不重算历史（R-D）。
     """
+    return read_retail_price(conn, service, user_id=user_id, at_time=at_time).snapshot(units)
+
+
+def read_retail_price(
+    conn: BusinessConnection,
+    service: str,
+    *,
+    user_id: str | None = None,
+    at_time: datetime | None = None,
+) -> RetailPrice:
     from app.customer_pricing import read_pricing
     from app.discount_service import get_best_discount
 
     _, config = read_pricing(conn)
     tariff = read_tariff(conn, service)
-    platform_basis_points = config.discount_basis_points if config else 10000
-    rounding = config.consumption_rounding if config else "ceil"
-    permitted = SERVICES[service].customer_charge_allowed
-    record_rate: Decimal | None = None
-    record_basis_points: int | None = None
-    record_source: str | None = None
-    if user_id is not None and permitted and conn.is_postgres:
+    record = None
+    if user_id is not None and SERVICES[service].customer_charge_allowed and conn.is_postgres:
         # SES-01：valid_from 由 DB 侧 clock_timestamp() 写入，生效判断必须同源
         # 取 DB 时钟；用应用墙钟会在进程时钟落后时漏掉刚授予的套餐权益，
         # 让客户按原价被预扣（上线评审 H-1）。SELECT 无 FROM 恒返回一行，
@@ -288,55 +303,71 @@ def retail_snapshot(
             interface_key=interface_for_service(service),
             at_time=at_time,
         )
-        if record is not None:
-            record_rate = record.discount_rate
-            record_basis_points = max(
-                1, int((record_rate * 10_000).to_integral_value(rounding=ROUND_FLOOR))
+    return RetailPrice(service, config, tariff, record)
+
+
+@dataclass(frozen=True)
+class RetailPrice:
+    """同一事务内的计价依据，目录、单价与总价共用快照算法。"""
+
+    service: str
+    config: PricingConfig | None
+    tariff: Tariff | None
+    record: DiscountRecord | None = None
+
+    def snapshot(self, units: Decimal | str | int | float) -> dict[str, object]:
+        service, config, tariff, record = self.service, self.config, self.tariff, self.record
+        platform_basis_points = config.discount_basis_points if config else 10000
+        rounding = config.consumption_rounding if config else "ceil"
+        permitted = SERVICES[service].customer_charge_allowed
+        record_rate = record.discount_rate if record is not None else None
+        discount = merge_customer_discount(platform_basis_points, record_rate)
+        # 生效折扣归因：平台口径严格更强时不得虚报客户权益来源；``discount_rate``
+        # 冻结生效值（= bp/10000），账目与展示须与实收一致。客户权益与平台同强
+        # （record 折算 bp == 合并值）时仍归客户：权益真实生效。无任何折扣 → None。
+        if (
+            record is not None
+            and int((record.discount_rate * 10_000).to_integral_value(rounding=ROUND_FLOOR))
+            <= discount
+        ):
+            discount_rate = record_rate
+            discount_source = "recharge_package" if record.source_recharge_order_id else "manual"
+        else:
+            discount_rate = (
+                (Decimal(discount) / Decimal(10_000)).quantize(Decimal("0.0001"))
+                if discount < 10_000
+                else None
             )
-            record_source = "recharge_package" if record.source_recharge_order_id else "manual"
-    discount = merge_customer_discount(platform_basis_points, record_rate)
-    # 生效折扣归因：平台口径严格更强时不得虚报客户权益来源；``discount_rate``
-    # 冻结生效值（= bp/10000），账目与展示须与实收一致。客户权益与平台同强
-    # （record 折算 bp == 合并值）时仍归客户：权益真实生效。无任何折扣 → None。
-    if record_basis_points is not None and record_basis_points <= discount:
-        discount_rate = record_rate
-        discount_source = record_source
-    else:
-        discount_rate = (
-            (Decimal(discount) / Decimal(10_000)).quantize(Decimal("0.0001"))
-            if discount < 10_000
-            else None
+            discount_source = None
+        credits = calculate_credits(
+            tariff if permitted else None, units, discount_basis_points=discount, rounding=rounding
         )
-        discount_source = None
-    credits = calculate_credits(
-        tariff if permitted else None, units, discount_basis_points=discount, rounding=rounding
-    )
-    return {
-        "service": service,
-        "version": tariff.version if tariff else 0,
-        "unit": SERVICES[service].unit,
-        "units": str(amount(units)),
-        "enabled": bool(permitted and tariff and tariff.enabled and tariff.unit_credits),
-        "unit_credits": str(tariff.unit_credits or 0) if tariff else "0",
-        "unit_rounding": tariff.unit_rounding if tariff else "ceil",
-        "credits": credits,
-        "discount_basis_points": discount,
-        "discount_rate": str(discount_rate) if discount_rate is not None else None,
-        "discount_source": discount_source,
-        "consumption_rounding": rounding,
-        "points_per_yuan": config.points_per_yuan if config else None,
-        "free_reason": None
-        if credits
-        else (
-            "platform_service"
-            if not permitted
-            else "unconfigured"
-            if tariff is None
-            else "disabled"
-            if not tariff.enabled
-            else "zero_price"
-        ),
-    }
+        return {
+            "service": service,
+            "version": tariff.version if tariff else 0,
+            "unit": SERVICES[service].unit,
+            "units": str(amount(units)),
+            "enabled": bool(permitted and tariff and tariff.enabled and tariff.unit_credits),
+            "unit_credits": str(tariff.unit_credits or 0) if tariff else "0",
+            "unit_rounding": tariff.unit_rounding if tariff else "ceil",
+            "credits": credits,
+            "discount_basis_points": discount,
+            "discount_rate": str(discount_rate) if discount_rate is not None else None,
+            "discount_source": discount_source,
+            "consumption_rounding": rounding,
+            "points_per_yuan": config.points_per_yuan if config else None,
+            "free_reason": None
+            if credits
+            else (
+                "platform_service"
+                if not permitted
+                else "unconfigured"
+                if tariff is None
+                else "disabled"
+                if not tariff.enabled
+                else "zero_price"
+            ),
+        }
 
 
 def credits_from_snapshot(snapshot: dict[str, object], units: Decimal | str | int | float) -> int:

@@ -325,6 +325,40 @@ def test_ledger_and_csv_agree_on_sub_key_group_filter(client, org) -> None:
     assert len(settle_rows) == 2
 
 
+def test_sub_account_video_batch_must_belong_to_the_operation_actor(client, org) -> None:
+    from test_wallet_pricing_breakdown_pg import _seed_video_batch
+
+    from app.db_portable import BusinessConnection
+    from app.internal_billing import reserve_internal_billing
+    from app.usage_billing import accept_operation
+
+    with psycopg.connect(str(org["dsn"])) as raw:
+        conn = BusinessConnection.postgres(raw)
+        master, actor = str(org["master_id"]), str(org["sub1"])
+        raw.execute("UPDATE wallets SET available_credits=500 WHERE user_id=%s", (master,))
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES('video_768p_long',true,1,1)"
+        )
+        _seed_video_batch(raw, actor, "sub-batch", ["own"])
+        _seed_video_batch(raw, str(org["sub2"]), "sibling-batch", ["sibling"])
+        reserve_internal_billing(conn, user_id=actor, task_id="own", seconds=20)
+        accept_operation(
+            conn, user_id=actor, service="video_768p_long", source_id="sibling", units=20
+        )
+
+    response = client.get(
+        LEDGER_PATH, headers=org["headers"], params={"business": "video", "sub_account_id": actor}
+    )
+    assert response.status_code == 200, response.text
+    rows = [entry["rows"][0] for entry in response.json()["items"]]
+    assert len(rows) == 2
+    assert {(row["task_id"], row["generation_batch_id"]) for row in rows} == {
+        ("own", "sub-batch"),
+        (None, None),
+    }
+
+
 def test_foreign_group_filter_matches_nothing(client, org) -> None:
     """T29 验收：跨组织 token 分组过滤必须为空。"""
     headers = dict(org["headers"])
@@ -361,3 +395,46 @@ def test_key_listing_org_view_and_consumption_sum(client, org) -> None:
     items = response.json()["items"]
     child_items = [item for item in items if item["token_group_id"] == org["group_b"]]
     assert child_items and child_items[0]["owner_label"] == "子账号一号"
+
+
+def test_company_ledger_blocks_sibling_and_export(client, org) -> None:
+    from app.tenant_brand import router
+
+    client.app.include_router(router)
+    with psycopg.connect(org["dsn"]) as db:
+        db.execute(
+            "UPDATE users SET password_hash=NULL,registration_source='admin_create' WHERE id=%s",
+            (org["master_id"],),
+        )
+        db.execute(
+            "INSERT INTO tenants(id,slug,name,valid_until) "
+            "VALUES (%s,'example','示例公司',now()+interval '10 days')",
+            (org["master_id"],),
+        )
+        db.execute(
+            "INSERT INTO tenant_memberships(tenant_id,user_id,member_type) "
+            "VALUES (%s,%s,'ADMIN'),(%s,%s,'EMPLOYEE')",
+            (org["master_id"], org["sub1"], org["master_id"], org["sub2"]),
+        )
+        name = db.execute("SELECT username FROM users WHERE id=%s", (org["sub2"],)).fetchone()[0]
+    login = _login(client, name, SUB_PASSWORD)
+    assert login.status_code == 200, login.text
+    headers = {"Authorization": "Bearer " + login.json()["session_token"]}
+    for path in (LEDGER_PATH, EXPORT_PATH, "/api/customer/wallet/transactions"):
+        assert (
+            client.get(path, headers=headers, params={"sub_account_id": org["sub1"]}).status_code
+            == 403
+        )
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200, response.text
+        if path == EXPORT_PATH:
+            assert not list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
+        else:
+            assert response.json()["total"] == 0
+    brand = client.get("/api/customer/branding", headers=headers)
+    assert brand.status_code == 200 and brand.json()["name"] == "示例公司"
+    public = client.get("/api/branding/example")
+    assert public.json() == brand.json() and "id" not in public.json()
+    assert "no-store" in public.headers["cache-control"]
+    assert client.get("/api/branding/missing").status_code == 404
+    assert client.get("/api/customer/branding").status_code == 401

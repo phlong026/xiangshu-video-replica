@@ -15,7 +15,6 @@ promo（活动，金色横幅）。区间默认立即生效、永久有效。
 
 from __future__ import annotations
 
-import json
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -24,11 +23,10 @@ import psycopg
 from fastapi import APIRouter, Request, Response
 
 from app.admin_auth_routes import AdminReader, CustomerWriter
-from app.admin_customer_routes import _write_with_idempotency
+from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
 from app.auth import AuthenticatedUser, Database, ReadDatabase, ShortAuthUser
-from app.db_pg import MissingDatabaseConfigError, pg_transaction
 from app.sql_pagination import page_bounds
 
 router = APIRouter(prefix="/api", tags=["announcements"])
@@ -111,31 +109,31 @@ def _announcement_row(row: tuple[object, ...]) -> dict[str, object]:
 # --- 客户侧 -------------------------------------------------------------------
 
 
+_service = AdminService(_UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE)
+
+
 @router.get("/announcements")
 def list_live_announcements(conn: ReadDatabase, actor: ShortAuthUser) -> dict[str, object]:
     """当前生效公告（置顶优先，最新次之，≤10 条），附带当前用户已读标记。"""
-    try:
-        with pg_transaction() as pg:
-            rows = pg.execute(
-                f"""
-                SELECT a.id, a.title, a.body, a.tone, a.starts_at, a.ends_at,
-                       a.pinned, creator.username, a.created_at,
-                       (SELECT count(*) FROM announcement_reads r
-                         WHERE r.announcement_id = a.id),
-                       TRUE,
-                       EXISTS (SELECT 1 FROM announcement_reads mine
-                                WHERE mine.announcement_id = a.id
-                                  AND mine.user_id = %s)
-                FROM announcements a
-                JOIN users creator ON creator.id = a.created_by_user_id
-                WHERE {_live_clause()}
-                ORDER BY a.pinned DESC, a.created_at DESC
-                LIMIT %s
-                """,
-                (actor.id, CUSTOMER_FEED_LIMIT),
-            ).fetchall()
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as pg:
+        rows = pg.execute(
+            f"""
+            SELECT a.id, a.title, a.body, a.tone, a.starts_at, a.ends_at,
+                   a.pinned, creator.username, a.created_at,
+                   (SELECT count(*) FROM announcement_reads r
+                     WHERE r.announcement_id = a.id),
+                   TRUE,
+                   EXISTS (SELECT 1 FROM announcement_reads mine
+                            WHERE mine.announcement_id = a.id
+                              AND mine.user_id = %s)
+            FROM announcements a
+            JOIN users creator ON creator.id = a.created_by_user_id
+            WHERE {_live_clause()}
+            ORDER BY a.pinned DESC, a.created_at DESC
+            LIMIT %s
+            """,
+            (actor.id, CUSTOMER_FEED_LIMIT),
+        ).fetchall()
     items = [_announcement_row(row) | {"read": bool(row[11])} for row in rows]
     return {"items": items}
 
@@ -145,21 +143,18 @@ def mark_announcement_read(
     announcement_id: str, conn: Database, actor: AuthenticatedUser
 ) -> dict[str, object]:
     """幂等已读回执：重复提交不产生第二行，也不报错。"""
-    try:
-        with pg_transaction() as pg:
-            exists = pg.execute(
-                "SELECT 1 FROM announcements WHERE id=%s AND deleted_at IS NULL",
-                (announcement_id,),
-            ).fetchone()
-            if exists is None:
-                raise _http(404, "ANNOUNCEMENT_NOT_FOUND", "公告不存在或已下线。")
-            pg.execute(
-                "INSERT INTO announcement_reads (announcement_id, user_id) "
-                "VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                (announcement_id, actor.id),
-            )
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as pg:
+        exists = pg.execute(
+            "SELECT 1 FROM announcements WHERE id=%s AND deleted_at IS NULL",
+            (announcement_id,),
+        ).fetchone()
+        if exists is None:
+            raise _http(404, "ANNOUNCEMENT_NOT_FOUND", "公告不存在或已下线。")
+        pg.execute(
+            "INSERT INTO announcement_reads (announcement_id, user_id) "
+            "VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            (announcement_id, actor.id),
+        )
     return {"announcement_id": announcement_id, "read": True}
 
 
@@ -186,32 +181,29 @@ def list_announcements_admin(
     del actor
     bounded_limit, bounded_offset = page_bounds(limit, offset, max_limit=100)
     live_filter = "" if include_offline else f"AND {_live_clause('a')}"
-    try:
-        with pg_transaction() as pg:
-            rows = pg.execute(
-                f"""
-                SELECT a.id, a.title, a.body, a.tone, a.starts_at, a.ends_at,
-                       a.pinned, creator.username, a.created_at,
-                       (SELECT count(DISTINCT r.user_id) FROM announcement_reads r
-                         WHERE r.announcement_id = a.id),
-                       {_live_clause("a")}
-                FROM announcements a
-                JOIN users creator ON creator.id = a.created_by_user_id
-                WHERE a.deleted_at IS NULL {live_filter}
-                ORDER BY a.pinned DESC, a.created_at DESC
-                LIMIT %s OFFSET %s
-                """,
-                (bounded_limit, bounded_offset),
-            ).fetchall()
-            total_row = pg.execute(
-                f"SELECT count(*) FROM announcements a WHERE a.deleted_at IS NULL {live_filter}"
-            ).fetchone()
-            # 触达率分母：当前启用的客户数（公告面向全部客户）。
-            audience_row = pg.execute(
-                "SELECT count(*) FROM users WHERE role = 'customer' AND is_active = 1"
-            ).fetchone()
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as pg:
+        rows = pg.execute(
+            f"""
+            SELECT a.id, a.title, a.body, a.tone, a.starts_at, a.ends_at,
+                   a.pinned, creator.username, a.created_at,
+                   (SELECT count(DISTINCT r.user_id) FROM announcement_reads r
+                     WHERE r.announcement_id = a.id),
+                   {_live_clause("a")}
+            FROM announcements a
+            JOIN users creator ON creator.id = a.created_by_user_id
+            WHERE a.deleted_at IS NULL {live_filter}
+            ORDER BY a.pinned DESC, a.created_at DESC
+            LIMIT %s OFFSET %s
+            """,
+            (bounded_limit, bounded_offset),
+        ).fetchall()
+        total_row = pg.execute(
+            f"SELECT count(*) FROM announcements a WHERE a.deleted_at IS NULL {live_filter}"
+        ).fetchone()
+        # 触达率分母：当前启用的客户数（公告面向全部客户）。
+        audience_row = pg.execute(
+            "SELECT count(*) FROM users WHERE role = 'customer' AND is_active = 1"
+        ).fetchone()
     items = [
         _announcement_row(row) | {"status": _status_of(row[4], row[5], bool(row[10]))}
         for row in rows
@@ -260,33 +252,18 @@ def create_announcement(
                 actor.user_id,
             ),
         )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'announcement.create',"
-            "'announcement',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                announcement_id,
-                json.dumps(
-                    {"title": title, "tone": body.tone, "request_id": request_id},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="announcement.create",
+            entity_type="announcement",
+            entity_id=announcement_id,
+            metadata={"title": title, "tone": body.tone, "request_id": request_id},
+            compact=True,
         )
         return {"id": announcement_id, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=201,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business, success_status=201)
 
 
 @router.patch("/control/announcements/{announcement_id}")
@@ -344,33 +321,18 @@ def update_announcement(
             f"UPDATE announcements SET {', '.join(sets)} WHERE id=%s",  # noqa: S608
             tuple(params),
         )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'announcement.update',"
-            "'announcement',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                announcement_id,
-                json.dumps(
-                    {"fields": sets, "reason": body.reason.strip(), "request_id": request_id},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="announcement.update",
+            entity_type="announcement",
+            entity_id=announcement_id,
+            metadata={"fields": sets, "reason": body.reason.strip(), "request_id": request_id},
+            compact=True,
         )
         return {"id": announcement_id, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 @router.delete("/control/announcements/{announcement_id}")
@@ -391,30 +353,15 @@ def delete_announcement(
         ).fetchone()
         if result is None:
             raise _http(404, "ANNOUNCEMENT_NOT_FOUND", "公告不存在或已删除。")
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'announcement.delete',"
-            "'announcement',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                announcement_id,
-                json.dumps(
-                    {"reason": body.reason.strip(), "request_id": request_id},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="announcement.delete",
+            entity_type="announcement",
+            entity_id=announcement_id,
+            metadata={"reason": body.reason.strip(), "request_id": request_id},
+            compact=True,
         )
         return {"id": announcement_id, "deleted": True, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)

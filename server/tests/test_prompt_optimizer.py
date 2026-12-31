@@ -130,7 +130,7 @@ GOOD_TEXT = (
 
 
 class Provider:
-    def __init__(self, model: str = "gemini-4-carbon") -> None:
+    def __init__(self, model: str = "gemini-4-hydrogen") -> None:
         self.model = model
         self.calls = 0
         self.failure: Exception | None = None
@@ -149,7 +149,7 @@ class Provider:
 
 
 def bind_providers(monkeypatch: pytest.MonkeyPatch, primary: Provider) -> Provider:
-    fallback = Provider("gemini-3.8-flash")
+    fallback = Provider("gemini-4-carbon")
     monkeypatch.setattr(
         "app.prompt_optimizer_routes.get_prompt_optimizer_providers",
         lambda conn: (primary, fallback),
@@ -296,6 +296,47 @@ def test_final_replica_preview_submission_and_stale_script_on_pg(
             first_frame_asset_id="final-frame",
             output_duration_seconds=4,
             idempotency_key="final-click",
+        )
+        from app.generation import lock_prompt_version
+
+        changed = text.replace("[Mandarin]", "[English]")
+        with pytest.raises(HTTPException) as edited:
+            create_generation_batch(
+                conn,
+                project_id="final-project",
+                actor=actor,
+                request=request.model_copy(update={"prompt_text": changed}),
+            )
+        assert edited.value.detail["code"] in {"REPLICA_CONTROL_CHANGED", "REPLICA_VOICE_CONFLICT"}
+        lock_prompt_version(
+            conn, project_id="final-project", actor=actor, prompt_version_id=final["id"]
+        )
+        # 损坏的已锁稿即使同时改写了可变的复核正文，也不能靠这些字段自证通过。
+        tampered = json.loads(final["payload_json"])
+        tampered.update(status="LOCKED", prompt_text=changed)
+        tampered["replica_expectations"]["prompt_text"] = changed
+        raw.execute(
+            "UPDATE versions SET payload_json=%s WHERE id=%s", (json.dumps(tampered), final["id"])
+        )
+        with pytest.raises(HTTPException) as locked:
+            create_generation_batch(
+                conn,
+                project_id="final-project",
+                actor=actor,
+                request=GenerationBatchRequest(
+                    quantity=1,
+                    prompt_version_id=final["id"],
+                    first_frame_asset_id="final-frame",
+                    output_duration_seconds=4,
+                    idempotency_key="invalid-locked",
+                ),
+            )
+        assert locked.value.detail["code"] in {"REPLICA_CONTROL_CHANGED", "REPLICA_VOICE_CONFLICT"}
+        assert (
+            raw.execute(
+                "SELECT 1 FROM generation_batches WHERE project_id='final-project'"
+            ).fetchone()
+            is None
         )
         batch = create_generation_batch(
             conn, project_id="final-project", actor=actor, request=request
@@ -552,8 +593,13 @@ def test_stale_conflicts_name_the_changed_stage(
         assert failure.value.detail["code"] == "FIRST_FRAME_QUALITY_NOT_VERIFIED"
 
 
+@pytest.mark.parametrize("collision", [False, True])
 def test_async_request_replay_and_single_charge(
-    client: TestClient, route_state: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    client: TestClient,
+    route_state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    collision: bool,
 ) -> None:
     user, headers = _customer(client, route_state, credits=10)
     provider = Provider()
@@ -572,6 +618,22 @@ def test_async_request_replay_and_single_charge(
         ).status_code
         == 409
     )
+    if collision:
+        from app.usage_billing import accept_operation
+
+        with psycopg.connect(route_state) as raw:
+            raw.execute(
+                "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+                "VALUES('link_resolution',true,2,1)"
+            )
+            accept_operation(
+                BusinessConnection.postgres(raw),
+                user_id=user["user_id"],
+                service="link_resolution",
+                source_id=task["task_id"],
+                billing_round=2,
+                units=1,
+            )
     assert run_one(route_state, tmp_path)
     result = client.get(OPTIMIZE_PATH + "/" + task["task_id"], headers=headers).json()
     assert result["status"] == "SUCCEEDED", result
@@ -583,11 +645,17 @@ def test_async_request_replay_and_single_charge(
         assert conn.execute(
             "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s",
             (user["user_id"],),
-        ).fetchone() == (7, 0)
+        ).fetchone() == ((5, 2) if collision else (7, 0))
         assert conn.execute("SELECT count(*) FROM generation_batches").fetchone()[0] == 0
         assert conn.execute(
-            "SELECT state,usage FROM billing_attempts WHERE service='prompt_optimize'"
+            "SELECT a.state,a.usage FROM billing_attempts a "
+            "JOIN billing_operations o ON o.id=a.operation_id "
+            "WHERE o.service='prompt_optimize' AND a.service='prompt_optimize'"
         ).fetchone() == ("ACTUAL", 1)
+        if collision:
+            assert conn.execute(
+                "SELECT state FROM billing_operations WHERE service='link_resolution'"
+            ).fetchone() == ("PENDING",)
 
 
 @pytest.mark.parametrize("bad", ["network", "json", "structure", "fallback_network", "filtered"])
@@ -705,8 +773,8 @@ def test_invalid_primary_or_rate_limit_switches_to_fallback(
     assert result["status"] == "SUCCEEDED", result
     assert result["result"]["prompt_text"] == GOOD_TEXT
     assert provider.calls == fallback.calls == 1
-    assert provider.payloads[0]["model"] == "gemini-4-carbon"
-    assert fallback.payloads[0]["model"] == "gemini-3.8-flash"
+    assert provider.payloads[0]["model"] == "gemini-4-hydrogen"
+    assert fallback.payloads[0]["model"] == "gemini-4-carbon"
     if reason != "rate_limit":
         correction = fallback.payloads[0]["messages"][-1]["content"][0]["text"]
         assert ("镜头时间须递增" if reason == "timeline" else "返回合法 JSON") in correction

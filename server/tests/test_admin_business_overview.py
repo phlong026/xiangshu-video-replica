@@ -618,6 +618,108 @@ def test_business_overview_period_metrics(
     assert payload["prev_end"] == yesterday.isoformat()
 
 
+def test_overview_and_export_keep_displayed_totals_for_subcent_differences(
+    client: TestClient, admin_headers: dict[str, str], overview_pg_dsn: str
+) -> None:
+    day = "2024-02-12"
+    with psycopg.connect(overview_pg_dsn) as raw:
+        _billing_fact(
+            raw,
+            when_expr="'2024-02-12 12:00:00+08'::timestamptz",
+            service="oral",
+            module="oral",
+            unit="second",
+            revenue=1_000_000_000,
+            costs=("1000000000.00000001",),
+        )
+    data = _get(client, admin_headers, day, day).json()
+    following = _get(client, admin_headers, "2024-02-13", "2024-02-13").json()
+    for card in (data["metrics"], following["prev"]):
+        assert card["revenue_fen"] == card["cost_fen"] == 1_000_000_000
+        assert card["gross_fen"] == card["margin_pct"] == 0
+    assert data["daily"][0]["margin_pct"] == -1e-15
+    exported = client.post(
+        "/api/control/reports/summary/export",
+        headers=admin_headers,
+        json={"kind": "business", "start_date": day, "end_date": day},
+    )
+    assert exported.status_code == 200, exported.text
+    assert "毛利（分）,0" in exported.text and "毛利率（%）,0" in exported.text
+
+
+def test_overview_groups_ties_and_incomplete_charges_without_exposing_report_fields(
+    client: TestClient,
+    admin_headers: dict[str, str],
+    overview_pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime
+
+    from app import admin_dashboard_routes
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2024, 3, 2, tzinfo=tz)
+
+    monkeypatch.setattr(admin_dashboard_routes, "datetime", FixedDateTime)
+    with psycopg.connect(overview_pg_dsn) as raw:
+        for service, amount, costs in (
+            ("tie_b", 100, ("2.5",)),
+            ("tie_a", 100, ("2.5",)),
+            ("unmetered", None, ()),
+        ):
+            _billing_fact(
+                raw,
+                when_expr="'2024-03-02 00:00:00+08'::timestamptz",
+                service=service,
+                module="oral",
+                unit="second",
+                revenue=amount,
+                costs=costs,
+            )
+        raw.execute(
+            "INSERT INTO billing_operations(id,user_id,service,module,source_id,unit,"
+            "budget_units,pricing_snapshot_json,state,created_at) VALUES "
+            "('waiting','cust_2','waiting','oral','waiting','second',1,'{}','PENDING',"
+            "'2024-03-02 23:59:59+08')"
+        )
+
+    data = _get(client, admin_headers, "2024-03-02", "2024-03-02").json()
+    assert [m["service"] for m in data["modules"]] == ["tie_a", "tie_b", "unmetered", "waiting"]
+    assert data["modules"][0] == {
+        "service": "tie_a",
+        "label": "tie_a",
+        "revenue_fen": 100,
+        "cost_fen": 2.5,
+        "unknown_cost_count": 0,
+        "pending_count": 0,
+        "unknown_revenue_count": 0,
+    }
+    metrics = data["metrics"]
+    assert (metrics["revenue_fen"], metrics["cost_fen"]) == (200, 5)
+    for field in ("unknown_cost_count", "unknown_revenue_count", "pending_count"):
+        assert (
+            metrics[field] == data["daily"][0][field] == sum(m[field] for m in data["modules"]) == 1
+        )
+        assert data["prev"][field] == 0
+    assert metrics["gross_fen"] is metrics["margin_pct"] is None
+    assert data["daily"][0]["cost_fen"] is data["daily"][0]["revenue_fen"] is None
+    assert data["monthly"][-1] == {
+        "month": "2024-03-01",
+        "revenue_fen": None,
+        "cost_fen": None,
+        "known_revenue_fen": 200,
+        "known_cost_fen": 5,
+        "margin_pct": None,
+    }
+    assert data["prev"]["revenue_fen"] == data["prev"]["cost_fen"] == 0
+    assert [(r["user_id"], r["revenue_fen"]) for r in data["top_customers"]] == [
+        ("cust_1", 200),
+        ("cust_2", 0),
+    ]
+
+
 @pytest.mark.parametrize(
     ("start", "expected_recharge", "expected_orders", "expected_online_orders"),
     [(date(2026, 9, 30), 35000, 3, 2), (date(2026, 10, 1), 15000, 2, 1)],
@@ -652,6 +754,40 @@ def test_funds_summary_breaks_channels_and_flags_reconciliation(
     assert payload["prepaid_fen"] == 350
     # 夹具账本与钱包配平，对账异常应为 0。
     assert payload["reconciliation_problems"] == 0
+
+
+@pytest.mark.parametrize(
+    ("rate", "current", "previous"),
+    [(400, 88, 50), (None, None, None), (0, None, None), ("400", None, None)],
+)
+def test_overview_and_funds_share_prepaid_rounding(
+    client: TestClient,
+    admin_headers: dict[str, str],
+    overview_pg_dsn: str,
+    rate: int | str | None,
+    current: int | None,
+    previous: int | None,
+) -> None:
+    day = FIXTURE_DAY.isoformat()
+    with psycopg.connect(overview_pg_dsn, autocommit=True) as raw:
+        original = raw.execute(
+            "SELECT config_json FROM customer_credit_pricing WHERE id=1"
+        ).fetchone()
+        update = "UPDATE customer_credit_pricing SET config_json=%s WHERE id=1"
+        raw.execute(update, (json.dumps({"points_per_yuan": rate}),))
+        try:
+            overview = _get(client, admin_headers, day, day).json()
+            funds = client.get(
+                "/api/control/funds/summary",
+                params={"start": day, "end": day},
+                headers=admin_headers,
+            ).json()
+            assert overview["metrics"]["prepaid_fen"] == funds["prepaid_fen"] == current
+            assert overview["prev"]["prepaid_fen"] == previous
+            assert funds["prepaid_credits"] == 350
+            assert funds["net_fen"] == (None if current is None else funds["recharge_fen"])
+        finally:
+            raw.execute(update, original)
 
 
 def test_funds_summary_counts_refund_credits(
@@ -829,6 +965,43 @@ def test_reconciliation_items_reject_unknown_anomaly(
         headers=recon_headers,
     )
     assert response.status_code == 422
+
+
+def test_funds_keeps_unverified_and_free_orders_out_of_cash(
+    client: TestClient, admin_headers: dict[str, str], overview_pg_dsn: str
+) -> None:
+    def summary() -> dict[str, object]:
+        response = client.get(
+            "/api/control/funds/summary",
+            params={"start": "2025-02-01", "end": "2025-02-01"},
+            headers=admin_headers,
+        )
+        assert response.status_code == 200, response.text
+        body: dict[str, object] = response.json()
+        return body
+
+    with psycopg.connect(overview_pg_dsn, autocommit=True) as raw:
+        raw.execute("""
+            INSERT INTO recharge_orders(id,user_id,merchant_order_no,provider,status,pricing_scope,
+                amount_fen,credits,base_unit_price_fen_snapshot,charged_unit_price_fen_snapshot,
+                min_recharge_fen_snapshot,recharge_step_fen_snapshot,paid_at)
+            SELECT id,'cust_1',id,'admin_adjustment','PAID','INTERNAL',amount,credits,
+                1000,1000,10000,1000,'2025-01-31 16:00:00'
+            FROM (VALUES ('unverified',7000,7),('gift',0,8)) a(id,amount,credits)
+        """)
+        try:
+            funds = summary()
+            assert funds["by_method"] == funds["by_channel"] == []
+            assert funds["recharge_fen"] == funds["orders"] == funds["offline_fen"] == 0
+            assert funds["grant_credits"] == 8
+            assert funds["unverified_manual_orders"] == 1 and funds["unverified_manual_fen"] == 7000
+            raw.execute("UPDATE recharge_orders SET payment_method='offline' WHERE id='unverified'")
+            funds = summary()
+            assert funds["unverified_manual_orders"] == funds["unverified_manual_fen"] == 0
+            assert funds["recharge_fen"] == funds["offline_fen"] == 7000
+            assert funds["orders"] == 1 and funds["grant_credits"] == 8
+        finally:
+            raw.execute("DELETE FROM recharge_orders WHERE id IN ('unverified','gift')")
 
 
 def test_zero_amount_grants_are_not_paying_or_first_payment(
@@ -1559,6 +1732,7 @@ def test_business_card_trend_and_csv_keep_legacy_evidence_unknown(
     report = _get(client, admin_headers, day, day).json()
     field = "legacy_cost_count" if legacy_kind == "cost" else "legacy_settlement_count"
     assert report["metrics"][field] == report["daily"][0][field] == 1
+    assert field not in report["modules"][0]
     assert report["metrics"]["gross_fen"] is report["metrics"]["margin_pct"] is None
     assert report["daily"][0]["margin_pct"] is None
     exported = client.post(
@@ -1568,3 +1742,48 @@ def test_business_card_trend_and_csv_keep_legacy_evidence_unknown(
     )
     assert exported.status_code == 200, exported.text
     assert "毛利（分）,待核对" in exported.text and "毛利率（%）,待核对" in exported.text
+
+
+def test_financial_review_refuses_conflicting_wallets(
+    client: TestClient, admin_headers: dict[str, str], overview_pg_dsn: str
+) -> None:
+    """历史原始预占与批次所有者冲突。即使金额有快照也不能签字确认。"""
+    with psycopg.connect(overview_pg_dsn, autocommit=True) as conn:
+        oid = _billing_fact(
+            conn,
+            when_expr="now()",
+            service="oral",
+            module="oral",
+            unit="second",
+            revenue=None,
+            costs=("20",),
+            funding=[
+                {"lot_id": "tx_today_2", "credits": 10, "lot_credits": 50, "amount_fen": 50000}
+            ],
+        )
+        conn.execute(
+            "INSERT INTO wallet_transactions (id,user_id,type,available_delta,reserved_delta,"
+            "billing_operation_id,billing_round,idempotency_key) "
+            "VALUES ('review-ambiguous','cust_1','RESERVE',-10,10,%s,1,'review-ambiguous')",
+            (oid,),
+        )
+    decision = client.post(
+        f"/api/control/billing/reviews/revenue/{oid}",
+        headers={**admin_headers, "Idempotency-Key": "review-inconsistent"},
+        json={
+            "state": "verified",
+            "owner": "admin_u",
+            "next_step": "核对原订单",
+            "evidence_ref": "TEST-REVIEW-AMBIGUOUS",
+            "expected_version": 0,
+            "confirm": True,
+            "reason": "复核历史凭证",
+        },
+    )
+    assert decision.status_code == 409, decision.text
+    assert decision.json()["detail"]["code"] == "REVENUE_PROOF_REQUIRED"
+    with psycopg.connect(overview_pg_dsn) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM billing_revenue_confirmations WHERE operation_id=%s",
+            (oid,),
+        ).fetchone() == (0,)

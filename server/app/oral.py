@@ -2,9 +2,8 @@
 
 Vendor-neutral by contract: no table, row, or customer-visible message may
 name the upstream provider (see the red-line test in tests/test_hifly_client.py).
-Polling is pull-based (no public webhook), but customer GET endpoints are pure
-reads; explicit POST refresh endpoints perform vendor reconciliation inside a
-fenced business-write transaction.
+The oral worker polls the provider and archives results. Customer GET and POST
+refresh endpoints read the owner's persisted state.
 
 Wallet RESERVE/SETTLE intentionally waits for a dedicated slice: the internal
 billing reconciler (BILL-03) is generation-task scoped, so oral reservations
@@ -32,13 +31,13 @@ from app.db_portable import BusinessConnection, BusinessRow
 from app.hifly import (
     HiflyClient,
     HiflyError,
-    HiflySubmissionUncertain,
     normalize_legacy_subtitle,
     validate_oral_subtitle,
 )
 from app.internal_billing import finalize_oral_billing, reserve_oral_billing
-from app.media_routes import get_media_storage, storage_for_asset
+from app.media_routes import storage_for_asset
 from app.media_tools import inspect_media_bytes, normalize_generated_video
+from app.oral_delivery import has_direct_result, submitted_without_asset
 from app.permissions import require_asset_access, require_not_auditor, write_audit
 from app.sql_pagination import PAGE_CLAUSE, page_bounds
 from app.storage import (
@@ -89,19 +88,8 @@ class OralDomainError(Exception):
 class OralCompatibilityRepairError(OralDomainError):
     """A repair failed after the route needs a fresh transaction to record it."""
 
-    def __init__(self, original_asset_id: str, compatible_object_key: str | None = None) -> None:
+    def __init__(self) -> None:
         super().__init__("视频兼容处理失败，请重试。")
-        self.original_asset_id = original_asset_id
-        self.compatible_object_key = compatible_object_key
-
-
-@dataclass(frozen=True)
-class AvatarCompatibilityRepairResult:
-    """Durable repair result plus the object whose commit outcome may be unknown."""
-
-    avatar: dict[str, Any]
-    original_asset_id: str
-    compatible_object_key: str | None
 
 
 class OralConflictError(OralDomainError):
@@ -692,29 +680,6 @@ def start_voice_clone(
     )
 
 
-def _read_asset_bytes(conn: BusinessConnection, asset: dict[str, Any]) -> bytes:
-    storage = storage_for_asset(conn, str(asset["storage_uri"]))
-    key = (
-        str(asset["storage_uri"]).split("/", 3)[-1]
-        if "://" in str(asset["storage_uri"])
-        else str(asset["storage_uri"])
-    )
-    try:
-        return storage.get_object(key)
-    except Exception as exc:  # noqa: BLE001 - surfaced as a customer-safe message
-        logger.warning("oral source asset read failed: %s", type(exc).__name__)
-        raise OralDomainError("素材读取失败，请重新上传") from exc
-
-
-def _extension_for(asset: dict[str, Any], source_kind: str) -> str:
-    content_type = str(asset.get("content_type") or "")
-    if source_kind == "IMAGE" or content_type.startswith("image/"):
-        return "png"
-    if content_type.endswith("webm"):
-        return "webm"
-    return "mp4"
-
-
 # ---------------------------------------------------------------------------
 # Oral task lifecycle
 # ---------------------------------------------------------------------------
@@ -1027,106 +992,6 @@ def oral_vendor_title(title: str, short_ref: str | None) -> str:
     return f"{base[:11]}#{short_ref}"
 
 
-def _oral_short_ref(conn: BusinessConnection, task_id: str) -> str | None:
-    # 短号由任务插行触发器写入 task_diagnostic_refs；无行时（异常路径）退回业务名。
-    row = conn.execute(
-        "SELECT short_ref FROM task_diagnostic_refs"
-        " WHERE task_type = 'ORAL_VIDEO' AND task_id = %s",
-        (task_id,),
-    ).fetchone()
-    return str(row[0]) if row is not None else None
-
-
-def _submit_oral_task(
-    conn: BusinessConnection,
-    *,
-    task_id: str,
-    vendor: HiflyClient,
-) -> None:
-    row = _oral_task_row(conn, task_id)
-    short_ref = _oral_short_ref(conn, task_id)
-    try:
-        audio_target = None
-        if row["mode"] == "AUDIO":
-            asset = _asset(conn, str(row["audio_asset_id"]))
-            if asset is None:
-                raise OralDomainError("口播音频已失效，请重新上传")
-            content = _read_asset_bytes(conn, asset)
-            audio_target = vendor.create_upload_url("mp3")
-            vendor.upload_file(audio_target, content)
-        subtitle = json.loads(str(row["subtitle_json"])) if row["subtitle_json"] else None
-        if row["mode"] == "TTS":
-            vendor_task_id = vendor.create_video_by_tts(
-                voice=_vendor_voice_id(conn, str(row["voice_id"])),
-                text=str(row["script_text"]),
-                avatar=_vendor_avatar_id(conn, str(row["avatar_id"])),
-                title=oral_vendor_title(str(row["title"]), short_ref),
-                aigc_flag=True,
-                subtitle=subtitle,
-            )
-        else:
-            vendor_task_id = vendor.create_video_by_audio(
-                avatar=_vendor_avatar_id(conn, str(row["avatar_id"])),
-                title=oral_vendor_title(str(row["title"]), short_ref),
-                file_id=audio_target.file_id if audio_target else None,
-                aigc_flag=True,
-            )
-    except HiflySubmissionUncertain as exc:
-        conn.execute(
-            """
-            UPDATE oral_tasks
-            SET submission_state = 'SUBMISSION_UNKNOWN', error_message = %s,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND submission_state = 'LOCAL_PENDING'
-            """,
-            (str(exc)[:500], task_id),
-        )
-        conn.commit()
-        raise
-    except (HiflyError, OralDomainError) as exc:
-        conn.execute(
-            """
-            UPDATE oral_tasks
-            SET status = 'FAILED', submission_state = 'FAILED', error_message = %s,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND submission_state = 'LOCAL_PENDING'
-            """,
-            (str(exc)[:500], task_id),
-        )
-        conn.commit()
-        raise
-    updated = conn.execute(
-        """
-        UPDATE oral_tasks
-        SET status = 'RUNNING', vendor_task_id = %s, submission_state = 'SUBMITTED',
-            error_message = NULL, updated_at = CURRENT_TIMESTAMP
-        WHERE id = %s AND submission_state = 'LOCAL_PENDING' AND vendor_task_id IS NULL
-        """,
-        (vendor_task_id, task_id),
-    )
-    conn.commit()
-    if updated.rowcount != 1:
-        raise OralConflictError("口播任务状态已变化，请刷新后查看")
-
-
-def _vendor_avatar_id(conn: BusinessConnection, avatar_id: str) -> str:
-    row = conn.execute(
-        "SELECT vendor_avatar_id FROM oral_avatars WHERE id = %s", (avatar_id,)
-    ).fetchone()
-    if row is None or not row["vendor_avatar_id"]:
-        raise OralDomainError("口播分身尚未就绪")
-    return str(row["vendor_avatar_id"])
-
-
-def _vendor_voice_id(conn: BusinessConnection, voice_id: str) -> str:
-    row = conn.execute(
-        "SELECT vendor_voice_id FROM oral_voices WHERE id = %s", (voice_id,)
-    ).fetchone()
-    if row is None or not row["vendor_voice_id"]:
-        raise OralDomainError("声音尚未就绪")
-    return str(row["vendor_voice_id"])
-
-
 def _oral_task_row(conn: BusinessConnection, task_id: str) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM oral_tasks WHERE id = %s", (task_id,)).fetchone()
     if row is None:
@@ -1241,318 +1106,6 @@ def cancel_oral_task(
     return read_oral_task(conn, task_id=task_id, actor=actor)
 
 
-# ---------------------------------------------------------------------------
-# Pull-based vendor refresh (no public webhook available)
-# ---------------------------------------------------------------------------
-
-
-def refresh_oral_task(
-    conn: BusinessConnection,
-    *,
-    task_id: str,
-    actor: CurrentUser,
-    vendor: HiflyClient,
-) -> dict[str, Any]:
-    require_not_auditor(
-        conn,
-        actor=actor,
-        action="oral.task.refresh",
-        entity_type="oral_task",
-        entity_id=task_id,
-    )
-    row = _oral_task_row(conn, task_id)
-    if row["owner_user_id"] != actor.id:
-        raise OralDomainError("口播任务不存在")
-    if row["status"] == "RUNNING" and row["vendor_task_id"]:
-        try:
-            snapshot = vendor.video_task(str(row["vendor_task_id"]))
-        except HiflyError as exc:
-            logger.warning("oral vendor poll failed: %s", type(exc).__name__)
-            return row
-        if snapshot.status == "UNKNOWN":
-            logger.warning("oral video vendor returned unknown status")
-            return row
-        if snapshot.status == "DONE":
-            _archive_oral_result(
-                conn,
-                row=row,
-                video_url=snapshot.video_url,
-                duration_sec=snapshot.duration,
-                vendor=vendor,
-            )
-        elif snapshot.status == "FAILED":
-            conn.execute(
-                """
-            UPDATE oral_tasks
-            SET status = 'FAILED', error_message = %s, updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND owner_user_id = %s AND status = 'RUNNING'
-              AND vendor_task_id = %s
-        """,
-                (
-                    "数字人服务生成失败，请调整内容后重试",
-                    task_id,
-                    actor.id,
-                    row["vendor_task_id"],
-                ),
-            )
-            conn.commit()
-    return _oral_task_row(conn, task_id)
-
-
-def _archive_oral_result(
-    conn: BusinessConnection,
-    *,
-    row: dict[str, Any],
-    video_url: str | None,
-    duration_sec: int | None,
-    vendor: HiflyClient,
-) -> None:
-    if not video_url:
-        conn.execute(
-            """
-            UPDATE oral_tasks
-            SET status = 'FAILED', error_message = %s, updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND owner_user_id = %s AND status = 'RUNNING'
-              AND vendor_task_id = %s
-        """,
-            (
-                "数字人服务未返回成片地址",
-                str(row["id"]),
-                str(row["owner_user_id"]),
-                row["vendor_task_id"],
-            ),
-        )
-        conn.commit()
-        return
-    try:
-        content = vendor.download(video_url)
-        inspect_media_bytes(content, suffix=".mp4", expected_type="video")
-        storage: StorageAdapter = get_media_storage(conn)
-        stored = storage.put_object(
-            f"oral/results/{row['id']}.mp4", content, content_type="video/mp4"
-        )
-    except Exception as exc:  # noqa: BLE001 - keep the task retryable
-        logger.warning("oral result archive failed: %s", type(exc).__name__)
-        return
-    asset_id = str(uuid4())
-    conn.execute(
-        """
-        INSERT INTO assets (
-            id, project_id, kind, storage_uri, sha256, size_bytes,
-            content_type, created_by_user_id
-        ) VALUES (%s, NULL, 'oral_video', %s, %s, %s, 'video/mp4', %s)
-        """,
-        (asset_id, stored.uri, stored.sha256, stored.size, row["owner_user_id"]),
-    )
-    updated = conn.execute(
-        """
-        UPDATE oral_tasks
-        SET status = 'SUCCEEDED', result_asset_id = %s, duration_sec = %s,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = %s AND owner_user_id = %s AND status = 'RUNNING'
-          AND vendor_task_id = %s
-        """,
-        (
-            asset_id,
-            duration_sec,
-            str(row["id"]),
-            str(row["owner_user_id"]),
-            row["vendor_task_id"],
-        ),
-    )
-    if updated.rowcount != 1:
-        conn.rollback()
-        try:
-            content_store.delete_object_outside_content_namespace(
-                storage, stored.key, actor_id=str(row["owner_user_id"])
-            )
-        except Exception:  # noqa: BLE001 - orphan cleanup is best effort
-            logger.warning("oral result rollback cleanup failed")
-        return
-    conn.commit()
-
-
-# ---------------------------------------------------------------------------
-# Clone-task refresh & listing (pull-based; no webhook)
-# ---------------------------------------------------------------------------
-
-
-def _clone_status_map(vendor_status: str) -> str:
-    return {
-        "WAITING": "RUNNING",
-        "PROCESSING": "RUNNING",
-        "DONE": "READY",
-        "FAILED": "FAILED",
-        "UNKNOWN": "RUNNING",
-    }[vendor_status]
-
-
-def refresh_avatar_clone(
-    conn: BusinessConnection,
-    *,
-    avatar_id: str,
-    actor: CurrentUser,
-    vendor: HiflyClient,
-) -> dict[str, Any]:
-    require_not_auditor(
-        conn,
-        actor=actor,
-        action="oral.avatar.refresh",
-        entity_type="oral_avatar",
-        entity_id=avatar_id,
-    )
-    row = conn.execute(
-        "SELECT * FROM oral_avatars WHERE id = %s AND owner_user_id = %s",
-        (avatar_id, actor.id),
-    ).fetchone()
-    if row is None:
-        raise OralDomainError("口播分身任务不存在")
-    record = dict(row)
-    if record["status"] == "RUNNING" and record["vendor_task_id"]:
-        try:
-            snapshot = vendor.avatar_task(str(record["vendor_task_id"]))
-        except HiflyError:
-            return record
-        if snapshot.status == "UNKNOWN":
-            logger.warning("oral avatar vendor returned unknown status")
-            return record
-        if snapshot.status == "DONE" and not snapshot.avatar_id:
-            logger.warning("oral avatar done response missing avatar id")
-            return record
-        status = _clone_status_map(snapshot.status)
-        error = None if status != "FAILED" else "分身制作未通过，请更换素材后重试"
-        conn.execute(
-            """
-            UPDATE oral_avatars
-            SET status = %s, vendor_avatar_id = COALESCE(%s, vendor_avatar_id),
-                error_message = %s, updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND owner_user_id = %s AND status = 'RUNNING'
-              AND vendor_task_id = %s
-            """,
-            (
-                status,
-                snapshot.avatar_id,
-                error,
-                avatar_id,
-                actor.id,
-                record["vendor_task_id"],
-            ),
-        )
-        conn.commit()
-        record = dict(
-            conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (avatar_id,)).fetchone()
-        )
-    return record
-
-
-def refresh_voice_clone(
-    conn: BusinessConnection,
-    *,
-    voice_id: str,
-    actor: CurrentUser,
-    vendor: HiflyClient,
-) -> dict[str, Any]:
-    require_not_auditor(
-        conn,
-        actor=actor,
-        action="oral.voice.refresh",
-        entity_type="oral_voice",
-        entity_id=voice_id,
-    )
-    row = conn.execute(
-        "SELECT * FROM oral_voices WHERE id = %s AND owner_user_id = %s",
-        (voice_id, actor.id),
-    ).fetchone()
-    if row is None:
-        raise OralDomainError("声音克隆任务不存在")
-    record = dict(row)
-    if record["status"] == "RUNNING" and record["vendor_task_id"]:
-        try:
-            snapshot = vendor.voice_task(str(record["vendor_task_id"]))
-        except HiflyError:
-            return record
-        if snapshot.status == "UNKNOWN":
-            logger.warning("oral voice vendor returned unknown status")
-            return record
-        if snapshot.status == "DONE":
-            if not snapshot.voice or not snapshot.demo_url:
-                logger.warning("oral voice done response missing voice or demo URL")
-                return record
-            try:
-                demo_content = vendor.download(snapshot.demo_url)
-                if not demo_content:
-                    logger.warning("oral voice demo download returned empty content")
-                    return record
-                inspect_media_bytes(demo_content, suffix=".mp3", expected_type="audio")
-                storage = get_media_storage(conn)
-                stored = storage.put_object(
-                    f"oral/voices/{voice_id}/demo.mp3",
-                    demo_content,
-                    content_type="audio/mpeg",
-                )
-            except Exception as exc:  # noqa: BLE001 - refresh remains retryable
-                logger.warning("oral voice demo archive failed: %s", type(exc).__name__)
-                return record
-            demo_asset_id = str(uuid4())
-            conn.execute(
-                """
-                INSERT INTO assets (
-                    id, project_id, kind, storage_uri, sha256, size_bytes,
-                    content_type, created_by_user_id
-                ) VALUES (%s, NULL, 'oral_audio', %s, %s, %s, 'audio/mpeg', %s)
-                """,
-                (demo_asset_id, stored.uri, stored.sha256, stored.size, actor.id),
-            )
-            updated = conn.execute(
-                """
-                UPDATE oral_voices
-                SET status = 'READY', vendor_voice_id = %s, demo_asset_id = %s,
-                    error_message = NULL, updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s AND owner_user_id = %s AND status = 'RUNNING'
-                  AND vendor_task_id = %s
-                """,
-                (
-                    snapshot.voice,
-                    demo_asset_id,
-                    voice_id,
-                    actor.id,
-                    record["vendor_task_id"],
-                ),
-            )
-            if updated.rowcount != 1:
-                conn.rollback()
-                try:
-                    content_store.delete_object_outside_content_namespace(
-                        storage, stored.key, actor_id=actor.id
-                    )
-                except Exception:  # noqa: BLE001 - orphan cleanup is best effort
-                    logger.warning("oral voice demo rollback cleanup failed")
-                return record
-            conn.commit()
-        elif snapshot.status == "FAILED":
-            conn.execute(
-                """
-                UPDATE oral_voices
-                SET status = 'FAILED', error_message = %s, updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s AND owner_user_id = %s AND status = 'RUNNING'
-                  AND vendor_task_id = %s
-                """,
-                (
-                    "声音克隆未通过，请更换音频后重试",
-                    voice_id,
-                    actor.id,
-                    record["vendor_task_id"],
-                ),
-            )
-            conn.commit()
-        else:
-            return record
-        record = dict(
-            conn.execute("SELECT * FROM oral_voices WHERE id = %s", (voice_id,)).fetchone()
-        )
-    return record
-
-
 def confirm_voice_clone(
     conn: BusinessConnection,
     *,
@@ -1655,113 +1208,40 @@ def _clean_clone_title(title: str) -> str:
     return clean
 
 
-def _repair_avatar_video_compatibility_prototype(
-    conn: BusinessConnection, *, actor: CurrentUser, avatar_id: str, storage: StorageAdapter
-) -> dict[str, Any]:
-    """Create/reuse a local preview derivative without touching vendor or billing."""
-    require_not_auditor(
-        conn,
-        actor=actor,
-        action="oral.avatar.compatibility",
-        entity_type="oral_avatar",
-        entity_id=avatar_id,
-    )
-    avatar = conn.execute(
-        "SELECT * FROM oral_avatars WHERE id = %s AND owner_user_id = %s FOR UPDATE",
-        (avatar_id, actor.id),
-    ).fetchone()
-    if avatar is None or avatar["deleted_at"] is not None:
-        raise OralResourceNotFoundError("口播分身不存在")
-    if avatar["status"] != "READY" or avatar["source_kind"] != "VIDEO":
-        raise OralDomainError("仅已就绪的视频分身可修复预览")
-    original_id = str(avatar["original_source_asset_id"] or avatar["source_asset_id"])
-    compatible_id = _ready_video_compatible_asset(
-        conn,
-        actor=actor,
-        original_asset_id=original_id,
-        storage=storage,
-    )
-    if compatible_id is not None:
-        conn.execute(
-            "UPDATE oral_avatars SET source_asset_id = %s WHERE id = %s",
-            (compatible_id, avatar_id),
-        )
-        return dict(
-            conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (avatar_id,)).fetchone()
-        )
-    asset = require_asset_access(
-        conn, actor=actor, asset_id=original_id, action="oral.avatar.compatibility"
-    )
-    if not str(asset["content_type"]).startswith("video/"):
-        raise OralDomainError("原始素材不是视频")
-    try:
-        ref = storage_object_ref_from_uri(str(asset["storage_uri"]))
-        require_storage_match(storage, ref)
-        content = read_uploaded_object(
-            storage,
-            ref.key,
-            expected_size=int(asset["size_bytes"]),
-            max_bytes=ORAL_SOURCE_MAX_BYTES["video"],
-        )
-        inspected = inspect_media_bytes(content, suffix=".mp4", expected_type="video")
-        if inspected.width is None or inspected.height is None:
-            raise OralDomainError("原始视频尺寸无效")
-        normalized = normalize_generated_video(
-            content,
-            target_width=inspected.width,
-            target_height=inspected.height,
-            max_duration_seconds=None,
-        )
-        compatible_id = str(uuid4())
-        stored = storage.put_object(
-            f"materials/compatible/{actor.id}/{original_id}/{compatible_id}.mp4",
-            normalized.content,
-            content_type="video/mp4",
-        )
-    except Exception as exc:
-        conn.execute(
-            "INSERT INTO video_compat_derivatives "
-            "(original_asset_id, compatible_asset_id, status, error_message) "
-            "VALUES (%s, NULL, 'FAILED', %s) ON CONFLICT (original_asset_id) "
-            "DO UPDATE SET compatible_asset_id = NULL, status = 'FAILED', "
-            "error_message = EXCLUDED.error_message "
-            "WHERE video_compat_derivatives.status <> 'READY'",
-            (original_id, "视频兼容处理失败，请重试。"),
-        )
-        if isinstance(exc, OralDomainError):
-            raise
-        raise OralDomainError("视频兼容处理失败，请重试。") from exc
-    conn.execute(
-        "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
-        "content_type, metadata_json, created_by_user_id) VALUES "
-        "(%s, NULL, 'oral_compatible_video', %s, %s, %s, 'video/mp4', %s, %s)",
-        (
-            compatible_id,
-            stored.uri,
-            hashlib.sha256(normalized.content).hexdigest(),
-            stored.size,
-            json.dumps({"compatibility_derived_from": original_id}),
-            actor.id,
-        ),
-    )
-    conn.execute(
-        "INSERT INTO video_compat_derivatives "
-        "(original_asset_id, compatible_asset_id, status, error_message) "
-        "VALUES (%s, %s, 'READY', NULL) ON CONFLICT (original_asset_id) "
-        "DO UPDATE SET compatible_asset_id = EXCLUDED.compatible_asset_id, "
-        "status = 'READY', error_message = NULL",
-        (original_id, compatible_id),
-    )
-    conn.execute(
-        "UPDATE oral_avatars SET source_asset_id = %s WHERE id = %s", (compatible_id, avatar_id)
-    )
-    return dict(conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (avatar_id,)).fetchone())
+@dataclass(frozen=True)
+class AvatarCompatibilityTranscoded:
+    """事务外转码产物；落库前的所有事实都只存在这一份快照里。"""
+
+    compatible_asset_id: str
+    object_key: str
+    storage_uri: str
+    size_bytes: int
+    sha256: str
 
 
-def repair_avatar_video_compatibility(
+@dataclass(frozen=True)
+class AvatarCompatibilityPrepared:
+    """事务一校验通过、等待转码的快照；``reused_avatar`` 非空表示已复用现成衍生品。"""
+
+    avatar_id: str
+    actor_id: str
+    original_asset_id: str
+    storage_uri: str
+    expected_size_bytes: int
+    reused_avatar: dict[str, Any] | None = None
+
+
+def prepare_avatar_video_compatibility(
     conn: BusinessConnection, *, actor: CurrentUser, avatar_id: str, storage: StorageAdapter
-) -> AvatarCompatibilityRepairResult:
-    """Create or reuse a local preview derivative without vendor or billing work."""
+) -> AvatarCompatibilityPrepared:
+    """事务一：校验与加锁，不写任何衍生品资产行，也不做任何媒体处理。
+
+    转码（读对象、probe、重编码、上传）全部移到事务外：它一吃满
+    idle-in-transaction 护栏，连接池会被整批拖垮（2026-12-04 生产事故）。
+    这里的行锁随本事务结束即释放，不横跨转码；真正的互斥在落库事务里
+    （见 ``complete_avatar_video_compatibility``）。唯一会写的时刻是已有
+    ``READY`` 衍生品：直接把分身改指过去并返回，不再转码。
+    """
     require_not_auditor(
         conn,
         actor=actor,
@@ -1786,7 +1266,8 @@ def repair_avatar_video_compatibility(
         raise OralDomainError("原始素材不是视频")
 
     # Avatar rows are distinct for old clones.  Locking their common original
-    # serializes repairs and material-side conversion, leaving one derivative.
+    # keeps concurrent repairs' reuse checks consistent inside this transaction;
+    # the lock is released when it ends and does not span the transcode.
     conn.execute("SELECT id FROM assets WHERE id = %s FOR UPDATE", (original_id,)).fetchone()
     compatible_id = _ready_video_compatible_asset(
         conn,
@@ -1803,80 +1284,150 @@ def repair_avatar_video_compatibility(
         )
         row = conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (avatar_id,)).fetchone()
         assert row is not None
-        return AvatarCompatibilityRepairResult(
-            avatar=dict(row),
+        return AvatarCompatibilityPrepared(
+            avatar_id=avatar_id,
+            actor_id=actor.id,
             original_asset_id=original_id,
-            compatible_object_key=None,
+            storage_uri=str(asset["storage_uri"]),
+            expected_size_bytes=int(asset["size_bytes"]),
+            reused_avatar=dict(row),
         )
+    return AvatarCompatibilityPrepared(
+        avatar_id=avatar_id,
+        actor_id=actor.id,
+        original_asset_id=original_id,
+        storage_uri=str(asset["storage_uri"]),
+        expected_size_bytes=int(asset["size_bytes"]),
+    )
 
-    stored_key: str | None = None
+
+def transcode_avatar_video_compatibility(
+    prepared: AvatarCompatibilityPrepared, *, storage: StorageAdapter
+) -> AvatarCompatibilityTranscoded:
+    """事务外：读原始对象、probe、收画幅重编码并上传衍生品。
+
+    此段不持有任何数据库连接；失败只是「没有产出」，不会留下半写状态。
+    上传成功之后、落库之前出错，只会多出一个没有对应行的存储对象，
+    由路由的对账事务按引用门控清理。
+    """
     try:
-        ref = storage_object_ref_from_uri(str(asset["storage_uri"]))
-        require_storage_match(storage, ref)
         content = read_uploaded_object(
             storage,
-            ref.key,
-            expected_size=int(asset["size_bytes"]),
+            storage_object_ref_from_uri(prepared.storage_uri).key,
+            expected_size=prepared.expected_size_bytes,
             max_bytes=ORAL_SOURCE_MAX_BYTES["video"],
         )
         inspected = inspect_media_bytes(content, suffix=".mp4", expected_type="video")
         if inspected.width is None or inspected.height is None:
             raise OralDomainError("原始视频尺寸无效")
+        # 兼容预览没有成片级画幅需求：按口播接口既有的 1920×1080 约定收窄并改用
+        # 快预设。按原分辨率转码 4K 素材时 ffmpeg 曾被内核 OOM 杀（2026-12-04）。
         normalized = normalize_generated_video(
             content,
             target_width=inspected.width,
             target_height=inspected.height,
             max_duration_seconds=None,
+            cap_within_hd=True,
+            preset="veryfast",
         )
         compatible_id = str(uuid4())
         stored = storage.put_object(
-            f"materials/compatible/{actor.id}/{original_id}/{compatible_id}.mp4",
+            f"materials/compatible/{prepared.actor_id}/{prepared.original_asset_id}/"
+            f"{compatible_id}.mp4",
             normalized.content,
             content_type="video/mp4",
         )
-        stored_key = stored.key
-        conn.execute(
-            "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
-            "content_type, metadata_json, created_by_user_id) VALUES "
-            "(%s, NULL, 'oral_compatible_video', %s, %s, %s, 'video/mp4', %s, %s)",
-            (
-                compatible_id,
-                stored.uri,
-                hashlib.sha256(normalized.content).hexdigest(),
-                stored.size,
-                json.dumps({"compatibility_derived_from": original_id}),
-                actor.id,
-            ),
-        )
-        conn.execute(
-            "INSERT INTO video_compat_derivatives "
-            "(original_asset_id, compatible_asset_id, status, error_message) "
-            "VALUES (%s, %s, 'READY', NULL) ON CONFLICT (original_asset_id) "
-            "DO UPDATE SET compatible_asset_id = EXCLUDED.compatible_asset_id, "
-            "status = 'READY', error_message = NULL "
-            "WHERE video_compat_derivatives.status <> 'READY'",
-            (original_id, compatible_id),
+    except OralDomainError as exc:
+        raise OralCompatibilityRepairError() from exc
+    except Exception as exc:
+        # 存储后端不匹配、解码失败等底层异常统一转成可重试的领域失败，
+        # 由路由打开独立事务记 FAILED——与旧行为保持一致（422 可重试）。
+        # 原因不外泄给客户，但必须落日志，否则线上只能看到一句「请重试」。
+        logger.warning("oral avatar compatibility transcode failed: %s", type(exc).__name__)
+        raise OralCompatibilityRepairError() from exc
+    return AvatarCompatibilityTranscoded(
+        compatible_asset_id=compatible_id,
+        object_key=stored.key,
+        storage_uri=stored.uri,
+        size_bytes=stored.size,
+        sha256=hashlib.sha256(normalized.content).hexdigest(),
+    )
+
+
+def complete_avatar_video_compatibility(
+    conn: BusinessConnection,
+    *,
+    actor: CurrentUser,
+    prepared: AvatarCompatibilityPrepared,
+    transcoded: AvatarCompatibilityTranscoded,
+    storage: StorageAdapter,
+) -> dict[str, Any]:
+    """事务二：凭已上传产物原子落库（资产、衍生品、分身引用），返回落库后的分身行。
+
+    转码移出事务后，两个并发修复可能各自转出一份产物。落库前先取锁再检查：
+    已有 ``READY`` 赢家则放弃自己的产物（引用门控删除）并指向赢家的资产
+    ——同一原始素材永远只保留一份衍生品。
+    """
+    # 行不存在时 FOR UPDATE 锁不到任何东西，检查-插入会竞态；事务级咨询锁
+    # 按原始素材串行化走这条路径的落库者（计费层同款先例），后到者在锁上
+    # 等到赢家提交后再读，必然看到 READY。素材上传侧的兼容转存不取这把锁；
+    # 下面的 upsert 带 ``WHERE status <> 'READY'``，不会覆盖它们写好的行。
+    conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        (f"oral-compat:{prepared.original_asset_id}",),
+    )
+    relation = conn.execute(
+        "SELECT compatible_asset_id, status FROM video_compat_derivatives "
+        "WHERE original_asset_id = %s",
+        (prepared.original_asset_id,),
+    ).fetchone()
+    if relation is not None and relation["status"] == "READY" and relation["compatible_asset_id"]:
+        winner_id = str(relation["compatible_asset_id"])
+        content_store.delete_object_if_unreferenced(
+            conn, storage, transcoded.object_key, actor_id=prepared.actor_id
         )
         conn.execute(
             "UPDATE oral_avatars SET source_asset_id = %s, "
             "original_source_asset_id = COALESCE(original_source_asset_id, %s), "
             "updated_at = CURRENT_TIMESTAMP WHERE id = %s",
-            (compatible_id, original_id, avatar_id),
+            (winner_id, prepared.original_asset_id, prepared.avatar_id),
         )
-    except Exception as exc:
-        # The enclosing writer may now be aborted.  The route opens one fresh
-        # transaction to check references, delete only an orphan, and record a
-        # retryable failure.  Deleting here could race a commit whose outcome is
-        # no longer observable from this connection.
-        raise OralCompatibilityRepairError(original_id, stored_key) from exc
-
-    row = conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (avatar_id,)).fetchone()
-    assert row is not None
-    return AvatarCompatibilityRepairResult(
-        avatar=dict(row),
-        original_asset_id=original_id,
-        compatible_object_key=stored_key,
+        row = conn.execute(
+            "SELECT * FROM oral_avatars WHERE id = %s", (prepared.avatar_id,)
+        ).fetchone()
+        assert row is not None
+        return dict(row)
+    conn.execute(
+        "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
+        "content_type, metadata_json, created_by_user_id) VALUES "
+        "(%s, NULL, 'oral_compatible_video', %s, %s, %s, 'video/mp4', %s, %s)",
+        (
+            transcoded.compatible_asset_id,
+            transcoded.storage_uri,
+            transcoded.sha256,
+            transcoded.size_bytes,
+            json.dumps({"compatibility_derived_from": prepared.original_asset_id}),
+            prepared.actor_id,
+        ),
     )
+    conn.execute(
+        "INSERT INTO video_compat_derivatives "
+        "(original_asset_id, compatible_asset_id, status, error_message) "
+        "VALUES (%s, %s, 'READY', NULL) ON CONFLICT (original_asset_id) "
+        "DO UPDATE SET compatible_asset_id = EXCLUDED.compatible_asset_id, "
+        "status = 'READY', error_message = NULL "
+        "WHERE video_compat_derivatives.status <> 'READY'",
+        (prepared.original_asset_id, transcoded.compatible_asset_id),
+    )
+    conn.execute(
+        "UPDATE oral_avatars SET source_asset_id = %s, "
+        "original_source_asset_id = COALESCE(original_source_asset_id, %s), "
+        "updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+        (transcoded.compatible_asset_id, prepared.original_asset_id, prepared.avatar_id),
+    )
+    row = conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (prepared.avatar_id,)).fetchone()
+    assert row is not None
+    return dict(row)
 
 
 def reconcile_avatar_video_compatibility_after_write_error(
@@ -2455,14 +2006,9 @@ def oral_price_quote(
 
 
 def oral_task_available_actions(row: dict[str, Any]) -> list[str]:
-    """Safe retry hints for the customer task center.
-
-    ``archive_retry`` maps to POST /tasks/{id}/archive-retry, which further
-    requires an archived provider result URL. Submission-uncertain work needs
-    provider evidence and manual reconciliation; it must never be re-posted.
-    """
-    status = str(row["status"])
-    if status == "ARCHIVE_FAILED" and str(row.get("provider_result_url") or "").strip():
+    if has_direct_result(row):
+        return ["direct_result"]
+    if row["status"] == "ARCHIVE_FAILED" and submitted_without_asset(row):
         return ["archive_retry"]
     return []
 

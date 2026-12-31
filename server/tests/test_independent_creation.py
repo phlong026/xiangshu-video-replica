@@ -861,7 +861,7 @@ def test_acceptance_limit_does_not_reject_idempotent_replay(
     monkeypatch.setenv("VIDEO_REPLICA_ACCEPTANCE_GENERATION_USER_ID", "employee_1")
     monkeypatch.setenv("VIDEO_REPLICA_ACCEPTANCE_PAID_GENERATION_LIMIT", "1")
     # 只验证建批前的门禁顺序：供应商配置与首帧 COS 校验用替身放行。
-    monkeypatch.setattr("app.independent.metaso_h3_provider_from_settings", lambda _conn: None)
+    monkeypatch.setattr("app.generation.metaso_h3_provider_from_settings", lambda _conn: None)
     monkeypatch.setattr("app.independent.require_cos_first_frame_storage", lambda *_a, **_k: None)
     request = IndependentVideoRequest(
         mode="i2v",
@@ -1141,12 +1141,7 @@ def test_independent_batches_never_leak_provider_names(scene: str) -> None:
     assert "tikhub" not in body
 
 
-def test_saved_prompts_aggregate_across_projects(
-    scene: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # CW-026: the converged PG lane resolves reads through customer Bearer
-    # sessions only, so this route-level test authenticates two seeded
-    # sessions instead of the retired X-Dev-User-Id bypass.
+def _session_token(pg, monkeypatch, *, user_id: str, code_id: str, device_id: str) -> str:
     from app.customer_device_service import highest_device_domain_key, keyed_digest
 
     monkeypatch.setenv(
@@ -1154,55 +1149,60 @@ def test_saved_prompts_aggregate_across_projects(
         "cw010-independent-session-key-0123456789abcdef",
     )
     _version, session_key = highest_device_domain_key()
+    token = f"cw010-session-{user_id}"
+    pg.execute(
+        "INSERT INTO activation_code_batches "
+        "(id, name, face_value_fen, unit_price_fen_snapshot, credits_snapshot, "
+        "quantity, activation_expires_at, status, created_by_user_id) VALUES "
+        "(%s, 'cw010-batch', 1500, 1000, 100, 1, '2099-01-01T00:00:00+00:00', "
+        "'OPEN', 'employee_1') ON CONFLICT (id) DO NOTHING",
+        (f"cw010-batch-{user_id}",),
+    )
+    pg.execute(
+        "INSERT INTO activation_codes (id, batch_id, code_digest, "
+        "digest_key_version, masked_code, status, issued_at, activated_at, "
+        "bound_user_id) VALUES "
+        "(%s, %s, 'cw010-digest-' || %s, 1, 'cw010-****', 'ACTIVE', "
+        "'2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', %s) "
+        "ON CONFLICT (id) DO NOTHING",
+        (code_id, f"cw010-batch-{user_id}", user_id, user_id),
+    )
+    pg.execute(
+        "INSERT INTO customer_devices (id, activation_code_id, user_id, slot_no, "
+        "display_name, platform, fingerprint_hmac, fingerprint_key_version, "
+        "token_digest, token_key_version, status, bound_at) VALUES "
+        "(%s, %s, %s, 1, 'CW010 device', 'windows', %s, 1, %s, 1, "
+        "'BOUND', '2026-08-01T00:00:00+00:00') ON CONFLICT (id) DO NOTHING",
+        (
+            device_id,
+            code_id,
+            user_id,
+            keyed_digest(session_key, f"fp-{device_id}"),
+            keyed_digest(session_key, f"device-token-{device_id}"),
+        ),
+    )
+    pg.execute(
+        "INSERT INTO customer_session_state (user_id, activation_code_id, device_id, "
+        "session_id, token_digest, session_epoch, lease_until) VALUES "
+        "(%s, %s, %s, %s, %s, 1, '2099-06-01T00:00:00+00:00') ON CONFLICT (device_id) "
+        "DO NOTHING",
+        (
+            user_id,
+            code_id,
+            device_id,
+            f"cw010-session-{user_id}",
+            keyed_digest(session_key, token),
+        ),
+    )
+    return token
 
-    def _session_token(pg, *, user_id: str, code_id: str, device_id: str) -> str:
-        token = f"cw010-session-{user_id}"
-        pg.execute(
-            "INSERT INTO activation_code_batches "
-            "(id, name, face_value_fen, unit_price_fen_snapshot, credits_snapshot, "
-            "quantity, activation_expires_at, status, created_by_user_id) VALUES "
-            "(%s, 'cw010-batch', 1500, 1000, 100, 1, '2099-01-01T00:00:00+00:00', "
-            "'OPEN', 'employee_1') ON CONFLICT (id) DO NOTHING",
-            (f"cw010-batch-{user_id}",),
-        )
-        pg.execute(
-            "INSERT INTO activation_codes (id, batch_id, code_digest, "
-            "digest_key_version, masked_code, status, issued_at, activated_at, "
-            "bound_user_id) VALUES "
-            "(%s, %s, 'cw010-digest-' || %s, 1, 'cw010-****', 'ACTIVE', "
-            "'2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', %s) "
-            "ON CONFLICT (id) DO NOTHING",
-            (code_id, f"cw010-batch-{user_id}", user_id, user_id),
-        )
-        pg.execute(
-            "INSERT INTO customer_devices (id, activation_code_id, user_id, slot_no, "
-            "display_name, platform, fingerprint_hmac, fingerprint_key_version, "
-            "token_digest, token_key_version, status, bound_at) VALUES "
-            "(%s, %s, %s, 1, 'CW010 device', 'windows', %s, 1, %s, 1, "
-            "'BOUND', '2026-08-01T00:00:00+00:00') ON CONFLICT (id) DO NOTHING",
-            (
-                device_id,
-                code_id,
-                user_id,
-                keyed_digest(session_key, f"fp-{device_id}"),
-                keyed_digest(session_key, f"device-token-{device_id}"),
-            ),
-        )
-        pg.execute(
-            "INSERT INTO customer_session_state (user_id, activation_code_id, device_id, "
-            "session_id, token_digest, session_epoch, lease_until) VALUES "
-            "(%s, %s, %s, %s, %s, 1, '2099-06-01T00:00:00+00:00') ON CONFLICT (device_id) "
-            "DO NOTHING",
-            (
-                user_id,
-                code_id,
-                device_id,
-                f"cw010-session-{user_id}",
-                keyed_digest(session_key, token),
-            ),
-        )
-        return token
 
+def test_saved_prompts_aggregate_across_projects(
+    scene: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # CW-026: the converged PG lane resolves reads through customer Bearer
+    # sessions only, so this route-level test authenticates two seeded
+    # sessions instead of the retired X-Dev-User-Id bypass.
     with psycopg.connect(scene, autocommit=True) as pg:
         pg.execute(
             "INSERT INTO users (id, username, display_name, role) "
@@ -1256,10 +1256,10 @@ def test_saved_prompts_aggregate_across_projects(
         )
 
         token_1 = _session_token(
-            pg, user_id="employee_1", code_id="cw010-code-e1", device_id="cw010-dev-e1"
+            pg, monkeypatch, user_id="employee_1", code_id="cw010-code-e1", device_id="cw010-dev-e1"
         )
         token_2 = _session_token(
-            pg, user_id="employee_2", code_id="cw010-code-e2", device_id="cw010-dev-e2"
+            pg, monkeypatch, user_id="employee_2", code_id="cw010-code-e2", device_id="cw010-dev-e2"
         )
 
     # 独立创作页「导入提示词」数据源：跨项目聚合、仅作者本人、按时间倒序。
@@ -1292,6 +1292,134 @@ def test_saved_prompts_aggregate_across_projects(
         "/api/studio/saved-prompts", headers={"Authorization": f"Bearer {token_2}"}
     ).json()["items"]
     assert [item["id"] for item in other] == ["sp-2"]
+
+
+def _failed_batches(scene, monkeypatch, count=1):
+    batches = [
+        _create(
+            IndependentVideoRequest(
+                mode="i2v",
+                first_frame_asset_id="frame-owned",
+                prompt_text="庭院镜头",
+                output_duration_seconds=4,
+                quantity=3,
+                idempotency_key=f"refs-{i}",
+            ),
+            EMPLOYEE_1,
+        )
+        for i in range(count)
+    ]
+    with psycopg.connect(scene, autocommit=True) as pg:
+        pg.execute(
+            "UPDATE generation_tasks SET status='FAILED' WHERE batch_id=ANY(%s)",
+            ([batch.id for batch in batches],),
+        )
+        token = _session_token(
+            pg, monkeypatch, user_id=EMPLOYEE_1.id, code_id="ref-code", device_id="ref-device"
+        )
+    return batches, {"Authorization": f"Bearer {token}"}
+
+
+def test_batch_reference_visibility_and_wallet(scene: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    batches, owner = _failed_batches(scene, monkeypatch)
+    batch = batches[0]
+    failed, pending, missing = [t.id for t in batch.tasks]
+    with psycopg.connect(scene, autocommit=True) as pg:
+        pg.execute("UPDATE generation_tasks SET status='PENDING' WHERE id=%s", (pending,))
+        pg.execute(
+            "DELETE FROM task_diagnostic_refs WHERE task_type='VIDEO' AND task_id=%s", (missing,)
+        )
+        token = _session_token(
+            pg, monkeypatch, user_id=EMPLOYEE_2.id, code_id="other-code", device_id="other-device"
+        )
+    other = {"Authorization": f"Bearer {token}"}
+    before = _wallet(EMPLOYEE_1.id)
+    client = TestClient(app)
+    root = "/api/generation-batches"
+    detail = f"{root}/{batch.id}"
+    ref = "/api/task-references/VIDEO/"
+    assert client.get(detail).status_code == 401
+    assert client.get(detail, headers=other).status_code == 404
+    assert client.get(root, headers=other).json()["items"] == []
+    assert client.get(ref + failed, headers=other).status_code == 404
+    assert client.get(ref + missing, headers=owner).status_code == 404
+    expected = client.get(ref + failed, headers=owner)
+    assert expected.headers["cache-control"] == "no-store"
+    assert len(expected.json()["short_ref"]) == 8
+    for path in (root, detail):
+        response = client.get(path, headers=owner)
+        assert response.status_code == 200
+        payload = response.json()["items"][0] if path == root else response.json()
+        rows = {t["id"]: t for t in payload["tasks"]}
+        assert {key: t["status"] for key, t in rows.items()} == {
+            failed: "FAILED",
+            pending: "PENDING",
+            missing: "FAILED",
+        }
+        assert all("request_id" not in t for t in rows.values())
+        assert rows[failed]["short_ref"] == expected.json()["short_ref"]
+        assert "short_ref" not in rows[pending] and "short_ref" not in rows[missing]
+        assert response.headers["cache-control"] == "no-store"
+    # 可见项目不代表拥有原任务。管理员与审计的可读范围沿用单号接口。
+    from app.task_diagnostic_routes import customer_task_references
+
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        ids = [failed, missing]
+        assert customer_task_references(conn, EMPLOYEE_2, "VIDEO", ids) == {}
+        for role in ("admin", "auditor"):
+            actor = CurrentUser(id=role + "_1", username=role, display_name=role, role=role)
+            assert customer_task_references(conn, actor, "VIDEO", ids) == {
+                failed: expected.json()["short_ref"]
+            }
+    assert _wallet(EMPLOYEE_1.id) == before
+    assert _ledger_count("RESERVE") == 3
+
+
+def test_batch_key_cannot_read_session_only_refs(
+    scene: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from secrets import token_hex
+
+    from app.api_key_service import API_KEY_HMAC_KEY_ENV, create_api_key
+
+    batches, _ = _failed_batches(scene, monkeypatch)
+    batch = batches[0]
+    monkeypatch.setenv(API_KEY_HMAC_KEY_ENV, token_hex(32))
+    with psycopg.connect(scene) as pg:
+        pg.execute("UPDATE users SET role='customer' WHERE id=%s", (EMPLOYEE_1.id,))
+        plaintext, _ = create_api_key(pg, user_id=EMPLOYEE_1.id)
+    client = TestClient(app)
+    key = {"Authorization": f"Bearer {plaintext}"}
+    task = batch.tasks[0].id
+    reference = client.get(f"/api/task-references/VIDEO/{task}", headers=key)
+    assert reference.status_code == 403
+    root = "/api/generation-batches"
+    for path in (root, f"{root}/{batch.id}"):
+        response = client.get(path, headers=key)
+        assert response.status_code == 200
+        payload = response.json()["items"][0] if path == root else response.json()
+        assert len(payload["tasks"]) == 3
+        assert all("short_ref" not in row for row in payload["tasks"])
+
+
+def test_batch_stays_readable_on_ref_query_failure(
+    scene: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batches, owner = _failed_batches(scene, monkeypatch)
+
+    def fail_lookup(conn, *_args):
+        conn.execute("SELECT 1 / 0")
+
+    monkeypatch.setattr("app.generation_routes.customer_task_references", fail_lookup)
+    client = TestClient(app, raise_server_exceptions=False)
+    root = "/api/generation-batches"
+    for path in (root, f"{root}/{batches[0].id}"):
+        response = client.get(path, headers=owner)
+        assert response.status_code == 200
+        payload = response.json()["items"][0] if path == root else response.json()
+        assert len(payload["tasks"]) == 3
+        assert all("short_ref" not in row for row in payload["tasks"])
 
 
 def test_cancel_independent_batch_releases_reserved_seconds(scene: str) -> None:

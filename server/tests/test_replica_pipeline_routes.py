@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -29,6 +30,15 @@ from app import replica_pipeline as rp
 from app.db_portable import BusinessConnection
 
 DATABASE = "rplc_pipeline_routes_test"
+
+
+def _scene_option() -> SimpleNamespace:
+    return SimpleNamespace(
+        persona_snapshot_json={
+            "name": "工地",
+            "appearance_constraints_json": {"appearance_type": "scene"},
+        }
+    )
 
 
 def _seed_user(conn: BusinessConnection, user_id: str) -> None:
@@ -137,10 +147,36 @@ def test_routes_registered_on_main_app() -> None:
     assert "get" in paths["/api/viral/replica-pipelines"]
     assert "get" in paths["/api/viral/replica-pipelines/active"]
     assert "get" in paths["/api/viral/replica-pipelines/{pipeline_id}"]
+    assert "get" in paths["/api/control/replica-pipelines"]
     assert "patch" in paths["/api/viral/replica-pipelines/{pipeline_id}/title"]
     for suffix in ("confirm", "cancel", "regenerate", "accept-partial"):
         entry = paths[f"/api/viral/replica-pipelines/{{pipeline_id}}/{suffix}"]
         assert "post" in entry
+
+
+def test_pipeline_read_contract_describes_shared_progress_and_optional_delivery() -> None:
+    from app.main import app
+
+    spec = app.openapi()
+    schemas = spec["components"]["schemas"]
+    for suffix, name in (("", "ReplicaPage"), ("/{pipeline_id}", "ReplicaDetail")):
+        response = spec["paths"]["/api/viral/replica-pipelines" + suffix]["get"]["responses"]["200"]
+        assert (
+            response["content"]["application/json"]["schema"]["$ref"]
+            == f"#/components/schemas/{name}"
+        )
+    assert schemas["ReplicaPage"]["properties"]["items"]["items"]["$ref"].endswith(
+        "/ReplicaSummary"
+    )
+    summary = schemas["ReplicaSummary"]
+    detail = schemas["ReplicaDetail"]
+    for field in ("progress", "firstFrame", "failure", "projectId", "batchId"):
+        assert summary["properties"][field] == detail["properties"][field]
+    assert "deliverableCount" not in summary["required"]
+    assert "stageDetail" not in summary["properties"] and "stageDetail" in detail["properties"]
+    assert "feeSummary" not in summary["properties"] and "feeSummary" in detail["properties"]
+    assert "delivery" not in summary["properties"] and "delivery" not in detail["required"]
+    assert detail["properties"]["delivery"]["$ref"].endswith("/BatchDelivery")
 
 
 def test_pipeline_list_is_owner_scoped_paginated_and_uses_source_filename(
@@ -184,6 +220,52 @@ def test_pipeline_list_is_owner_scoped_paginated_and_uses_source_filename(
     assert all(item["progress"]["total"] == 5 for item in returned)
     assert {item["durationSeconds"] for item in returned} == {15, 24}
     assert second_page["nextCursor"] is None
+
+
+def test_pipeline_list_and_detail_carry_the_bound_character_version(
+    biz: BusinessConnection,
+) -> None:
+    """一键失败转手动要沿用一键选定的角色：列表与详情都把角色版本带回去。
+
+    一键要到首帧阶段才把角色写到项目上，在拆解阶段失败的管线从没写过；
+    不带回去，手动页就不知道该沿用谁（2026-12-19 生产样本）。
+    """
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import (
+        list_replica_pipelines,
+        read_replica_pipeline,
+    )
+
+    owner = "pipeline-character-owner"
+    pipeline_id = _seed_pipeline_list_item(biz, owner=owner, suffix="character")
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+
+    listed = list_replica_pipelines(biz, actor)["items"][0]
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert listed["characterVersionId"] == "character"
+    assert detail["characterVersionId"] == "character"
+
+
+def test_pipeline_list_can_be_scoped_to_one_project(
+    biz: BusinessConnection,
+) -> None:
+    """复刻页按项目查一键记录，拿它冻结的角色版本来沿用：只返回该项目的管线。
+
+    以库为准，不靠导航带过来的一次性意图——客户刷新页面或隔天从项目列表
+    再进来，同一项目照样能沿用。
+    """
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines
+
+    owner = "pipeline-scope-owner"
+    _seed_pipeline_list_item(biz, owner=owner, suffix="scope-a")
+    second_id = _seed_pipeline_list_item(biz, owner=owner, suffix="scope-b")
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+
+    scoped = list_replica_pipelines(biz, actor, project_id="list-project-scope-b")
+    assert [item["id"] for item in scoped["items"]] == [second_id]
+    assert scoped["total"] == 1
+    assert list_replica_pipelines(biz, actor)["total"] == 2
 
 
 def test_pipeline_list_rejects_cursor_with_invalid_timestamp(
@@ -313,6 +395,50 @@ def test_pipeline_list_and_detail_expose_safe_first_frame_failure(
         assert "provider_task_id" not in str(payload)
         assert "内部识别细节" not in str(payload)
 
+    # 用户在原项目重新选图后，复刻卡片只能显示当前可选的那一批。
+    biz.execute(
+        "INSERT INTO versions (id, project_id, kind, version_number, "
+        "payload_json, created_by_user_id) "
+        "VALUES ('new-pool', %s, 'first_frame_candidates', 2, %s, %s)",
+        (
+            project_id,
+            json.dumps(
+                {
+                    "candidates": [
+                        {"asset_id": "new-choice", "quality": {"passed": True}},
+                        {"asset_id": "excluded", "quality": {"passed": True}},
+                    ]
+                }
+            ),
+            owner,
+        ),
+    )
+    for allowed in (["new-choice"], []):
+        review = {"candidatesVersionId": "new-pool", "assetIds": allowed}
+        biz.execute(
+            "UPDATE replica_pipeline_tasks SET status='FIRST_FRAMING', "
+            "next_poll_at=now() + interval '1 day', "
+            "stage_detail=jsonb_set(stage_detail, '{firstFrame,review}', %s::jsonb) WHERE id=%s",
+            (json.dumps(review), pipeline_id),
+        )
+        for item in (
+            list_replica_pipelines(biz, actor)["items"][0],
+            read_replica_pipeline(pipeline_id, biz, actor),
+        ):
+            frame = item["firstFrame"]
+            assert frame["candidatesVersionId"] == "new-pool"
+            assert [candidate["assetId"] for candidate in frame["candidates"]] == allowed
+            assert frame["generatedCount"] == frame["passedCount"] == len(allowed)
+
+
+def test_first_frame_issue_messages_explain_review_band_and_overlay_text():
+    """身份分 0.70~0.78 是「待人工确认」而非身份不符；文字问题只指叠加字幕。"""
+    from app.replica_pipeline_routes import _FIRST_FRAME_ISSUE_MESSAGES
+
+    assert "人工确认" in _FIRST_FRAME_ISSUE_MESSAGES["IDENTITY_REVIEW"]
+    assert "字幕" in _FIRST_FRAME_ISSUE_MESSAGES["TEXT_DETECTED"]
+    assert "标识" not in _FIRST_FRAME_ISSUE_MESSAGES["TEXT_DETECTED"]
+
 
 @pytest.mark.parametrize(
     ("stage", "expected_step"),
@@ -336,6 +462,197 @@ def test_failed_progress_uses_last_known_pipeline_stage(stage: str, expected_ste
         3,
         "待处理 · 首帧未通过",
     )
+
+
+def _seed_pipeline_waiting_for_first_frame_choice(
+    biz: BusinessConnection, *, suffix: str, review: dict[str, object]
+) -> tuple[str, str]:
+    owner = f"pipeline-choice-owner-{suffix}"
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix=suffix,
+        status=rp.STATUS_FIRST_FRAMING,
+        detail={"sourceTitle": "等待选首帧的原片", "firstFrame": {"substage": "candidates"}},
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = stage_detail || %s::jsonb WHERE id = %s",
+        (json.dumps({"firstFrame": {"review": review}}), pipeline_id),
+    )
+    # firstFrame 细节只在首帧任务已回填时对外暴露。
+    task_id = f"choice-first-frame-task-{suffix}"
+    biz.execute(
+        "INSERT INTO first_frame_tasks (id, created_by_user_id, idempotency_key, "
+        "request_hash, request_json, status, project_id) "
+        "VALUES (%s, %s, %s, %s, '{}', 'SUCCEEDED', %s)",
+        (task_id, owner, f"choice-key-{suffix}", "choice-hash", f"list-project-{suffix}"),
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET first_frame_task_id = %s WHERE id = %s",
+        (task_id, pipeline_id),
+    )
+    # 这两条只用来读状态摘要：不让 worker 领取，免得干扰本文件后面的领取类用例。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET next_poll_at = now() + interval '1 day', "
+        "locked_until = now() + interval '1 day' WHERE id = %s",
+        (pipeline_id,),
+    )
+    return pipeline_id, owner
+
+
+def test_pipeline_waiting_for_first_frame_choice_tells_customer_to_pick(
+    biz: BusinessConnection,
+) -> None:
+    """轮到客户选首帧时，进度文案要明说；输入变化后提示需要重新选定。"""
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    pipeline_id, owner = _seed_pipeline_waiting_for_first_frame_choice(
+        biz,
+        suffix="pick",
+        review={"candidatesVersionId": "cands-1", "assetIds": ["a-1", "a-2"]},
+    )
+    payload = read_replica_pipeline(
+        pipeline_id, biz, CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    )
+    assert payload["progress"] == {"step": 3, "total": 5, "label": "请选择首帧"}
+    assert payload["stageDetail"]["firstFrame"]["review"]["assetIds"] == ["a-1", "a-2"]
+
+    stale_id, stale_owner = _seed_pipeline_waiting_for_first_frame_choice(
+        biz,
+        suffix="stale",
+        review={"candidatesVersionId": "cands-1", "assetIds": [], "inputsChanged": True},
+    )
+    payload = read_replica_pipeline(
+        stale_id,
+        biz,
+        CurrentUser(
+            id=stale_owner, username=stale_owner, display_name=stale_owner, role="customer"
+        ),
+    )
+    assert payload["progress"] == {"step": 3, "total": 5, "label": "等待重新选定首帧"}
+    assert payload["stageDetail"]["firstFrame"]["review"]["inputsChanged"] is True
+    biz.execute(
+        "DELETE FROM replica_pipeline_tasks WHERE owner_user_id = ANY(%s)",
+        ([owner, stale_owner],),
+    )
+
+
+def test_confirming_first_frame_wakes_pipeline_waiting_for_choice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """人工选定首帧的接口要唤醒等选图的编排任务；流水线自己的自动选定不唤醒。"""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from app import first_frame_routes as routes
+    from app.first_frame_routes import ConfirmFirstFrameRequest
+
+    woken: list[str] = []
+    monkeypatch.setattr(
+        rp,
+        "wake_first_frame_review",
+        lambda conn, *, project_id: woken.append(project_id) or 1,
+    )
+    monkeypatch.setattr(routes.VersionResponse, "from_row", lambda row: {"id": row["id"]})
+
+    class _FakeDb:
+        @contextmanager
+        def write(self):
+            yield object(), SimpleNamespace(id="u-1")
+
+    def _confirm(review_mode: str) -> dict[str, object]:
+        selection = {
+            "id": f"sel-{review_mode}",
+            "payload_json": json.dumps({"review_mode": review_mode}),
+        }
+        monkeypatch.setattr(routes, "confirm_first_frame", lambda conn, **kwargs: selection)
+        return routes.confirm_project_first_frame(
+            "proj-wake",
+            ConfirmFirstFrameRequest(first_frame_asset_id="a-1"),
+            _FakeDb(),
+        )
+
+    assert _confirm("HUMAN_CONFIRMATION") == {"id": "sel-HUMAN_CONFIRMATION"}
+    assert woken == ["proj-wake"]
+    assert _confirm("AUTO_PIPELINE") == {"id": "sel-AUTO_PIPELINE"}
+    assert woken == ["proj-wake"]
+
+
+def test_task_reference_route_covers_replica_pipeline() -> None:
+    """客户错误编号接口覆盖编排任务：类型与归属列已登记。"""
+    from typing import get_args
+
+    from app.task_diagnostic_routes import SOURCES, TaskType
+
+    assert "REPLICA_PIPELINE" in get_args(TaskType)
+    assert SOURCES["REPLICA_PIPELINE"] == ("replica_pipeline_tasks task", "task.owner_user_id")
+
+
+def test_admin_replica_pipeline_list_filters_searches_and_paginates(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """管理端编排任务只读列表：状态筛选、关键词检索、分页与非法状态拒绝。"""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.admin_replica_pipeline_routes import list_admin_replica_pipelines
+    from app.db_pg import DATABASE_URL_ENV, close_pg_pool
+
+    owner = "admin-pipeline-owner"
+    # 管理端端点自开事务：种子行用自动提交连接写入，确保对新连接可见。
+    with psycopg.connect(dsn, autocommit=True) as raw:
+        seed = BusinessConnection.postgres(raw)
+        failed = _seed_pipeline_list_item(
+            seed,
+            owner=owner,
+            suffix="admin-failed",
+            status="FAILED",
+            detail={
+                "sourceTitle": "管理端可见的失败任务",
+                "failureCode": "FIRST_FRAME_OPENING_UNVERIFIED",
+                "failureMessage": "请标明人物。",
+                "retryable": False,
+            },
+        )
+        delivered = _seed_pipeline_list_item(
+            seed,
+            owner=owner,
+            suffix="admin-delivered",
+            status="DELIVERED",
+            detail={"sourceTitle": "管理端可见的交付任务"},
+        )
+    actor = SimpleNamespace(id="admin_u", role="admin")
+    close_pg_pool()
+    monkeypatch.setenv(DATABASE_URL_ENV, dsn)
+    try:
+        page = list_admin_replica_pipelines(actor, status=None, q=owner, limit=50, offset=0)
+        assert page["total"] == 2
+        assert {item["id"] for item in page["items"]} == {failed, delivered}
+        assert page["statusCounts"]["FAILED"] >= 1 and page["statusCounts"]["DELIVERED"] >= 1
+        by_id = {item["id"]: item for item in page["items"]}
+        assert by_id[failed]["ownerUsername"] == owner
+        assert by_id[failed]["title"] == "管理端可见的失败任务"
+        assert by_id[failed]["failureCode"] == "FIRST_FRAME_OPENING_UNVERIFIED"
+        assert by_id[failed]["failureMessage"] == "请标明人物。"
+        assert by_id[failed]["status"] == "FAILED"
+        assert by_id[delivered]["failureCode"] is None
+
+        only_failed = list_admin_replica_pipelines(
+            actor, status="FAILED", q=owner, limit=50, offset=0
+        )
+        assert [item["id"] for item in only_failed["items"]] == [failed]
+
+        second = list_admin_replica_pipelines(actor, status=None, q=owner, limit=1, offset=1)
+        assert second["total"] == 2 and len(second["items"]) == 1
+
+        with pytest.raises(HTTPException) as invalid:
+            list_admin_replica_pipelines(actor, status="NOT_A_STATUS", q=owner, limit=50, offset=0)
+        assert invalid.value.status_code == 422
+        assert invalid.value.detail["code"] == "REPLICA_PIPELINE_STATUS_INVALID"
+    finally:
+        close_pg_pool()
 
 
 def test_pipeline_rename_is_owner_scoped_and_syncs_existing_batch(
@@ -407,6 +724,34 @@ def test_pipeline_rename_is_owner_scoped_and_syncs_existing_batch(
     actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
     detail = read_replica_pipeline(pipeline_id, biz, actor)
     assert detail["title"] == "客户改名后的视频"
+    assert "delivery" not in detail
+    biz.execute(
+        "INSERT INTO generation_tasks (id, batch_id, provider, model, status, archive_status, "
+        "prompt_snapshot_json) VALUES ('ready', %s, 'fake_h3', 'm', 'SUCCEEDED', 'DIRECT', "
+        """'{"private":true}'), ('failed', %s, 'fake_h3', 'm', 'FAILED', 'PENDING', NULL)""",
+        (batch_id, batch_id),
+    )
+    statements: list[str] = []
+    biz.set_trace_callback(statements.append)
+    try:
+        snapshot = read_replica_pipeline(pipeline_id, biz, actor, include_delivery=True)
+    finally:
+        biz.set_trace_callback(None)
+    assert not any("prompt_snapshot_json" in sql for sql in statements)
+    delivery = snapshot.pop("delivery")
+    assert snapshot == detail
+    assert isinstance(delivery, dict)
+    assert set(delivery) == {"id", "quantity", "progress", "credits", "tasks"}
+    assert delivery["id"] == batch_id and delivery["quantity"] == 2
+    assert delivery["progress"]["counts"]["succeeded"] == 1
+    assert delivery["credits"] == {"charged_credits": 0, "refunded_credits": 0}
+    for task in delivery["tasks"]:
+        assert set(task) == {
+            "status",
+            "superseded_by_task_id",
+            "result_asset_id",
+            "direct_result_available",
+        }
     batch = list_generation_batches(biz, actor=actor).items[0]
     assert batch.id == batch_id
     assert batch.replica_pipeline_id == pipeline_id
@@ -424,6 +769,139 @@ def test_pipeline_rename_is_owner_scoped_and_syncs_existing_batch(
             SimpleNamespace(write=lambda: write("someone-else")),
         )
     assert forbidden.value.status_code == 404
+
+
+def test_fee_summary_scopes_same_number_and_retry_history(biz: BusinessConnection) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    owner = "fee-owner"
+    _seed_user(biz, "fee-other")
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="fee",
+        source_filename="source.mp4",
+        detail={"history": ["old", "old", "current", "foreign", "missing", "ambiguous"]},
+    )
+    biz.execute(
+        """
+        INSERT INTO analysis_tasks(id,project_id,asset_id,created_by_user_id,
+            duration_seconds,status)
+        VALUES ('current','list-project-fee','list-asset-fee','fee-owner',8,'SUCCEEDED');
+        INSERT INTO analysis_tasks(id,project_id,asset_id,created_by_user_id,
+            duration_seconds,status)
+        VALUES ('ambiguous','list-project-fee','list-asset-fee','fee-owner',8,'FAILED');
+        INSERT INTO first_frame_tasks(id,created_by_user_id,project_id,idempotency_key,
+            request_hash,request_json,status)
+        SELECT id,actor,'list-project-fee',id,id,'{}','FAILED'
+        FROM (VALUES ('current','fee-owner'),('old','fee-owner'),
+            ('foreign','fee-other'),('ambiguous','fee-owner')) t(id,actor);
+        UPDATE replica_pipeline_tasks SET analysis_task_id='current',first_frame_task_id='current'
+        WHERE id='list-pipeline-fee';
+        INSERT INTO billing_operations(id,user_id,service,module,source_id,pricing_snapshot_json,
+            unit,budget_units,reserved_credits,charged_credits,state,completed_at)
+        SELECT id,actor,service,service,source,'{}','call',1,credits,
+            CASE WHEN pending THEN 0 ELSE credits END,
+            CASE WHEN pending THEN 'PENDING' ELSE 'SUCCEEDED' END,
+            CASE WHEN pending THEN NULL ELSE now() END
+        FROM (VALUES
+            ('a','fee-owner','analysis','current',3,false),
+            ('f','fee-owner','first_frame','current',2,true),
+            ('retry','fee-owner','first_frame','old',6,false),
+            ('other','fee-other','analysis','current',19,false),
+            ('wrong','fee-owner','character','current',20,true),
+            ('wrong-type','fee-owner','analysis','old',21,false),
+            ('foreign','fee-owner','first_frame','foreign',22,false),
+            ('ambiguous','fee-owner','analysis','ambiguous',23,false),
+            ('platform',NULL,'first_frame','current',0,false)
+        ) t(id,actor,service,source,credits,pending)
+        """
+    )
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert detail["feeSummary"] == {"settledCredits": 9, "reservedCredits": 2, "newCredits": 0}
+    biz.execute(
+        "INSERT INTO replica_prompt_tasks(id,project_id,asset_id,created_by_user_id,"
+        "duration_seconds,status) VALUES ('current','list-project-fee','list-asset-fee',"
+        "'fee-owner',8,'FAILED')"
+    )
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert detail["feeSummary"] == {"settledCredits": 6, "reservedCredits": 2, "newCredits": 0}
+
+
+def test_review_material_uses_explicit_history_in_its_own_project(biz: BusinessConnection) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    owner = "review-owner"
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="review",
+        detail={"promptVersionId": "old-prompt", "scriptVersionId": "old-script"},
+    )
+    _seed_pipeline_list_item(biz, owner=owner, suffix="other-project")
+    for version_id, kind, number, body in (
+        ("old-prompt", "prompt", 1, {"prompt_text": "原提示词"}),
+        ("current-prompt", "prompt", 2, {"prompt_text": "新提示词"}),
+        ("old-script", "script", 1, {"full_text": "", "text": "旧版文案"}),
+        ("current-script", "script", 2, {"full_text": "新文案"}),
+    ):
+        biz.execute(
+            "INSERT INTO versions (id, project_id, kind, version_number, payload_json, "
+            "created_by_user_id) VALUES (%s, 'list-project-review', %s, %s, %s, %s)",
+            (version_id, kind, number, json.dumps(body), owner),
+        )
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert detail["promptText"] == "原提示词"
+    assert detail["scriptText"] == "旧版文案"
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail=%s WHERE id=%s",
+        (
+            json.dumps({"promptVersionId": "old-prompt", "scriptVersionId": "current-script"}),
+            pipeline_id,
+        ),
+    )
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert detail["scriptText"] == "新文案"
+    assert "promptText" not in read_replica_pipeline("list-pipeline-other-project", biz, actor)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail=%s WHERE id=%s",
+        (
+            json.dumps({"promptVersionId": "old-prompt", "scriptVersionId": "old-script"}),
+            "list-pipeline-other-project",
+        ),
+    )
+    foreign = read_replica_pipeline("list-pipeline-other-project", biz, actor)
+    assert "promptText" not in foreign and "scriptText" not in foreign
+
+
+def test_source_frame_projection_preserves_owned_history_and_missing_frame(
+    biz: BusinessConnection,
+) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines, read_replica_pipeline
+
+    owner = "source-frame-owner"
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    historical = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="historical",
+        detail={"firstFrame": {"substage": "candidates", "sourceFrameAssetId": "opening"}},
+    )
+    unbound = _seed_pipeline_list_item(biz, owner=owner, suffix="unbound")
+    items = list_replica_pipelines(biz, actor)["items"]
+    assert isinstance(items, list)
+    listed = {item["id"]: item for item in items}
+    for payload in (listed[historical], read_replica_pipeline(historical, biz, actor)):
+        assert payload["sourceFrameAssetId"] == "opening"
+    for payload in (listed[unbound], read_replica_pipeline(unbound, biz, actor)):
+        assert payload["projectId"] == "list-project-unbound"
+        assert payload["videoId"] == "catalog-unbound"
+        assert "sourceFrameAssetId" not in payload
 
 
 def test_corrupt_cross_owner_links_do_not_leak_or_modify_foreign_records(
@@ -456,6 +934,7 @@ def test_corrupt_cross_owner_links_do_not_leak_or_modify_foreign_records(
             "firstFrame": {
                 "substage": "candidates",
                 "firstFrameAssetId": "foreign-frame-asset",
+                "sourceFrameAssetId": "foreign-opening-asset",
                 "review": {"assetIds": ["foreign-frame-asset"]},
             },
         },
@@ -543,17 +1022,23 @@ def test_corrupt_cross_owner_links_do_not_leak_or_modify_foreign_records(
 
     listed = list_replica_pipelines(biz, actor)["items"][0]
     detail = read_replica_pipeline(pipeline_id, biz, actor)
+    expanded = read_replica_pipeline(pipeline_id, biz, actor, include_delivery=True)
+    assert "delivery" not in expanded and expanded == detail
     for payload in (listed, detail):
         assert payload["title"] == "自有任务冻结标题"
         assert payload["projectId"] is None
         assert payload["videoId"] is None
         assert payload["batchId"] is None
         assert "firstFrame" not in payload
+        assert "sourceFrameAssetId" not in payload
         assert "外人私密" not in str(payload)
     assert detail["feeSummary"]["settledCredits"] == 0
-    assert "sourceAssetId" not in detail["stageDetail"]
-    assert "promptVersionId" not in detail["stageDetail"]
-    assert "history" not in detail["stageDetail"]
+    stage = detail["stageDetail"]
+    assert isinstance(stage, dict)
+    assert "sourceAssetId" not in stage
+    assert "promptVersionId" not in stage
+    assert "history" not in stage
+    assert "firstFrame" not in stage
 
     @contextmanager
     def write():
@@ -614,11 +1099,101 @@ def test_pipeline_list_marks_uncertain_first_frame_as_review_only(
     assert item["progress"] == {"step": 3, "total": 5, "label": "首帧结果待核对"}
     assert item["firstFrame"]["reviewState"] == "submission_uncertain"
     assert item["firstFrame"]["generatedCount"] == 0
+    checkpoint = {"checkpoint": {"candidates": [{"quality": {"passed": True}}, {}]}}
+    biz.execute(
+        "UPDATE first_frame_tasks SET result_json = %s WHERE id = %s",
+        (json.dumps(checkpoint), task_id),
+    )
+    item = list_replica_pipelines(biz, actor)["items"][0]
+    assert item["progress"]["label"] == "首帧结果待核对"
+    assert item["firstFrame"]["checkedCount"] == 1
+    assert item["firstFrame"]["generatedCount"] == 2
     biz.execute(
         "UPDATE replica_pipeline_tasks SET status = 'FAILED', stage = 'first_frame:failed' "
         "WHERE id = %s",
         (pipeline_id,),
     )
+    item = list_replica_pipelines(biz, actor)["items"][0]
+    assert item["progress"]["label"] == "待处理"
+    assert "reviewState" not in item["firstFrame"]
+
+
+@pytest.mark.parametrize("status", ["GENERATING", "NEEDS_REVIEW"])
+def test_uncertain_generation_is_visible_until_resolved(
+    biz: BusinessConnection, status: str
+) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines, read_replica_pipeline
+
+    owner = f"generation-review-{status}"
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    pipeline_id = _seed_pipeline_list_item(
+        biz, owner=owner, suffix=owner, status=status, detail={"uncertain": True}
+    )
+    for item in (
+        list_replica_pipelines(biz, actor)["items"][0],
+        read_replica_pipeline(pipeline_id, biz, actor),
+    ):
+        assert item["progress"] == {"step": 4, "total": 5, "label": "成片结果待核对"}
+        assert item["reviewState"] == "submission_uncertain"
+    biz.execute("UPDATE replica_pipeline_tasks SET status='DELIVERED' WHERE id=%s", (pipeline_id,))
+    delivered = read_replica_pipeline(pipeline_id, biz, actor)
+    assert delivered["progress"]["label"] == "已交付"
+    assert "reviewState" not in delivered
+
+
+def test_settled_pipeline_regeneration_matches_all_current_tasks(biz: BusinessConnection) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines, read_replica_pipeline
+
+    owner = "settled-regeneration"
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    pipeline_id = _seed_pipeline_list_item(
+        biz, owner=owner, suffix=owner, status=rp.STATUS_NEEDS_REVIEW_SETTLED
+    )
+    biz.execute(
+        "INSERT INTO generation_batches (id, project_id, created_by_user_id, idempotency_key, "
+        "request_hash, request_snapshot_json, status, created_at, updated_at) "
+        "VALUES ('can-regen', %s, %s, 'regen-key', 'h', '{}', 'COMPLETED_WITH_FAILURES', "
+        "now(), now())",
+        (f"list-project-{owner}", owner),
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET batch_id='can-regen', quote_snapshot='{}' WHERE id=%s",
+        (pipeline_id,),
+    )
+
+    def can_regenerate() -> object:
+        return read_replica_pipeline(pipeline_id, biz, actor)["canRegenerate"]
+
+    assert can_regenerate() is False
+    biz.execute(
+        "INSERT INTO generation_tasks (id, batch_id, provider, model, status, archive_status, "
+        "created_at, updated_at) VALUES ('regen-ready', 'can-regen', 'fake_h3', 'stub', "
+        "'SUCCEEDED', 'DIRECT', now(), now()), ('regen-failed', 'can-regen', 'fake_h3', "
+        "'stub', 'FAILED', 'PENDING', now(), now())"
+    )
+    assert can_regenerate() is False
+    biz.execute("UPDATE generation_tasks SET submitted_at=now() WHERE id='regen-failed'")
+    # 归档已恢复，但主任务还没收到下一次轮询。此时不得诱导再次付费。
+    for item in (
+        list_replica_pipelines(biz, actor)["items"][0],
+        read_replica_pipeline(pipeline_id, biz, actor),
+    ):
+        assert item["quantity"] == item["deliverableCount"] == 1
+        assert item["canRegenerate"] is False
+        assert item["progress"]["label"] == "成片已恢复，正在同步"
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET quote_snapshot=%s WHERE id=%s",
+        (json.dumps({"quantity": 2}), pipeline_id),
+    )
+    assert can_regenerate() is True
+    assert list_replica_pipelines(biz, actor)["items"][0]["canRegenerate"] is True
+    biz.execute(
+        "UPDATE generation_tasks SET superseded_by_task_id='regen-ready' WHERE id='regen-failed'"
+    )
+    assert can_regenerate() is False
+    biz.execute("UPDATE replica_pipeline_tasks SET status='CANCELLED' WHERE id=%s", (pipeline_id,))
 
 
 def test_pipeline_list_projects_running_first_frame_checkpoint_counts(
@@ -860,22 +1435,115 @@ def test_worker_sweep_resumes_only_when_switch_on(biz: BusinessConnection) -> No
     worker_module._last_replica_pipeline_sweep_at = 0.0
 
 
-def test_initiate_wires_authoritative_character_check() -> None:
-    """发起路由复用人物域权威可用性校验（评审 B-r3#1），并在收费前执行.
+@pytest.mark.parametrize("upload", [False, True])
+def test_initiation_guards_and_replay(
+    dsn: str, uploaded_source: dict[str, str], monkeypatch: pytest.MonkeyPatch, upload: bool
+) -> None:
+    from typing import cast
 
-    自造 SQL 预检已删除——生产路径是 enqueue 后同事务调用
-    list_available_project_character_versions（发布快照/参考图/授权由域内判定，
-    失败整体回滚）。路由为薄壳，域判定由人物域自己的套件覆盖。
-    """
-    import inspect
+    from fastapi import HTTPException
+    from test_replica_pipeline_single_confirmation_e2e import _RouteDb
 
-    from app import replica_pipeline_routes as routes_module
+    from app.auth import CurrentUser
+    from app.customer_fence import BusinessDb
+    from app.permissions import AuditedSecurityDenial
+    from app.replica_pipeline_routes import (
+        ReplicaPipelineInitiateRequest,
+        UploadedReplicaPipelineRequest,
+        initiate_replica_pipeline,
+        initiate_uploaded_replica_pipeline,
+    )
 
-    source = inspect.getsource(routes_module.initiate_replica_pipeline)
-    assert "list_available_project_character_versions" in source
-    # 开关检查必须在异常映射内（422 而非 500，评审 B-r2#3/B-r3#3）。
-    enabled_block = source.split("require_pipeline_enabled", 1)[0]
-    assert enabled_block.count("try:") >= 1
+    owner = uploaded_source["owner"]
+    actor = CurrentUser(id=owner, username=owner, display_name="测试", role="customer")
+    auditor = CurrentUser(id=owner, username=owner, display_name="测试", role="auditor")
+    source_id = uploaded_source["asset"]
+    project = uploaded_source["project"]
+    calls: list[str] = []
+    available = False
+
+    def available_versions(*args: Any, **kwargs: Any) -> list[object]:
+        assert kwargs["actor"] == actor and kwargs["character_version_id"] == "person"
+        calls.append(kwargs["project_id"])
+        return [_scene_option()] if available else []
+
+    monkeypatch.setattr(
+        "app.project_character_selection.list_available_project_character_versions",
+        available_versions,
+    )
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "INSERT INTO viral_videos (platform, video_id, title, duration_ms) "
+            "VALUES ('douyin', %s, '素材标题', 8000)",
+            (source_id,),
+        )
+
+    def start(user: CurrentUser = actor, **changes: Any) -> dict[str, object]:
+        db = cast(BusinessDb, _RouteDb(dsn, user))
+        data = {
+            "character_version_id": "person",
+            "idempotency_key": "attempt-one",
+            "preprocess_acknowledged": True,
+            **changes,
+        }
+        if upload:
+            return initiate_uploaded_replica_pipeline(
+                UploadedReplicaPipelineRequest(
+                    project_id=project, source_asset_id=source_id, **data
+                ),
+                db,
+            )
+        return initiate_replica_pipeline(
+            ReplicaPipelineInitiateRequest(platform="douyin", video_id=source_id, **data), db
+        )
+
+    with pytest.raises(AuditedSecurityDenial) as denied:
+        start(auditor, preprocess_acknowledged=False)
+    audit = denied.value.audit
+    assert (audit.entity_type, audit.entity_id) == (
+        ("project", project) if upload else ("viral_video", f"douyin:{source_id}")
+    )
+    assert json.loads(audit.metadata_json)["attempted_action"] == "replica_pipeline.initiate"
+    with pytest.raises(HTTPException) as declined:
+        start(preprocess_acknowledged=False)
+    assert declined.value.detail["code"] == "REPLICA_PREPROCESS_NOT_ACKNOWLEDGED"
+    assert calls == []
+    with pytest.raises(HTTPException) as unavailable:
+        start()
+    assert unavailable.value.status_code == 422
+    assert unavailable.value.detail["code"] == "REPLICA_CHARACTER_NOT_FOUND"
+    assert len(calls) == 1
+    with psycopg.connect(dsn) as raw:
+        assert raw.execute(
+            "SELECT id FROM projects WHERE owner_user_id = %s", (owner,)
+        ).fetchall() == [(project,)]
+        assert (
+            raw.execute(
+                "SELECT id FROM replica_pipeline_tasks WHERE owner_user_id = %s", (owner,)
+            ).fetchall()
+            == []
+        )
+        raw.execute("UPDATE runtime_settings SET replica_pipeline_enabled = false WHERE id=1")
+    with pytest.raises(HTTPException) as disabled:
+        start()
+    assert disabled.value.status_code == 422
+    assert disabled.value.detail["code"] == "REPLICA_PIPELINE_DISABLED"
+    assert len(calls) == 1
+    with psycopg.connect(dsn) as raw:
+        raw.execute("UPDATE runtime_settings SET replica_pipeline_enabled = true WHERE id=1")
+    available = True
+    result = start()
+    assert result["replay"] is False and calls[-1] == result["projectId"]
+    with psycopg.connect(dsn) as raw:
+        raw.execute("UPDATE runtime_settings SET replica_pipeline_enabled = false WHERE id=1")
+        raw.execute("DELETE FROM viral_videos WHERE video_id=%s", (source_id,))
+    assert start() == {**result, "replay": True}
+    with pytest.raises(HTTPException) as conflict:
+        start(character_version_id="other")
+    assert conflict.value.detail["code"] == "REPLICA_PIPELINE_IDEMPOTENCY_CONFLICT"
+    with pytest.raises(AuditedSecurityDenial):
+        start(auditor)
+    assert len(calls) == 2
 
 
 def test_active_lookup_is_owner_and_video_scoped(biz: BusinessConnection) -> None:
@@ -939,7 +1607,7 @@ def test_initiation_checks_thirty_second_price_before_work_and_preserves_replay(
 
     monkeypatch.setattr(
         "app.project_character_selection.list_available_project_character_versions",
-        lambda *args, **kwargs: [object()],
+        lambda *args, **kwargs: [_scene_option()],
     )
     test_cipher = Fernet(Fernet.generate_key())
     monkeypatch.setattr("app.quote_contracts._cipher", lambda: test_cipher)
@@ -1057,7 +1725,7 @@ def test_personal_resolution_controls_pipeline_preflight_without_changing_catalo
 
     monkeypatch.setattr(
         "app.project_character_selection.list_available_project_character_versions",
-        lambda *args, **kwargs: [object()],
+        lambda *args, **kwargs: [_scene_option()],
     )
     with psycopg.connect(dsn) as raw:
         conn = BusinessConnection.postgres(raw)
@@ -1195,7 +1863,7 @@ def uploaded_source(dsn: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]
         )
     monkeypatch.setattr(
         "app.project_character_selection.list_available_project_character_versions",
-        lambda *args, **kwargs: [object()],
+        lambda *args, **kwargs: [_scene_option()],
     )
     cipher = Fernet(Fernet.generate_key())
     monkeypatch.setattr("app.quote_contracts._cipher", lambda: cipher)
@@ -1598,4 +2266,132 @@ def test_single_total_upload_contract(
                 "SELECT available_credits FROM wallets WHERE user_id=%s", (actor.id,)
             ).fetchone()[0]
             == 1000
+        )
+
+
+def test_two_authorizations_share_balance_without_overspending(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """先后确认两笔 80 分不冻结，随后并发申请各 60 分。余额 100 只能受理一笔。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from cryptography.fernet import Fernet
+
+    from app.replica_pipeline_confirm import cancel_pipeline
+    from app.replica_pipeline_stages import drive_pipeline_once
+    from app.replica_pipeline_total_quote import (
+        ReplicaConsent,
+        ReplicaTotalQuoteRequest,
+        accept_total,
+        issue_total,
+    )
+    from app.sub_account_quota import read_quota_used
+
+    monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", Fernet.generate_key().decode())
+    payer = "race-payer"
+    actors = ["race-1", "race-2"]
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        _seed_user(conn, payer)
+        conn.execute("INSERT INTO wallets(user_id,available_credits) VALUES (%s,100)", (payer,))
+        conn.execute(
+            "INSERT INTO runtime_settings(id,replica_pipeline_enabled) VALUES(1,true) "
+            "ON CONFLICT (id) DO UPDATE SET replica_pipeline_enabled=true"
+        )
+        for service, cost in (("analysis", 60), ("first_frame", 4), ("video_768p", 1)):
+            conn.execute(
+                "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES(%s,true,%s) "
+                "ON CONFLICT (service) DO UPDATE SET enabled=true,"
+                "unit_credits=EXCLUDED.unit_credits",
+                (service, cost),
+            )
+        for actor in actors:
+            pipeline_id = _seed_pipeline_list_item(
+                conn,
+                owner=actor,
+                suffix=actor,
+                source_filename="source.mp4",
+                status=rp.STATUS_IMPORTING,
+            )
+            conn.execute(
+                "UPDATE users SET parent_user_id=%s,account_type='SUB' WHERE id=%s",
+                (payer, actor),
+            )
+            conn.execute(
+                "INSERT INTO sub_account_quotas(user_id,monthly_credits) VALUES (%s,80)",
+                (actor,),
+            )
+            conn.execute(
+                "UPDATE assets SET kind='reference_video',metadata_json=%s WHERE id=%s",
+                (
+                    json.dumps({"duration_seconds": 8, "upload_status": "COMPLETE"}),
+                    f"list-asset-{actor}",
+                ),
+            )
+            source = ReplicaTotalQuoteRequest(
+                platform="upload",
+                project_id=f"list-project-{actor}",
+                video_id=f"list-asset-{actor}",
+                character_version_id="character",
+                idempotency_key=f"request-{actor}",
+            )
+            quote = issue_total(conn, actor, source, 8)
+            assert quote["totalCredits"] == 80
+            accept_total(
+                conn,
+                actor,
+                source,
+                8,
+                ReplicaConsent(
+                    preprocess_acknowledged=True,
+                    total_quote_token=quote["quoteToken"],
+                    max_total_credits=80,
+                ),
+                pipeline_id,
+            )
+            conn.execute(
+                "UPDATE replica_pipeline_tasks SET next_poll_at='2000-01-01' WHERE id=%s",
+                (pipeline_id,),
+            )
+        assert tuple(
+            raw.execute(
+                "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s", (payer,)
+            ).fetchone()
+        ) == (100, 0)
+
+    barrier = Barrier(2)
+
+    def drive(worker: str) -> tuple[str, str]:
+        with psycopg.connect(dsn) as raw:
+            conn = BusinessConnection.postgres(raw)
+            lease = rp.acquire_replica_pipeline(conn, worker_id=worker)
+            assert lease and lease.owner_user_id in actors
+            barrier.wait(timeout=10)
+            return drive_pipeline_once(conn, lease), lease.owner_user_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = dict(pool.map(drive, actors))
+    assert sorted(results) == ["advanced", "waiting"]
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        assert tuple(
+            raw.execute(
+                "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s", (payer,)
+            ).fetchone()
+        ) == (40, 60)
+        assert read_quota_used(conn, results["advanced"]) == 60
+        waiting = results["waiting"]
+        assert read_quota_used(conn, waiting) == 0
+        assert tuple(
+            raw.execute(
+                "SELECT count(*) FROM analysis_tasks WHERE created_by_user_id=ANY(%s)",
+                (actors,),
+            ).fetchone()
+        ) == (1,)
+        assert (
+            cancel_pipeline(conn, pipeline_id=f"list-pipeline-{waiting}", owner_user_id=waiting)[
+                "status"
+            ]
+            == "CANCELLED"
         )

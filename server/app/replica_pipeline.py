@@ -14,8 +14,10 @@ import math
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import cast
 
+from app.db_pg import wake_generation_after_commit
 from app.db_portable import (
     BusinessConnection,
     BusinessRow,
@@ -155,6 +157,11 @@ CONFIRM_WINDOW_SECONDS = 72 * 3600
 # 等待子任务时的轮询退避：30s 起步、翻倍、5min 封顶（方案 §3.3）。
 POLL_BACKOFF_INITIAL_SECONDS = 30
 POLL_BACKOFF_CAP_SECONDS = 5 * 60
+# 失败后排空的上限：排空只为等在途子任务停下并结清费用。子任务各有自己的租约
+# 回收与期限，正常几分钟内收口；超过这个上限说明有任务停在既不推进也不收口
+# 的状态（2026-12 生产上一条首帧任务停在「待核对」，父任务空转了三天），
+# 此时父任务必须先落终态，否则它会一直占着客户的在途名额。
+DRAINING_MAX_SECONDS = 6 * 3600
 
 
 # ============================== M2：编排驱动核心 ==============================
@@ -180,6 +187,34 @@ class ReplicaPipelineError(Exception):
         self.code = code
         self.message = message
         self.retryable = retryable
+
+
+def lock_pipeline_project(conn: BusinessConnection, pipeline_id: str, owner_user_id: str) -> str:
+    """用户操作先锁关联项目。只锁 p，编排行由下一条持锁复核或条件更新锁定。"""
+    project = conn.execute(
+        """
+        SELECT p.id FROM projects p JOIN replica_pipeline_tasks t ON t.project_id = p.id
+        WHERE t.id = %s AND t.owner_user_id = %s FOR UPDATE OF p
+        """,
+        (pipeline_id, owner_user_id),
+    ).fetchone()
+    if project is None:
+        raise ReplicaPipelineError(404, "REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。")
+    return str(project["id"])
+
+
+def lock_owned_pipeline(
+    conn: BusinessConnection, pipeline_id: str, owner_user_id: str
+) -> BusinessRow:
+    project_id = lock_pipeline_project(conn, pipeline_id, owner_user_id)
+    row: BusinessRow | None = conn.execute(
+        "SELECT * FROM replica_pipeline_tasks WHERE id = %s AND project_id = %s "
+        "AND owner_user_id = %s FOR UPDATE",
+        (pipeline_id, project_id, owner_user_id),
+    ).fetchone()
+    if row is None:
+        raise ReplicaPipelineError(404, "REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。")
+    return row
 
 
 @dataclass(frozen=True)
@@ -224,18 +259,25 @@ def effective_elapsed_seconds(row: BusinessRow, *, now: datetime) -> float:
         if isinstance(created_raw, datetime)
         else datetime.fromisoformat(str(created_raw))
     )
+    # 无时区的字面量按 UTC 处理：带时区的 now 直接相减会抛 TypeError，
+    # 而 drive 层的异常会被 worker 吞掉重试，一条坏时间戳就能让任务永远打转。
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
     elapsed = (now - created).total_seconds()
     elapsed -= cast(int, row["suspended_seconds_total"] or 0)
     suspended_at = row["suspended_at"]
     if suspended_at is not None:
         if isinstance(suspended_at, str):
             suspended_at = datetime.fromisoformat(suspended_at)
+        if suspended_at.tzinfo is None:
+            suspended_at = suspended_at.replace(tzinfo=UTC)
         elapsed -= (now - suspended_at).total_seconds()
     detail = row["stage_detail"] if "stage_detail" in row.keys() else None
     if isinstance(detail, str):
         detail = json.loads(detail)
     if isinstance(detail, dict):
         elapsed -= float(detail.get("storyboardReviewWaitSeconds", 0))
+        elapsed -= float(detail.get("balanceWaitSeconds", 0))
     return float(elapsed)
 
 
@@ -281,7 +323,8 @@ def enqueue_replica_pipeline(
         raise ReplicaPipelineError(422, "REPLICA_SOURCE_INVALID", "来源类型与项目不匹配。")
     new_id = pipeline_id or f"rplc-{uuid.uuid4().hex[:16]}"
     project_id = existing_project_id or f"proj-{uuid.uuid4().hex[:16]}"
-    detail: dict[str, object] = {"strategy": "fixed_v1"}
+    # 旧任务仍可按原约定在项目中更换人物，只有新任务按受理时的场景版本选图。
+    detail: dict[str, object] = {"strategy": "fixed_v1", "sceneLookRequired": True}
     if existing_project_id is not None:
         # 上传来源复用原项目；与项目删除持相同的行锁，避免受理后来源被并发删除。
         project = conn.execute(
@@ -336,6 +379,7 @@ def enqueue_replica_pipeline(
             ) from exc
         return replay
     conn.execute("RELEASE SAVEPOINT replica_enqueue")
+    wake_generation_after_commit(conn)
     return {"id": new_id, "projectId": project_id, "status": STATUS_ENQUEUED, "replay": False}
 
 
@@ -389,20 +433,6 @@ def _assert_lease_write_applied(moved: int) -> None:
         raise ReplicaPipelineError(409, "REPLICA_PIPELINE_LEASE_LOST", "编排任务租约已失效。")
 
 
-@dataclass(frozen=True)
-class AdvanceDecision:
-    """阶段 handler 的推进裁决（M3 注入具体逻辑，M2 用桩测试骨架）."""
-
-    kind: str  # "completed" | "waiting" | "failed"
-    next_status: str | None = None
-    next_stage: str | None = None
-    sub_task_id: str | None = None  # 该阶段产出的子任务/版本 id
-    sub_task_column: str | None = None  # 回填列名（产出阶段的列，非进入阶段）
-    failure_reason: str = ""
-    failure_code: str = ""
-    retryable: bool = False
-
-
 # 转换表（方案 §3.2，r5#7/r7#4 统一口径 + m2-r1#1 撤销出口）：合法迁移集合.
 TRANSITIONS: dict[str, frozenset[str]] = {
     # 推进态：主链出口 + 撤销事件出口（DRAINING，r4#2/r5#2）+ 失败出口（FAILED
@@ -417,16 +447,27 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     STATUS_FIRST_FRAMING: frozenset(
         {STATUS_COMPOSING, STATUS_DRAINING, STATUS_FAILED, STATUS_CANCELLED}
     ),
-    STATUS_COMPOSING: frozenset({STATUS_AWAIT_CONFIRM, STATUS_DRAINING, STATUS_FAILED}),
+    # COMPOSING 回 FIRST_FRAMING 只用于一种情况：合成前发现已选定的首帧随输入
+    # 变化失效（客户进了原项目重选人物或源画面），回到首帧阶段等客户重新选定。
+    STATUS_COMPOSING: frozenset(
+        {STATUS_AWAIT_CONFIRM, STATUS_FIRST_FRAMING, STATUS_DRAINING, STATUS_FAILED}
+    ),
     STATUS_AWAIT_CONFIRM: frozenset(
         {STATUS_GENERATING, STATUS_CANCELLED, STATUS_EXPIRED, STATUS_DRAINING}
     ),
-    # 生成域结果映射（方案 §5.1）：非干净成功落 NEEDS_REVIEW，无 FAILED 直出口。
+    # 生成域结果映射（方案 §5.1）：非干净成功落 NEEDS_REVIEW。FAILED 出口只用于
+    # 批次缺失超过宽限期；是否先排空仍由 _failure_exit_status 裁决。
     STATUS_GENERATING: frozenset(
-        {STATUS_DELIVERED, STATUS_NEEDS_REVIEW, STATUS_NEEDS_REVIEW_SETTLED, STATUS_DRAINING}
+        {
+            STATUS_DELIVERED,
+            STATUS_NEEDS_REVIEW,
+            STATUS_NEEDS_REVIEW_SETTLED,
+            STATUS_DRAINING,
+            STATUS_FAILED,
+        }
     ),
     STATUS_NEEDS_REVIEW: frozenset(
-        {STATUS_DELIVERED, STATUS_NEEDS_REVIEW_SETTLED, STATUS_DRAINING}
+        {STATUS_DELIVERED, STATUS_NEEDS_REVIEW_SETTLED, STATUS_DRAINING, STATUS_FAILED}
     ),
     STATUS_NEEDS_REVIEW_SETTLED: frozenset(
         {STATUS_DELIVERED, STATUS_DELIVERED_PARTIAL, STATUS_GENERATING, STATUS_CANCELLED}
@@ -499,55 +540,170 @@ def set_next_poll(
     lease: ReplicaPipelineLease,
     *,
     wait_failures: int = 1,
+    observed_poll_at: datetime | None = None,
 ) -> None:
     """子任务未完成：置退避后的下次可领时间并立即释放租约（方案 §3.3）."""
-    delay = _backoff_seconds(wait_failures)
+    # 已结清的待处理任务只需观察原产物是否恢复。主动重生成会单独重置调度时间。
+    delay = (
+        POLL_BACKOFF_CAP_SECONDS
+        if lease.status == STATUS_NEEDS_REVIEW_SETTLED
+        else _backoff_seconds(wait_failures)
+    )
+    # 读完子任务后可能已有完成通知。只在本轮观察仍有效时退避，业务重试始终退避。
     moved = conn.execute(
-        "UPDATE replica_pipeline_tasks SET next_poll_at = clock_timestamp() "
-        "+ (%s || ' seconds')::interval, "
-        "locked_by = NULL, locked_until = NULL, updated_at = now() "
-        "WHERE id = %s AND attempt = %s AND locked_by = %s "
-        "AND locked_until IS NOT NULL AND locked_until > clock_timestamp()",
-        (str(delay), lease.id, lease.attempt, lease.worker_id),
+        """
+        UPDATE replica_pipeline_tasks SET next_poll_at = CASE
+            WHEN next_poll_at = COALESCE(%s::timestamptz, next_poll_at)
+            THEN clock_timestamp() + (%s || ' seconds')::interval
+            ELSE next_poll_at END,
+            locked_by = NULL, locked_until = NULL, updated_at = now()
+        WHERE id = %s AND attempt = %s AND locked_by = %s
+            AND locked_until IS NOT NULL AND locked_until > clock_timestamp()
+        """,
+        (observed_poll_at, str(delay), lease.id, lease.attempt, lease.worker_id),
     ).rowcount
     _assert_lease_write_applied(moved)
+
+
+def defer_generation_review(
+    conn: BusinessConnection, lease: ReplicaPipelineLease, *, code: str
+) -> None:
+    """批次或提交结果待核对，保留在途资格，禁止重提和按失败结算.
+
+    同一原因连续待核对保留首次起算点（generationReviewSince），换了原因才
+    重新起算——批次缺失的宽限期靠它计时，否则每轮轮询都会把计时清零。
+    """
+    moved = conn.execute(
+        """
+        UPDATE replica_pipeline_tasks SET status = %s, stage = %s,
+            stage_detail = COALESCE(stage_detail, '{}'::jsonb) || jsonb_build_object(
+                'uncertain', true, 'generationReviewCode', %s::text,
+                'generationReviewSince', CASE
+                    WHEN stage_detail ->> 'generationReviewCode' = %s
+                         AND COALESCE(stage_detail ->> 'generationReviewSince', '') <> ''
+                    THEN stage_detail -> 'generationReviewSince'
+                    ELSE to_jsonb(clock_timestamp()) END),
+            next_poll_at = clock_timestamp() + (%s || ' seconds')::interval,
+            locked_by = NULL, locked_until = NULL, updated_at = now()
+        WHERE id = %s AND attempt = %s AND locked_by = %s
+            AND locked_until > clock_timestamp() AND status IN (%s, %s)
+        """,
+        (
+            STATUS_NEEDS_REVIEW,
+            STAGE_GENERATE,
+            code,
+            code,
+            str(POLL_BACKOFF_CAP_SECONDS),
+            lease.id,
+            lease.attempt,
+            lease.worker_id,
+            STATUS_GENERATING,
+            STATUS_NEEDS_REVIEW,
+        ),
+    ).rowcount
+    _assert_lease_write_applied(moved)
+
+
+def wake_for_completed_task(conn: BusinessConnection, *, project_id: str, task_id: str) -> int:
+    """只提前当前子任务所属的轮询，推进和授权仍由持有租约的驱动器复核。"""
+    moved = conn.execute(
+        """
+        UPDATE replica_pipeline_tasks SET next_poll_at = CASE
+            WHEN locked_by IS NULL THEN clock_timestamp()
+            ELSE GREATEST(clock_timestamp(), next_poll_at + interval '1 microsecond') END
+        WHERE project_id = %s
+          AND status IN ('IMPORTING', 'ANALYZING', 'FIRST_FRAMING', 'GENERATING')
+          AND suspended_at IS NULL
+          AND ((locked_by IS NULL AND next_poll_at > clock_timestamp())
+               OR (locked_by IS NOT NULL AND locked_until > clock_timestamp()
+                   AND next_poll_at <= clock_timestamp()))
+          AND stage_detail ->> 'storyboardReview' IS NULL
+          AND stage_detail #>> '{firstFrame,review}' IS NULL
+          AND CASE status
+              WHEN 'IMPORTING' THEN import_task_id
+              WHEN 'ANALYZING' THEN analysis_task_id
+              WHEN 'FIRST_FRAMING' THEN COALESCE(
+                  first_frame_task_id,
+                  stage_detail #>> '{firstFrame,sourceFrameFallbackTaskId}',
+                  stage_detail #>> '{firstFrame,sourceFrameTaskId}')
+              WHEN 'GENERATING' THEN batch_id
+          END = %s
+        """,
+        (project_id, task_id),
+    ).rowcount
+    return int(moved)
+
+
+def wake_first_frame_review(conn: BusinessConnection, *, project_id: str) -> int:
+    """客户选定首帧后立即唤醒正在等选图的编排任务，返回唤醒的行数。
+
+    等待期间轮询按 30 秒到 5 分钟退避，不唤醒的话客户选完最长要等 5 分钟才
+    看到下一步。2026-12 生产上三位客户都以为没反应、进原项目重做，结果把
+    刚选的首帧弄失效了。
+    """
+    moved = conn.execute(
+        """
+        UPDATE replica_pipeline_tasks
+        SET next_poll_at = clock_timestamp()
+        WHERE project_id = %s AND status = %s
+          AND stage_detail #>> '{firstFrame,review}' IS NOT NULL
+          AND suspended_at IS NULL
+          AND (next_poll_at IS NULL OR next_poll_at > clock_timestamp())
+        """,
+        (project_id, STATUS_FIRST_FRAMING),
+    ).rowcount
+    return int(moved)
+
+
+# 只有正常推进可以回填引用。阶段和允许写入的列都取自内部定义。
+_ADVANCE_TARGETS: MappingProxyType[str, tuple[str, str | None]] = MappingProxyType(
+    {
+        STATUS_IMPORTING: (STAGE_IMPORT, "import_task_id"),
+        STATUS_ANALYZING: (STAGE_ANALYZE, "analysis_task_id"),
+        STATUS_SCRIPT_VERSIONING: (STAGE_SCRIPT, None),
+        STATUS_FIRST_FRAMING: (STAGE_FIRST_FRAME, "script_version_id"),
+        STATUS_COMPOSING: (STAGE_COMPOSE, None),
+        STATUS_AWAIT_CONFIRM: (STAGE_CONFIRM, "prompt_version_id"),
+        STATUS_NEEDS_REVIEW_SETTLED: (STAGE_GENERATE, None),
+        STATUS_DELIVERED: (STAGE_DELIVER, None),
+    }
+)
 
 
 def advance_status(
     conn: BusinessConnection,
     lease: ReplicaPipelineLease,
+    next_status: str,
     *,
-    decision: AdvanceDecision,
+    sub_task_id: str | None = None,
 ) -> None:
-    """状态机单向迁移：转换表校验 + 断点/引用回填，非法迁移视为内部违例."""
-    row = _require_lease(conn, lease)
-    current = str(row["status"])
-    if decision.kind != "completed" or decision.next_status is None:
-        raise ReplicaPipelineError(500, "REPLICA_PIPELINE_ADVANCE_MISUSE", "推进裁决不完整。")
-    if decision.next_status not in TRANSITIONS.get(current, frozenset()):
+    """每次推进在同一次持租写回里切换阶段、清空重试预算并保留原有引用。"""
+    current = str(_require_lease(conn, lease)["status"])
+    if next_status not in TRANSITIONS.get(current, frozenset()):
         raise ReplicaPipelineError(
             500,
             "REPLICA_PIPELINE_ILLEGAL_TRANSITION",
-            f"非法状态迁移：{current} -> {decision.next_status}",
+            f"非法状态迁移：{current} -> {next_status}",
         )
+    target = _ADVANCE_TARGETS.get(next_status)
+    if target is None or (sub_task_id is not None and target[1] is None):
+        raise ReplicaPipelineError(500, "REPLICA_PIPELINE_ADVANCE_MISUSE", "推进裁决不完整。")
+    stage, column = target
     updates = [
         "status = %s",
+        "stage = %s",
         "updated_at = now()",
         "next_poll_at = now()",
-        "stage_retry_no = 0",  # 阶段推进重置业务重试预算（评审 A-r2#9）
+        "stage_retry_no = 0",
         "locked_by = NULL",
         "locked_until = NULL",
     ]
-    params: list[object] = [decision.next_status]
-    if decision.next_stage:
-        updates.insert(1, "stage = %s")
-        params.append(decision.next_stage)
-    if decision.sub_task_id is not None:
-        column = decision.sub_task_column
-        # 严格白名单防止列名注入（AdvanceDecision 由本模块构造，仍不信任字面量）。
-        if column is not None and column in _SUB_TASK_COLUMNS:
-            updates.insert(2, f"{column} = COALESCE({column}, %s)")
-            params.append(decision.sub_task_id)
+    params: list[object] = [next_status, stage]
+    if next_status in TERMINAL_STATUSES:
+        updates.append("finished_at = now()")
+    if column is not None and sub_task_id is not None:
+        updates.append(f"{column} = COALESCE({column}, %s)")
+        params.append(sub_task_id)
     params.extend([lease.id, lease.attempt, lease.worker_id])
     moved = conn.execute(
         f"UPDATE replica_pipeline_tasks SET {', '.join(updates)} "
@@ -558,19 +714,6 @@ def advance_status(
     _assert_lease_write_applied(moved)
 
 
-# 子任务/版本引用可回填列的白名单（列名来自本文件常量，SQL 拼接安全）。
-_SUB_TASK_COLUMNS: frozenset[str] = frozenset(
-    {
-        "import_task_id",
-        "analysis_task_id",
-        "script_version_id",
-        "first_frame_task_id",
-        "prompt_version_id",
-        "batch_id",
-    }
-)
-
-
 def settle_failure(
     conn: BusinessConnection,
     lease: ReplicaPipelineLease,
@@ -578,19 +721,36 @@ def settle_failure(
     code: str,
     message: str,
     retryable: bool = False,
+    force: bool = False,
 ) -> str:
     """失败出口：运行中子任务/未收口预占存在时先 DRAINING（r4#2）.
 
     撤销推进权立即生效（状态迁移到 DRAINING 即拒绝后续推进），释放在途
     资格延后到收口观察轮询落终态。M2 阶段无子任务敞口接入（M6 接管），
     收口判定恒空 → 直接落 FAILED；结构留 DRAINING 出口供 M6 复用。
+
+    ``force=True`` 只给排空超时兜底用：不再裁决子任务，直接落 FAILED。
     """
     row = _require_lease(conn, lease)
     current = str(row["status"])
-    target = _failure_exit_status(conn, lease.id)
+    target = STATUS_FAILED if force else _failure_exit_status(conn, lease.id)
     if target not in TRANSITIONS.get(current, frozenset()):
         raise ReplicaPipelineError(500, "REPLICA_PIPELINE_ILLEGAL_TRANSITION", "非法失败迁移。")
-    detail = json.dumps({"failureCode": code, "failureMessage": message, "retryable": retryable})
+    failure: dict[str, object] = {
+        "failureCode": code,
+        "failureMessage": message,
+        "retryable": retryable,
+    }
+    if target == STATUS_DRAINING:
+        # 排空起点只记第一次：后续每轮观察都走这里，覆盖会让上限永远到不了。
+        existing = row["stage_detail"] if "stage_detail" in row.keys() else None
+        if isinstance(existing, str):
+            existing = json.loads(existing)
+        since = existing.get("drainingSince") if isinstance(existing, dict) else None
+        failure["drainingSince"] = (
+            since if isinstance(since, str) and since else datetime.now(UTC).isoformat()
+        )
+    detail = json.dumps(failure)
     moved = conn.execute(
         """
         UPDATE replica_pipeline_tasks SET status = %s,
@@ -623,7 +783,9 @@ def _failure_exit_status(conn: BusinessConnection, pipeline_id: str) -> str:
     """未收口子任务存在 → DRAINING（r4#2）；全收口 → FAILED.
 
     M2 阶段子任务引用列恒空（M3 起回填、M6 接入敞口判定），恒返回 FAILED；
-    函数是 M6 的扩展点，不是装饰。
+    函数是 M6 的扩展点，不是装饰。成片任务按批次引用匹配、不看归属：批次
+    缺失判失败时批次可能还在（归属对不上），里面还有在途任务就先排空——排队
+    任务由 worker 按既有路径取消并释放预占。
     """
     row = cast(
         "BusinessRow | None",
@@ -632,19 +794,28 @@ def _failure_exit_status(conn: BusinessConnection, pipeline_id: str) -> str:
             SELECT EXISTS (
                 SELECT 1 FROM viral_import_tasks i
                     JOIN replica_pipeline_tasks p ON p.import_task_id = i.id
-                    WHERE p.id = %s AND i.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
+                WHERE p.id = %s AND i.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
             ) OR EXISTS (
                 SELECT 1 FROM analysis_tasks a
                     JOIN replica_pipeline_tasks p ON p.analysis_task_id = a.id
-                    WHERE p.id = %s AND a.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
+                WHERE p.id = %s AND a.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
             ) OR EXISTS (
                 SELECT 1 FROM first_frame_tasks f
                     JOIN replica_pipeline_tasks p ON p.first_frame_task_id = f.id
-                    WHERE p.id = %s AND f.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
+                -- 待核对的首帧任务已经停止调用供应商，不会再产生费用，也不需要
+                -- 父任务等它：它只能由管理员核对收口，把它算作未收口会让父任务
+                -- 永久停在排空态（2026-12 生产上两条复刻任务即如此）。它的费用
+                -- 由核对流程独立结算，与父任务是否落终态无关。
+                WHERE p.id = %s
+                    AND f.status NOT IN ('SUCCEEDED','FAILED','CANCELLED','SUBMISSION_UNCERTAIN')
+            ) OR EXISTS (
+                SELECT 1 FROM generation_tasks g
+                    JOIN replica_pipeline_tasks p ON p.batch_id = g.batch_id
+                WHERE p.id = %s AND g.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
             ) AS has_open_subtasks
             FROM replica_pipeline_tasks WHERE id = %s
             """,
-            (pipeline_id, pipeline_id, pipeline_id, pipeline_id),
+            (pipeline_id, pipeline_id, pipeline_id, pipeline_id, pipeline_id),
         ).fetchone(),
     )
     if row is not None and bool(row["has_open_subtasks"]):
@@ -818,6 +989,14 @@ def pipeline_id_for_sub_task(
     return str(row["id"]) if row is not None else None
 
 
+# 老任务可能仍处于排队态，错误码才是提交未知的证据。观察、签发必须一致。
+GENERATION_UNCERTAIN_SQL = """(
+    t.status IN ('SUBMISSION_UNCERTAIN', 'NEEDS_ATTENTION')
+    OR (t.status = 'PENDING' AND t.error_code = 'SUBMISSION_UNCERTAIN')
+    OR t.error_code = 'LEASE_EXPIRED_NEEDS_ATTENTION'
+)"""
+
+
 def _pipeline_generation_uncertain(conn: BusinessConnection, pipeline_id: str) -> bool:
     """生成域提交未知/待核对的**签发侧实时复核**（Codex r-P1）.
 
@@ -826,13 +1005,12 @@ def _pipeline_generation_uncertain(conn: BusinessConnection, pipeline_id: str) -
     继续付费。签发侧直接按关联批次任务行的真实状态判定，不依赖延迟标志。
     """
     row = conn.execute(
-        """
+        f"""
         SELECT 1
         FROM replica_pipeline_tasks p
         JOIN generation_tasks t ON t.batch_id = p.batch_id
         WHERE p.id = %s AND p.batch_id IS NOT NULL
-          AND (t.status IN ('SUBMISSION_UNCERTAIN', 'NEEDS_ATTENTION')
-               OR t.error_code = 'LEASE_EXPIRED_NEEDS_ATTENTION')
+          AND {GENERATION_UNCERTAIN_SQL}
         LIMIT 1
         """,
         (pipeline_id,),

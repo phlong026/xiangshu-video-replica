@@ -18,7 +18,22 @@ const VIEW_LABELS: Record<ProjectCharacterAssetOption["view_type"], string> = {
   FRONT_FULL: "正面全身",
   LEFT_45: "左 45°",
   LEFT_SIDE: "左侧面",
+  LEFT_45_FACE: "左 45° 近景",
 };
+
+// 五类是旧版本也必须齐全的下限；新版本额外的 45° 近景只作展示，不影响可选。
+const REQUIRED_VIEW_TYPES: ProjectCharacterAssetOption["view_type"][] = [
+  "FRONT_FACE",
+  "FRONT_HALF",
+  "FRONT_FULL",
+  "LEFT_45",
+  "LEFT_SIDE",
+];
+
+function hasRequiredViews(assets: ProjectCharacterAssetOption[]): boolean {
+  const present = new Set(assets.map((asset) => asset.view_type));
+  return REQUIRED_VIEW_TYPES.every((view) => present.has(view));
+}
 
 export function CharacterSelection({
   banded = false,
@@ -26,6 +41,7 @@ export function CharacterSelection({
   onBusyChange,
   onSelectionChange,
   onVersionChange,
+  preferredVersionId,
   projectId,
   readOnly = false,
   variant = "full",
@@ -38,6 +54,13 @@ export function CharacterSelection({
   onBusyChange?: (isBusy: boolean) => void;
   onSelectionChange?: (hasSelection: boolean) => void;
   onVersionChange?: (selection: ProjectMainCharacter | null) => void;
+  /**
+   * 一键复刻受理时冻结的角色版本（父级按项目查得，可能在项目角色恢复之后才到）。
+   * 项目上没有可用角色时自动选中它并落库；项目上已经是它就直接认回，是别的角色则
+   * 不动、留给客户手选。它不是场景形象也列进下拉——一键要到首帧阶段才把角色写到项目上，在拆解阶段失败的
+   * 管线从没写过，手动页的人物场景就是空的。
+   */
+  preferredVersionId?: string;
   projectId: string;
   readOnly?: boolean;
   // inline：详情页第二段区头的内联下拉形态（选择即落库，仅完整五类
@@ -59,6 +82,9 @@ export function CharacterSelection({
   const [autoSelected, setAutoSelected] = useState(false);
   const [guidance, setGuidance] = useState("");
   const [restoredEmpty, setRestoredEmpty] = useState(false);
+  // 可用版本列表是否已成功加载：只有加载完成后仍找不到当前选择，才能断言
+  // 快照绑定已失效；加载中的空列表只是竞态窗口，不能据此标注。
+  const [hasLoadedVersions, setHasLoadedVersions] = useState(false);
   const [isAutoSelecting, setIsAutoSelecting] = useState(false);
   const [scenePreview, setScenePreview] = useState<{
     contextKey: string;
@@ -84,6 +110,16 @@ export function CharacterSelection({
     onVersionChangeRef.current = onVersionChange;
   });
 
+  const preferred = preferredVersionId;
+  const preferredAppliedRef = useRef<string | null>(null);
+  // 恢复读到的原始选择（不做场景形象过滤）连同它属于哪个项目。沿用版本可能在
+  // 恢复之后才查到，届时凭它判断项目上是不是已经是这个版本；已挂载的组件换项目
+  // 时，沿用 effect 在同一帧里读到的还是上一个项目的状态，所以按项目号把关。
+  const [restoredRaw, setRestoredRaw] = useState<{
+    projectId: string;
+    selection: ProjectMainCharacter | null;
+  } | null>(null);
+
   useEffect(() => {
     let active = true;
     setIsRestoring(true);
@@ -94,6 +130,8 @@ export function CharacterSelection({
     setAutoSelected(false);
     setGuidance("");
     setRestoredEmpty(false);
+    setHasLoadedVersions(false);
+    setRestoredRaw(null);
     getProjectMainCharacter(projectId)
       .then((selection) => {
         if (!active) {
@@ -107,6 +145,7 @@ export function CharacterSelection({
             ))
             ? selection
             : null;
+        setRestoredRaw({ projectId, selection });
         setCurrentSelection(restoredSelection);
         setSelectedVersionId(restoredSelection?.character_version_id ?? "");
         // 仅「restore 成功且无快照」才允许自动预选：restore 失败时快照
@@ -211,6 +250,83 @@ export function CharacterSelection({
     sceneOnly,
   ]);
 
+  // 一键复刻受理时冻结的角色版本：项目上确实没有可用角色时自动选中它并落库
+  // （与一键在首帧阶段所做的绑定相同），每个项目只做一次。只凭当前项目自己的
+  // 恢复结果判断：恢复没读完或读取失败时，项目上有没有客户手选的场景形象未知，
+  // 不能改绑。版本已不可用或只读身份都不写库。
+  useEffect(() => {
+    if (!sceneOnly || !preferred || restoredRaw?.projectId !== projectId) {
+      return;
+    }
+    if (currentSelection || readOnly) {
+      return;
+    }
+    // 项目上已经有角色：就是沿用的那个版本，直接认回，不重新选也不写库；是别的
+    // （包括别的基础形象）就不动，留给客户手选——自动换角色会让用旧角色出的
+    // 已确认首帧过期。
+    const restored = restoredRaw.selection;
+    if (selectionSummary(restored)) {
+      if (restored?.character_version_id !== preferred) {
+        return;
+      }
+      setCurrentSelection(restored);
+      setSelectedVersionId(restored.character_version_id ?? "");
+      onSelectionChangeRef.current?.(true);
+      onVersionChangeRef.current?.(restored);
+      return;
+    }
+    const appliedKey = `${projectId}\0${preferred}`;
+    if (preferredAppliedRef.current === appliedKey) {
+      return;
+    }
+    if (
+      !versions.some(
+        (version) =>
+          version.character_version_id === preferred &&
+          hasRequiredViews(version.assets),
+      )
+    ) {
+      return;
+    }
+    preferredAppliedRef.current = appliedKey;
+    let active = true;
+    void (async () => {
+      onBusyChangeRef.current?.(true);
+      setIsAutoSelecting(true);
+      try {
+        const selection = await chooseProjectMainCharacterVersion(
+          projectId,
+          preferred,
+        );
+        if (!active) {
+          return;
+        }
+        setCurrentSelection(selection);
+        setSelectedVersionId(selection.character_version_id ?? "");
+        onSelectionChangeRef.current?.(true);
+        onVersionChangeRef.current?.(selection);
+      } catch {
+        if (active) {
+          setGuidance("未自动选择角色版本，请手动选择。");
+        }
+      } finally {
+        setIsAutoSelecting(false);
+        onBusyChangeRef.current?.(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [
+    currentSelection,
+    preferred,
+    projectId,
+    readOnly,
+    restoredRaw,
+    sceneOnly,
+    versions,
+  ]);
+
   // inline 下拉需要常驻版本列表：restore 完成后即拉取，失败只降级为
   // 空列表提示，不阻断主流程。
   useEffect(() => {
@@ -222,10 +338,13 @@ export function CharacterSelection({
       .then((availableVersions) => {
         if (active) {
           setVersions(availableVersions);
+          setHasLoadedVersions(true);
         }
       })
       .catch(() => {
         if (active) {
+          // 列表加载失败时不标注失效：快照绑定是否真的失效未知，
+          // 只降级为空列表提示，下次打开/切换项目会重试。
           setGuidance("读取可用角色版本失败，请稍后重试。");
         }
       });
@@ -415,14 +534,22 @@ export function CharacterSelection({
 
   // 详情页第二段区头形态：一行「角色：<下拉>」，选择即生效。
   if (variant === "inline") {
+    // 沿用的版本不是场景形象时也留在列表里，否则刚选中的版本会被标成「已失效」。
     const inlineVersions = versions.filter(
       (version) =>
-        version.assets.length === Object.keys(VIEW_LABELS).length &&
-        (!sceneOnly || isSceneAppearance(version)),
+        hasRequiredViews(version.assets) &&
+        (!sceneOnly ||
+          isSceneAppearance(version) ||
+          version.character_version_id === preferred),
     );
     const hasCurrentOption = inlineVersions.some(
       (version) => version.character_version_id === selectedVersionId,
     );
+    // 快照绑定不在已加载的可用列表里：人物被删除、归档或授权失效后，
+    // 可用列表不再包含其版本，但项目绑定行的冻结快照仍在，需显式标注
+    // 失效而不是让用户对着一个无法使用的幽灵选项误操作。
+    const selectionMissingFromList =
+      selectedVersionId !== "" && hasLoadedVersions && !hasCurrentOption;
     const visibleScenePreview =
       scenePreview?.contextKey === scenePreviewContext ? scenePreview : null;
     const scenePreviewError = scenePreviewErrorContext === scenePreviewContext;
@@ -477,7 +604,10 @@ export function CharacterSelection({
               请选择场景形象
             </option>
           ) : null}
-          {isRestoring || (!hasCurrentOption && !inlineVersions.length) ? (
+          {isRestoring ||
+          (!hasCurrentOption &&
+            !inlineVersions.length &&
+            !selectedVersionId) ? (
             <option value="">
               {isRestoring
                 ? "恢复中…"
@@ -489,7 +619,7 @@ export function CharacterSelection({
           {selectedVersionId && !hasCurrentOption ? (
             <option value={selectedVersionId}>
               {currentSummary
-                ? `${currentSummary.identityName} · V${currentSummary.versionNumber}`
+                ? `${currentSummary.identityName} · V${currentSummary.versionNumber}${selectionMissingFromList ? "（已失效）" : ""}`
                 : "当前角色"}
             </option>
           ) : null}
@@ -507,6 +637,13 @@ export function CharacterSelection({
     );
     const inlineNotices = (
       <>
+        {selectionMissingFromList ? (
+          <span className="status-note" role="status">
+            {sceneOnly
+              ? "原场景形象已被删除或授权失效，请重新选择场景形象。"
+              : "原角色版本已被删除或授权失效，请重新选择角色版本。"}
+          </span>
+        ) : null}
         {sceneOnly && !isRestoring && inlineVersions.length === 0 ? (
           <span className="status-note" role="status">
             请到人物库创建并发布人物场景形象。
@@ -664,7 +801,7 @@ export function CharacterSelection({
           {error ? <p className="settings-error">{error}</p> : null}
           {!isLoading && !error && !versions.length ? (
             <p className="status-note">
-              当前没有具备有效授权与完整七类资产的已发布角色版本。
+              当前没有具备有效授权与完整人物视图的已发布角色版本。
             </p>
           ) : null}
           {!isLoading && !error && versions.length ? (
@@ -724,7 +861,7 @@ export function CharacterSelection({
                     </span>
                     {isSelected ? (
                       <ul
-                        aria-label="五类已发布资产"
+                        aria-label="已发布人物资产"
                         className="published-view-list"
                       >
                         {version.assets.map((asset) => (
@@ -740,8 +877,7 @@ export function CharacterSelection({
               })}
             </fieldset>
           ) : null}
-          {selectedOption &&
-          selectedOption.assets.length !== Object.keys(VIEW_LABELS).length ? (
+          {selectedOption && !hasRequiredViews(selectedOption.assets) ? (
             <p className="settings-error">
               当前版本缺少完整五类已发布资产，不能选择。
             </p>
@@ -756,8 +892,8 @@ export function CharacterSelection({
                 isSaving ||
                 isAutoSelecting ||
                 !selectedVersionId ||
-                selectedOption?.assets.length !==
-                  Object.keys(VIEW_LABELS).length
+                !selectedOption ||
+                !hasRequiredViews(selectedOption.assets)
               }
               onClick={saveSelection}
               type="button"

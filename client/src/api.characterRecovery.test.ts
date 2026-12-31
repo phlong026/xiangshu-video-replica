@@ -42,6 +42,35 @@ beforeEach(() => {
 });
 
 describe("人物生成同次恢复", () => {
+  it("重新生成会把非默认模型写入请求与任务指纹", async () => {
+    const requests: Array<{ url: string; key: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/api/auth/me"))
+          return Response.json({
+            id: "owner",
+            username: "owner",
+            display_name: "owner",
+            role: "employee",
+          });
+        if (init?.method === "POST") {
+          requests.push({
+            url: String(url),
+            key: String((init.body as FormData).get("idempotency_key")),
+          });
+        }
+        return Response.json(task("SUCCEEDED"));
+      }),
+    );
+
+    await regenerateContactSheet("identity-1", "nano-banana-pro-2k");
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.url).toContain("model=nano-banana-pro-2k");
+    expect(requests[0]?.key).toMatch(/^character-sheet-/);
+  });
+
   it("未知结果后只查询原任务，不再新建任务或预算", async () => {
     const postKeys: string[] = [];
     let current = "SUBMISSION_UNCERTAIN";
@@ -142,6 +171,31 @@ const sceneTask = (id = "scene-task") => ({
   id,
   operation: "SCENE",
   result: sceneResult,
+});
+
+it("场景造型会提交所选模型", async () => {
+  let requestBody: Record<string, unknown> = {};
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith("/api/auth/me"))
+        return Response.json({
+          id: "owner",
+          username: "owner",
+          display_name: "owner",
+          role: "employee",
+        });
+      if (init?.method === "POST") requestBody = JSON.parse(String(init.body));
+      return Response.json(sceneTask());
+    }),
+  );
+
+  await createCharacterSceneLook("identity-1", {
+    ...sceneInput,
+    model: "nano-banana-pro-2k",
+  });
+
+  expect(requestBody.model).toBe("nano-banana-pro-2k");
 });
 
 async function savedSceneOperation() {

@@ -43,7 +43,7 @@ from app.materials import (
     resolve_materials,
     update_material,
 )
-from app.media_routes import MediaStorage
+from app.media_routes import MediaStorage, store_local_upload
 from app.permissions import AuditedSecurityDenial, persist_security_denial
 from app.storage import StorageBackendUnavailable
 
@@ -179,32 +179,20 @@ async def put_local_material(
     except AuditedSecurityDenial as exc:
         persist_security_denial(exc)
         raise
-    content_length = request.headers.get("content-length")
-    if (
-        content_length
-        and content_length.isdigit()
-        and int(content_length) > prepared.requested_size_bytes
-    ):
-        raise HTTPException(status_code=413, detail={"code": "PAYLOAD_TOO_LARGE"})
-    content_type = request.headers.get("content-type", "application/octet-stream")
-    if content_type != prepared.content_type:
-        raise HTTPException(status_code=415, detail={"code": "CONTENT_TYPE_MISMATCH"})
-    content_buffer = bytearray()
-    async for chunk in request.stream():
-        if len(content_buffer) + len(chunk) > prepared.requested_size_bytes:
-            raise HTTPException(status_code=413, detail={"code": "PAYLOAD_TOO_LARGE"})
-        content_buffer.extend(chunk)
-    content = bytes(content_buffer)
-    if len(content) != prepared.requested_size_bytes:
-        raise HTTPException(status_code=409, detail={"code": "UPLOAD_SIZE_MISMATCH"})
     try:
-        storage.put_object(prepared.storage_key, content, content_type=content_type)
+        return await store_local_upload(
+            request,
+            storage,
+            prepared.storage_key,
+            prepared.content_type,
+            prepared.requested_size_bytes,
+            material=True,
+        )
     except StorageBackendUnavailable as exc:
         raise HTTPException(
             status_code=503,
             detail={"code": "STORAGE_PROVIDER_UNAVAILABLE"},
         ) from exc
-    return Response(status_code=204)
 
 
 @router.post("/uploads/{asset_id}/complete", response_model=MaterialItem)

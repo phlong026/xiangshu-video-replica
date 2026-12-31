@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { BrandIdentity } from "../BrandIdentity";
+import { BrandIdentity, useBrand } from "../BrandIdentity";
 import { StudioContext } from "../studio/context";
 import { WorkbenchPage } from "../studio/MainPages";
 import { navGroups } from "../studio/StudioWorkspace";
@@ -11,6 +11,7 @@ import "../studio/studio.css";
 
 /** Public home reuses the production workbench. It never loads account data. */
 export function CustomerWelcomePage({ onLogin }: { onLogin(): void }) {
+  const brand = useBrand();
   const context = useMemo<StudioContextValue>(
     () => ({
       state: createState("workbench"),
@@ -86,7 +87,7 @@ export function CustomerWelcomePage({ onLogin }: { onLogin(): void }) {
         <main className="studio-main studio-route-workbench">
           <div className="studio-topbar">
             <span style={{ flex: 1, color: "#a4a4ad" }}>
-              AI 即创· {__APP_VERSION__}
+              {brand ? "视频创作" : "AI 即创"}· {__APP_VERSION__}
             </span>
             <DesktopDownload />
             <button

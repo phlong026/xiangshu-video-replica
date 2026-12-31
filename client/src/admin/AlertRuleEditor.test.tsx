@@ -61,6 +61,37 @@ it("edits category routes and independent code thresholds without changing recip
   ]);
 });
 
+it("lets the on-call pause or reroute the balance alert without a count threshold", () => {
+  const policies = vi.fn();
+  render(
+    <AlertRuleEditor
+      candidates={[]}
+      policies={[]}
+      onPolicies={policies}
+      onRules={vi.fn()}
+    />,
+  );
+  // 出现一次就该报：不提供数量阈值，免得值守以为要凑样本才会通知。
+  expect(screen.queryByLabelText("余额不足数量阈值")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByLabelText("余额不足启用"));
+  const balance = policies.mock.calls[0][0].find(
+    (p: api.AlertNotificationPolicy) => p.key === "provider_balance_error",
+  );
+  expect(balance).toMatchObject({
+    enabled: false,
+    threshold_count: 1,
+    window_minutes: 60,
+  });
+  fireEvent.change(screen.getByLabelText("余额不足通知通道"), {
+    target: { value: "" },
+  });
+  expect(
+    policies.mock.calls[1][0].find(
+      (p: api.AlertNotificationPolicy) => p.key === "provider_balance_error",
+    ).channel,
+  ).toBeNull();
+});
+
 it("shows audit readers static configuration without edit controls", () => {
   render(
     <AlertRuleEditor

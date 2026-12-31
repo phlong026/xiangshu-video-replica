@@ -1,12 +1,44 @@
 import type { GenerationRatio, ShotCard } from "./../api";
 import type {
+  PersonAssetLoad,
   StudioAsset,
   StudioDraft,
   StudioPage,
+  StudioPerson,
   StudioScript,
   StudioState,
+  StudioStore,
   StudioTask,
+  UploadedSource,
 } from "./types";
+
+// 路由、恢复和编辑共用一个快照。同一事件内连续操作也能读到前一步的结果。
+export function createStudioWorkspaceState(
+  accountId: string,
+  initial: StudioState,
+) {
+  let snapshot = initial;
+  const listeners = new Set<() => void>();
+  return {
+    accountId,
+    getSnapshot: () => snapshot,
+    readDraft: () => snapshot.draft,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    update(change: (previous: StudioState) => StudioState) {
+      const next = change(snapshot);
+      if (next !== snapshot) {
+        snapshot = next;
+        for (const listener of listeners) listener();
+      }
+      return next;
+    },
+  };
+}
 
 export function hasCopyResult(script: StudioScript): boolean {
   if (script.resultKind === "extracted") return false;
@@ -220,20 +252,24 @@ export function draftCopyAnchor(draft: StudioDraft): string | undefined {
     : `file:${draft.sourceAssetId}`;
 }
 
+export function blankScript(title = ""): StudioScript {
+  return {
+    id: `script-${crypto.randomUUID()}`,
+    title,
+    original: "",
+    text: "",
+    version: 1,
+    confirmed: false,
+  };
+}
+
 export function createDraft(): StudioDraft {
   const draft: StudioDraft = {
     id: `draft-${crypto.randomUUID()}`,
     videoName: "未命名视频",
     driverMode: "text",
     selectedShotId: "shot-2",
-    script: {
-      id: `script-${crypto.randomUUID()}`,
-      title: "",
-      original: "",
-      text: "",
-      version: 1,
-      confirmed: false,
-    },
+    script: blankScript(),
     scriptEdited: false,
     prompt: "",
     referencePrompt: "",
@@ -327,22 +363,32 @@ export function draftFromTask(task: StudioTask): StudioDraft {
   };
 }
 
+export function oralSelection(
+  people: StudioPerson[],
+  { ipId, avatarId, voiceId }: Partial<StudioDraft>,
+) {
+  const person = ipId ? people.find((item) => item.id === ipId) : undefined;
+  const avatar = person?.avatars.find(
+    (item) => item.id === avatarId && item.ready && item.origin === "视频制作",
+  );
+  const voice = person?.voices.find(
+    (item) => item.id === voiceId && item.confirmed,
+  );
+  return { person, avatar, voice };
+}
+
 export function patchStudioDraft(
   draft: StudioDraft,
   patch: Partial<StudioDraft>,
+  people: StudioPerson[] = [],
 ): StudioDraft {
-  const sourceChanged =
-    Object.hasOwn(patch, "sourceId") && patch.sourceId !== draft.sourceId;
-  const projectChanged =
-    Object.hasOwn(patch, "projectId") && patch.projectId !== draft.projectId;
-  const identityChanged =
-    sourceChanged ||
-    projectChanged ||
-    (Object.hasOwn(patch, "ipId") && patch.ipId !== draft.ipId) ||
-    (Object.hasOwn(patch, "imageId") && patch.imageId !== draft.imageId);
-  const firstFrameChanged =
-    Object.hasOwn(patch, "firstFrameId") &&
-    patch.firstFrameId !== draft.firstFrameId;
+  const changed = (key: keyof StudioDraft) =>
+    Object.hasOwn(patch, key) && patch[key] !== draft[key];
+  const source = changed("sourceId");
+  const project = source || changed("projectId");
+  const person = changed("ipId");
+  const first = changed("firstFrameId");
+  const text = patch.script && patch.script.text !== draft.script.text;
   const next = {
     ...draft,
     ...patch,
@@ -350,13 +396,13 @@ export function patchStudioDraft(
     id: draft.id,
     quoteRevision: draft.quoteRevision + 1,
   };
+  const refs = patch.referenceIds;
   const bindingChanged =
-    firstFrameChanged ||
-    (Object.hasOwn(patch, "tailFrameId") &&
-      patch.tailFrameId !== draft.tailFrameId) ||
-    (patch.referenceIds !== undefined &&
-      JSON.stringify(patch.referenceIds) !==
-        JSON.stringify(draft.referenceIds));
+    first ||
+    changed("tailFrameId") ||
+    (refs &&
+      (refs.length !== draft.referenceIds.length ||
+        refs.some((id, i) => id !== draft.referenceIds[i])));
   if (
     bindingChanged &&
     (/<(Picture|Video|Audio)\s+\d+>|@\d+/.test(draft.prompt) ||
@@ -370,103 +416,89 @@ export function patchStudioDraft(
   )
     next.promptBindingsStale = false;
   if (
-    sourceChanged ||
-    projectChanged ||
-    (Object.hasOwn(patch, "ipId") && patch.ipId !== draft.ipId) ||
-    (
-      [
-        "rewriteMethod",
-        "rewriteInstructions",
-        "rewriteLength",
-        "rewriteWordCount",
-      ] as const
-    ).some((key) => Object.hasOwn(patch, key) && patch[key] !== draft[key])
+    project ||
+    person ||
+    changed("rewriteMethod") ||
+    changed("rewriteInstructions") ||
+    changed("rewriteLength") ||
+    changed("rewriteWordCount")
   ) {
     next.pendingRewrite = undefined;
     next.rewriteCandidate = undefined;
   }
-  if (sourceChanged) {
-    if (!Object.hasOwn(patch, "projectId")) next.projectId = undefined;
-    if (!Object.hasOwn(patch, "sourceAssetId")) next.sourceAssetId = undefined;
-    if (!Object.hasOwn(patch, "sourceDurationSeconds"))
-      next.sourceDurationSeconds = undefined;
-    if (!Object.hasOwn(patch, "originalImageId"))
-      next.originalImageId = undefined;
-    if (!Object.hasOwn(patch, "tailFrameId")) next.tailFrameId = undefined;
-    if (!Object.hasOwn(patch, "audioId")) next.audioId = undefined;
+  // 来源、项目、人物各自拥有不同的下游结果。交接只接受本次显式带来的值。
+  if (source) {
+    next.projectId = patch.projectId;
+    next.sourceAssetId = patch.sourceAssetId;
+    next.sourceDurationSeconds = patch.sourceDurationSeconds;
+    next.originalImageId = patch.originalImageId;
+    next.tailFrameId = patch.tailFrameId;
+    next.audioId = patch.audioId;
     if (!Object.hasOwn(patch, "referenceIds")) next.referenceIds = [];
   }
-  if (projectChanged || sourceChanged) {
-    const blank = createDraft();
-    if (!Object.hasOwn(patch, "copyExtractionSource"))
-      next.copyExtractionSource = undefined;
+  if (project) {
+    next.analysisTaskId = patch.analysisTaskId;
+    next.analysisTaskStatus = patch.analysisTaskStatus;
+    next.sourceFrameSelectionVersionId = patch.sourceFrameSelectionVersionId;
+    next.sourceFrameTimestampSeconds = patch.sourceFrameTimestampSeconds;
+    next.copyExtractionSource = patch.copyExtractionSource;
     next.copyExtractionReceipt = patch.copyExtractionReceipt;
     next.copyExtractionError = patch.copyExtractionError;
-    if (!Object.hasOwn(patch, "replicaSourcePrompt"))
-      next.replicaSourcePrompt = undefined;
-    if (!Object.hasOwn(patch, "replicaPromptBasis"))
-      next.replicaPromptBasis = undefined;
-    if (!Object.hasOwn(patch, "replicaPreparationPending"))
-      next.replicaPreparationPending = undefined;
-    // 终稿指纹属于上一个项目/来源，换项目后必然对不上，留着只会随草稿一起复活。
-    if (!Object.hasOwn(patch, "finalSnapshot")) next.finalSnapshot = undefined;
+    next.replicaSourcePrompt = patch.replicaSourcePrompt;
+    next.replicaPromptBasis = patch.replicaPromptBasis;
+    next.replicaPreparationPending = patch.replicaPreparationPending;
+    next.finalSnapshot = patch.finalSnapshot;
     if (!Object.hasOwn(patch, "prompt")) next.prompt = "";
     if (!Object.hasOwn(patch, "referencePrompt")) next.referencePrompt = "";
     if (!Object.hasOwn(patch, "promptEdited")) next.promptEdited = false;
-    if (!patch.script) next.script = blank.script;
     if (!Object.hasOwn(patch, "scriptEdited")) next.scriptEdited = false;
-    next.script = { ...next.script, confirmed: false };
+    if (!patch.script) next.script = blankScript();
+  } else {
+    if (
+      patch.script &&
+      patch.scriptEdited === undefined &&
+      (text ||
+        patch.script.title !== draft.script.title ||
+        patch.script.original !== draft.script.original)
+    )
+      next.scriptEdited = true;
+    if (changed("prompt") && patch.promptEdited === undefined)
+      next.promptEdited = true;
   }
-  // Asset ownership must be reselected when identity changes, never relabelled.
-  if (Object.hasOwn(patch, "ipId") && patch.ipId !== draft.ipId) {
-    if (!Object.hasOwn(patch, "imageId")) next.imageId = undefined;
-    next.voiceId = undefined;
-    next.avatarId = undefined;
-    next.script = { ...next.script, confirmed: false };
+  if (person) {
+    // 仅显式交接且属于新人物的可用资产可以保留。
+    const { avatar, voice } = oralSelection(people, patch);
+    next.imageId = patch.imageId;
+    next.voiceId = patch.voiceId ? voice?.id : undefined;
+    next.avatarId = patch.avatarId ? avatar?.id : undefined;
   }
-  if (identityChanged || firstFrameChanged) {
-    if (!Object.hasOwn(patch, "firstFrameId")) next.firstFrameId = undefined;
-    if (!Object.hasOwn(patch, "firstFrameSelectionVersionId"))
-      next.firstFrameSelectionVersionId = undefined;
+  if (project || person || first || changed("imageId")) {
+    next.firstFrameId = patch.firstFrameId;
+    next.firstFrameSelectionVersionId = patch.firstFrameSelectionVersionId;
     if (!Object.hasOwn(patch, "frameConfirmed")) next.frameConfirmed = false;
   }
-  if (patch.script && patch.script.text !== draft.script.text)
-    next.script = { ...patch.script, confirmed: false };
-  if (
-    patch.script &&
-    !projectChanged &&
-    !sourceChanged &&
-    patch.scriptEdited === undefined &&
-    (patch.script.title !== draft.script.title ||
-      patch.script.original !== draft.script.original ||
-      patch.script.text !== draft.script.text)
-  )
-    next.scriptEdited = true;
-  if (
-    Object.hasOwn(patch, "prompt") &&
-    !projectChanged &&
-    !sourceChanged &&
-    patch.promptEdited === undefined &&
-    patch.prompt !== draft.prompt
-  )
-    next.promptEdited = true;
+  if (project || person || text)
+    next.script = { ...next.script, confirmed: false };
   if (
     !Object.hasOwn(patch, "replicaPreparationPending") &&
     next.replicaSourcePrompt !== undefined &&
-    ((Object.hasOwn(patch, "replicaSourcePrompt") &&
-      patch.replicaSourcePrompt !== draft.replicaSourcePrompt) ||
-      (patch.script && patch.script.text !== draft.script.text))
+    (changed("replicaSourcePrompt") || text)
   )
     next.replicaPreparationPending = true;
   return next;
 }
 
-export function buildOralInput(draft: StudioDraft) {
+export function buildOralInput(draft: StudioDraft, people?: StudioPerson[]) {
   if (!draft.script.confirmed || !draft.script.text.trim())
     throw new Error("请先在文案工坊确认终稿");
   if (!draft.ipId || !draft.avatarId)
     throw new Error("请选择人物与可用口播分身");
   if (!draft.voiceId) throw new Error("请选择已确认声音");
+  if (people) {
+    const { avatar, voice } = oralSelection(people, draft);
+    if (!avatar) throw new Error("请选择当前人物已就绪的口播分身");
+    if (!voice) throw new Error("请选择当前人物已确认的声音");
+  }
   return {
     draftId: draft.id,
     mode: "text" as const,
@@ -477,6 +509,94 @@ export function buildOralInput(draft: StudioDraft) {
     scriptVersion: draft.script.version,
     style: "standard",
     subtitles: draft.subtitles,
+  };
+}
+
+export function sourceDraft(source?: Partial<UploadedSource>) {
+  return {
+    projectId: source?.projectId,
+    sourceId: source?.assetId,
+    sourceAssetId: source?.assetId,
+    sourceDurationSeconds: source?.durationSeconds,
+    firstFrameId: undefined,
+    firstFrameSelectionVersionId: undefined,
+    analysisTaskId: source?.analysisTaskId,
+    analysisTaskStatus: source?.analysisTaskStatus,
+  };
+}
+
+export function withUploadedSource(
+  data: StudioStore,
+  { project, asset }: UploadedSource,
+): StudioStore {
+  return {
+    ...data,
+    projects: project
+      ? [project, ...data.projects.filter((p) => p.id !== project.id)]
+      : data.projects,
+    assets: asset
+      ? [asset, ...data.assets.filter((a) => a.id !== asset.id)]
+      : data.assets,
+  };
+}
+
+export function newEntries<T extends { id: string }>(
+  existing: T[],
+  incoming: T[],
+) {
+  const known = new Set(existing.map((item) => item.id));
+  return incoming.filter((item) => !known.has(item.id));
+}
+
+// 重新解析的素材以服务端为准，不能沿用旧的下载地址。
+export function replaceAssets(current: StudioAsset[], incoming: StudioAsset[]) {
+  return [...newEntries(incoming, current), ...incoming];
+}
+
+export function withPersonScenes(
+  current: StudioStore,
+  personId: string,
+  result: PersonAssetLoad,
+  mode: "open" | "refresh" | "more",
+): StudioStore {
+  const { assets, loaded, total } = result;
+  const scene = (asset: StudioAsset) => asset.source === "人物库场景造型";
+  const added = mode === "more" ? newEntries(current.assets, assets) : assets;
+  const photos =
+    mode === "open" ? assets.filter((asset) => !asset.composite) : added;
+  const photoIds = photos.map((asset) => asset.id);
+  // 首次读取只覆盖同编号素材，生成或删除后的刷新则替换此人的完整造型列表。
+  const previous =
+    mode === "refresh"
+      ? current.assets.filter(
+          (asset) => asset.personId !== personId || !scene(asset),
+        )
+      : mode === "open"
+        ? newEntries(assets, current.assets)
+        : current.assets;
+  return {
+    ...current,
+    assets: [...previous, ...added],
+    people: current.people.map((person) => {
+      if (person.id !== personId) return person;
+      if (mode === "more")
+        return {
+          ...person,
+          photoCount: total,
+          photoIds: [...person.photoIds, ...photoIds],
+        };
+      return {
+        ...person,
+        photoIds,
+        photoCount: total,
+        sceneLookCount: mode === "open" ? assets.filter(scene).length : total,
+      };
+    }),
+    pagination: {
+      ...current.pagination,
+      scenes: { ...current.pagination?.scenes, [personId]: { loaded, total } },
+    },
+    errors: [...current.errors, ...result.errors],
   };
 }
 
@@ -525,11 +645,33 @@ export type ReferenceLimits = {
   maxReferenceAudios?: number;
 };
 
+export function frameAsset(data: StudioStore, id?: string) {
+  if (!id) return;
+  return (
+    data.assets.find((asset) => asset.id === id) ??
+    data.materials.find((asset) => asset.id === id)
+  );
+}
+
 export function isReferenceAsset(asset: StudioAsset): boolean {
   return (
     asset.delivery !== "direct" &&
     (asset.allowedUses === undefined || asset.allowedUses.includes("reference"))
   );
+}
+
+// 后来的素材授权覆盖同 ID 的旧工作台快照。
+export function referenceAssetsById(
+  availableAssets: StudioAsset[],
+  materials: StudioAsset[],
+  wanted?: Set<string>,
+) {
+  const byId = new Map<string, StudioAsset>();
+  if (wanted?.size === 0) return byId;
+  for (const list of [availableAssets, materials])
+    for (const asset of list)
+      if (!wanted || wanted.has(asset.id)) byId.set(asset.id, asset);
+  return byId;
 }
 
 /**
@@ -542,15 +684,21 @@ export function validateReferences(
   referenceIds: string[],
   availableAssets: StudioAsset[],
   limits: ReferenceLimits = {},
+  materials: StudioAsset[] = [],
 ) {
-  const assetById = new Map(availableAssets.map((asset) => [asset.id, asset]));
+  const assetById = referenceAssetsById(
+    availableAssets,
+    materials,
+    new Set(referenceIds),
+  );
   const seen = new Set<string>();
   const assets: StudioAsset[] = [];
   const images: StudioAsset[] = [];
   const videos: StudioAsset[] = [];
   const audios: StudioAsset[] = [];
-  const overDurationMedia: StudioAsset[] = [];
-  const underDurationMedia: StudioAsset[] = [];
+  const invalidDurations = new Set<string>();
+  let overDurationCount = 0;
+  let underDurationCount = 0;
   let invalidCount = 0;
   let duplicateCount = 0;
 
@@ -572,9 +720,11 @@ export function validateReferences(
     // 视频/音频参考时长越界即视为问题素材；时长未知（undefined）放行。
     if (asset.kind !== "image" && asset.durationSeconds !== undefined) {
       if (asset.durationSeconds > MAX_REFERENCE_MEDIA_SECONDS) {
-        overDurationMedia.push(asset);
+        overDurationCount++;
+        invalidDurations.add(id);
       } else if (asset.durationSeconds < MIN_REFERENCE_MEDIA_SECONDS) {
-        underDurationMedia.push(asset);
+        underDurationCount++;
+        invalidDurations.add(id);
       }
     }
   }
@@ -620,12 +770,10 @@ export function validateReferences(
     issues.push(
       `当前最多选择 ${audioLimit} 个参考音频，旧草稿已超出 ${audioOverCount} 个。`,
     );
-  const overDurationCount = overDurationMedia.length;
   if (overDurationCount > 0)
     issues.push(
       `参考视频/音频时长不能超过 ${MAX_REFERENCE_MEDIA_SECONDS} 秒，旧草稿中有 ${overDurationCount} 项超时素材。`,
     );
-  const underDurationCount = underDurationMedia.length;
   if (underDurationCount > 0)
     issues.push(
       `参考视频/音频时长不能短于 ${MIN_REFERENCE_MEDIA_SECONDS} 秒，旧草稿中有 ${underDurationCount} 项过短素材。`,
@@ -645,41 +793,20 @@ export function validateReferences(
   }
 
   // 整理：按选择顺序保留，每类裁剪到各自上限；时长越界素材一并移除。
-  const overDurationIds = new Set(
-    [...overDurationMedia, ...underDurationMedia].map((asset) => asset.id),
-  );
-  let keptImages = 0;
-  let keptVideos = 0;
-  let keptAudios = 0;
-  let videoSeconds = 0;
-  let audioSeconds = 0;
+  const kept = { image: 0, video: 0, audio: 0 };
+  const max = { image: imageLimit, video: videoLimit, audio: audioLimit };
+  const seconds = { video: 0, audio: 0 };
   const repairIds: string[] = [];
-  for (const asset of assets) {
+  for (const { id, kind, durationSeconds } of assets) {
     if (repairIds.length >= MAX_REFERENCE_FILES) break;
-    if (overDurationIds.has(asset.id)) continue;
-    if (asset.kind === "image") {
-      if (keptImages < imageLimit) {
-        keptImages += 1;
-        repairIds.push(asset.id);
-      }
-    } else if (asset.kind === "video") {
-      const seconds = asset.durationSeconds ?? 0;
-      if (
-        keptVideos < videoLimit &&
-        videoSeconds + seconds <= MAX_REFERENCE_MEDIA_SECONDS
-      ) {
-        keptVideos += 1;
-        videoSeconds += seconds;
-        repairIds.push(asset.id);
-      }
-    } else if (
-      keptAudios < audioLimit &&
-      audioSeconds + (asset.durationSeconds ?? 0) <= MAX_REFERENCE_MEDIA_SECONDS
-    ) {
-      keptAudios += 1;
-      audioSeconds += asset.durationSeconds ?? 0;
-      repairIds.push(asset.id);
+    if (invalidDurations.has(id) || !(kept[kind] < max[kind])) continue;
+    if (kind !== "image") {
+      const total = seconds[kind] + (durationSeconds ?? 0);
+      if (!(total <= MAX_REFERENCE_MEDIA_SECONDS)) continue;
+      seconds[kind] = total;
     }
+    kept[kind]++;
+    repairIds.push(id);
   }
 
   return {
@@ -707,14 +834,62 @@ export function validateReferences(
   };
 }
 
-/** 文图生页签有首帧即 I2V（可选尾帧），无首帧为 T2V；参考生页签为 R2V。 */
-export function resolveVideoMode(
-  page: StudioPage,
-  hasFirstFrame = false,
-  hasLastFrame = false,
-): "t2v" | "i2v" | "l2v" | "r2v" {
-  if (page === "reference") return "r2v";
-  return hasFirstFrame ? "i2v" : hasLastFrame ? "l2v" : "t2v";
+export function referenceSelectionIssue(
+  selection: ReturnType<typeof validateReferences>,
+  asset: StudioAsset,
+) {
+  if (selection.issues.length) return "请先整理旧草稿中的无效参考素材。";
+  if (selection.referenceIds.includes(asset.id))
+    return "该参考素材已选择，请勿重复添加。";
+  const { kind, durationSeconds } = asset;
+  if (
+    kind !== "image" &&
+    durationSeconds !== undefined &&
+    (durationSeconds > MAX_REFERENCE_MEDIA_SECONDS ||
+      durationSeconds < MIN_REFERENCE_MEDIA_SECONDS)
+  ) {
+    const media = kind === "video" ? "视频" : "音频";
+    return `参考${media}须为 ${MIN_REFERENCE_MEDIA_SECONDS}–${MAX_REFERENCE_MEDIA_SECONDS} 秒，请裁剪后再选取。`;
+  }
+  const limit = selection[`${kind}Limit`];
+  if (selection[`${kind}Count`] >= limit) {
+    const unit = {
+      image: "张参考图",
+      video: "个参考视频",
+      audio: "个参考音频",
+    };
+    return `当前最多选择 ${limit} ${unit[kind]}。`;
+  }
+}
+
+// 编辑器区分首尾帧，生成接口将首尾帧都作为图生视频提交。
+const generationMode = {
+  Ref2VA: "r2v",
+  FL2VA: "i2v",
+  I2VA: "i2v",
+  L2VA: "l2v",
+  T2VA: "t2v",
+} as const;
+
+export function videoIntent(page: StudioPage, draft: StudioDraft) {
+  const { firstFrameId, tailFrameId, ratio } = draft;
+  const reference = page === "reference";
+  const promptMode = reference
+    ? "Ref2VA"
+    : firstFrameId
+      ? tailFrameId
+        ? "FL2VA"
+        : "I2VA"
+      : tailFrameId
+        ? "L2VA"
+        : "T2VA";
+  const mode = generationMode[promptMode];
+  return {
+    mode,
+    promptMode,
+    prompt: reference ? (draft.referencePrompt ?? "") : draft.prompt,
+    ratio: resolveSubmittedRatio(mode, ratio),
+  } as const;
 }
 
 /**

@@ -178,13 +178,10 @@ from app.security_rate_limit import (
     activation_ip_limit,
     activation_reset_device_limit,
     activation_reset_ip_limit,
-    apply_anti_enumeration_delay,
+    audit_code_rejection,
     client_ip_from_request,
     consume_rate_limit,
-    failure_alert_active,
-    failure_alert_threshold,
     rate_limit_window_seconds,
-    record_auth_failure,
 )
 
 logger = logging.getLogger(__name__)
@@ -746,41 +743,6 @@ def _is_unified_pairing_rejection(exc: HTTPException) -> bool:
     )
 
 
-def _audit_pairing_rejection(*, code_identifier: str, request_id: str) -> None:
-    """Audit one unified enroll rejection and burn the constant delay.
-
-    Same contract as the activation lane's ``_audit_code_rejection`` (T15 /
-    ACT-08): the failure event lands in its own autocommit transaction so a
-    rolled-back enroll never refunds the audit trail, recording is
-    best-effort, and the constant delay runs even when the audit write
-    fails — the timing profile must not depend on database health.
-    """
-    try:
-        window = rate_limit_window_seconds()
-        with pg_transaction() as conn:
-            record_auth_failure(
-                conn,
-                dimension=DIMENSION_ACTIVATE_CODE,
-                identifier=code_identifier,
-                request_id=request_id,
-            )
-            if failure_alert_active(
-                conn,
-                dimension=DIMENSION_ACTIVATE_CODE,
-                window_seconds=window,
-                threshold=failure_alert_threshold(),
-            ):
-                logger.error(
-                    "security alert: pairing code-side failures crossed the "
-                    "alert threshold (window=%ss threshold=%s)",
-                    window,
-                    failure_alert_threshold(),
-                )
-    except Exception:
-        logger.warning("security failure audit unavailable", exc_info=True)
-    apply_anti_enumeration_delay()
-
-
 def _replay_enroll_response(
     record: EnvelopeRecord,
     *,
@@ -1086,7 +1048,9 @@ def enroll_second_device(body: DeviceEnrollRequest, request: Request) -> Respons
         raise blocked
 
     if canonical_code is None:
-        _audit_pairing_rejection(
+        audit_code_rejection(
+            logger=logger,
+            channel="pairing",
             code_identifier="malformed",
             request_id=request_id,
         )
@@ -1378,7 +1342,9 @@ def enroll_second_device(body: DeviceEnrollRequest, request: Request) -> Respons
         # The unified code-side rejection is audited and pays the constant
         # anti-enumeration delay on its way out (the T15 pattern).
         if _is_unified_pairing_rejection(exc):
-            _audit_pairing_rejection(
+            audit_code_rejection(
+                logger=logger,
+                channel="pairing",
                 code_identifier=code_digests[0],
                 request_id=request_id,
             )

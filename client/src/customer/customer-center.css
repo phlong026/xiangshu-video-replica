@@ -11,8 +11,9 @@
   padding: 0;
 }
 .uc-center {
-  --uc-gold: #e8b441;
+  --uc-gold: var(--brand-accent, #e8b441);
   --uc-muted: #a2a5ad;
+  --uc-gutter: max(clamp(16px, 3vw, 32px), calc((100% - 1440px) / 2));
   color: #eef0f4;
   background: #090a0b;
   min-height: 100vh;
@@ -72,8 +73,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 24px;
-  min-height: 82px;
-  padding: 14px 4%;
+  min-height: 68px;
+  padding: 10px var(--uc-gutter);
+  background: #101113;
   border-bottom: 1px solid #28292b;
 }
 .uc-brand,
@@ -84,28 +86,29 @@
   gap: 18px;
 }
 .uc-brandbar nav {
-  gap: 22px;
+  gap: 12px;
 }
 .uc-brandbar nav > button:first-child {
   color: var(--uc-gold);
 }
 .uc-content {
-  max-width: 1560px;
-  margin: auto;
-  padding: 32px 4% 64px;
+  padding: 24px var(--uc-gutter) 48px;
 }
 .uc-title {
-  margin-bottom: 24px;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-bottom: 18px;
 }
 .uc-title h1 {
   font-size: var(--font-title);
-  margin-bottom: 6px;
 }
 .uc-card {
   border: 1px solid #333335;
   border-radius: 12px;
   background: #131416;
-  padding: 24px;
+  padding: 22px;
   min-width: 0;
 }
 .uc-card > header {
@@ -119,7 +122,7 @@
 .uc-card > p {
   margin-top: 8px;
 }
-.uc-card h2 small {
+.uc-card :where(h2) small {
   color: var(--uc-muted);
   font-size: var(--font-caption);
   margin-left: 10px;
@@ -127,19 +130,24 @@
 }
 .uc-identity {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 30px;
+  grid-template-columns: minmax(0, 1fr) minmax(295px, 30%);
+  gap: 24px;
   align-items: center;
-  padding: 30px;
   border-color: #51432a;
+  background: linear-gradient(110deg, #171719, #1c1914);
 }
 .uc-person {
   display: flex;
-  align-items: center;
-  gap: 22px;
+  align-items: flex-start;
+  gap: 16px;
   min-width: 0;
 }
 .uc-person > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  flex: 1;
   min-width: 0;
 }
 .uc-avatar {
@@ -147,8 +155,8 @@
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 76px;
-  height: 76px;
+  width: 52px;
+  height: 52px;
   border-radius: 50%;
   background: #3b301b;
   color: #f1c35b;
@@ -164,8 +172,8 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 16px;
-  font-size: var(--font-title);
+  gap: 10px;
+  font-size: var(--font-section);
   overflow-wrap: anywhere;
 }
 .uc-person h2 button {
@@ -173,16 +181,19 @@
   color: var(--uc-muted);
 }
 .uc-person dl {
-  margin: 12px 0 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+  width: 100%;
   font-size: var(--font-caption);
 }
 .uc-person dl > div {
-  display: flex;
-  gap: 12px;
-  margin: 7px 0;
+  display: grid;
+  align-content: start;
+  gap: 5px;
 }
 .uc-person dt {
-  min-width: 50px;
   color: var(--uc-muted);
 }
 .uc-person dd {
@@ -199,12 +210,8 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-  margin: 8px 0 0;
   font-size: var(--font-caption);
   color: var(--uc-muted);
-}
-.uc-identity-badge .uc-tag {
-  margin-top: 0;
 }
 /* 额度读数按余额告警色分级：正常/不限保持安静，预警与用尽才抢注意力。 */
 .uc-quota-normal,
@@ -218,7 +225,7 @@
   color: #ef9595;
 }
 .uc-balance {
-  padding-left: 32px;
+  padding-left: 24px;
   border-left: 1px solid #393429;
 }
 .uc-balance h3 {
@@ -246,7 +253,7 @@
 .uc-balance p {
   font-size: var(--font-caption);
 }
-.uc-balance p > span {
+.uc-balance :where(p) > span {
   margin-left: 24px;
 }
 .uc-balance b {
@@ -269,22 +276,26 @@
   color: #efc666;
 }
 .uc-tabs {
-  display: flex;
-  gap: 32px;
-  border-bottom: 1px solid #333335;
-  margin: 24px 0;
-  overflow-x: auto;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin: 18px 0;
+  padding: 5px;
+  border: 1px solid #2d2e30;
+  border-radius: 10px;
+  background: #111214;
 }
 .uc-tabs button {
-  border-radius: 0;
+  border-radius: 6px;
+  padding: 12px 4px;
   white-space: nowrap;
-  padding: 16px 5px;
-  border-bottom: 2px solid transparent;
   color: var(--uc-muted);
 }
 .uc-tabs button[aria-selected="true"] {
   color: #edc262;
-  border-bottom-color: #edc262;
+  border-color: #69542a;
+  background: #2a2317;
 }
 .uc-table-scroll {
   overflow-x: auto;
@@ -322,7 +333,7 @@
   font-size: var(--font-caption);
   margin-top: 4px;
 }
-.uc-center td code {
+.uc-center :where(td) code {
   white-space: nowrap;
   color: #c4c5cd;
   font-size: var(--font-caption);
@@ -335,6 +346,9 @@
   padding: 0 5px;
   font-size: var(--font-caption);
   margin-top: 4px;
+}
+.uc-identity-badge .uc-tag {
+  margin-top: 0;
 }
 /* 子账号的身份徽章换冷色：和母账号的金色放在一起才分得清。写在 .uc-tag 之后
    ——同权重，靠顺序取胜。 */
@@ -439,8 +453,7 @@
 .uc-settings {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 22px;
-  align-items: start;
+  gap: 16px;
 }
 /* 资料与偏好都是轻卡；安全区（改密+危险动作+登录历史）内容最重，
    独占一整行，避免双列高度差把右下掏空。 */
@@ -450,12 +463,12 @@
 .uc-settings form {
   margin-top: 24px;
 }
-.uc-center label {
+.uc-center label:not(.sub-accounts-page label, .recharge-dialog label) {
   display: block;
   font-size: var(--font-label);
   margin: 18px 0 10px;
 }
-.uc-center input {
+.uc-center input:not([type="checkbox"], [type="radio"]) {
   background: #0c0d0f;
   color: #f2f2f4;
   border: 1px solid #55534a;
@@ -480,19 +493,15 @@
   margin-top: 24px;
 }
 @media (max-width: 1100px) {
-  .uc-tabs {
-    gap: 24px;
-  }
   /* 导航项整项换行，避免长账号名把按钮压成逐字竖排。 */
   .uc-brandbar {
     flex-wrap: wrap;
     gap: 12px;
   }
   .uc-brandbar nav {
-    width: 100%;
     flex-wrap: wrap;
-    justify-content: space-between;
-    gap: 8px;
+    justify-content: flex-end;
+    gap: 6px;
   }
   .uc-brandbar nav > button {
     flex-shrink: 0;
@@ -503,33 +512,86 @@
     overflow-wrap: anywhere;
   }
 }
+@media (max-width: 940px) {
+  .uc-brandbar nav {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .uc-tabs {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .uc-person dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
 @media (max-width: 760px) {
   .uc-brandbar {
-    padding: 16px 20px;
+    gap: 8px;
+  }
+  .uc-brandbar nav {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 4px 12px;
+  }
+  .uc-brandbar nav > button {
+    padding: 6px 2px;
+  }
+  .uc-brandbar nav > button:first-child {
+    justify-content: flex-start;
+  }
+  .uc-brandbar nav > button:last-child {
+    grid-column: 3;
+    justify-content: flex-end;
+  }
+  .uc-title {
+    gap: 4px 12px;
+    margin-bottom: 14px;
+  }
+  .uc-title p {
+    font-size: var(--font-caption);
   }
   .uc-top-name {
+    grid-column: span 2;
     gap: 7px;
     font-size: var(--font-caption);
   }
   .uc-content {
-    padding: 24px 16px 40px;
+    padding-block: 16px 40px;
   }
   .uc-card {
-    padding: 18px;
+    padding: 16px;
   }
   .uc-identity,
   .uc-settings {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
   }
   .uc-person {
-    gap: 14px;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 10px 12px;
+  }
+  .uc-person > div {
+    display: contents;
+  }
+  .uc-person dl,
+  .uc-identity-badge {
+    grid-column: 1 / -1;
+  }
+  .uc-person dl {
+    gap: 10px;
+  }
+  .uc-person dl > div {
+    gap: 2px;
   }
   .uc-person h2 {
     font-size: var(--font-section);
   }
   .uc-avatar {
-    width: 58px;
-    height: 58px;
+    width: 40px;
+    height: 40px;
     font-size: var(--font-title);
   }
   .uc-avatar-small {
@@ -540,21 +602,31 @@
   .uc-balance {
     border-left: 0;
     border-top: 1px solid #393429;
-    padding: 22px 0 0;
+    padding: 12px 0 0;
   }
   .uc-balance strong {
     font-size: var(--font-metric);
   }
   .uc-tabs {
-    gap: 20px;
+    gap: 3px;
+    margin: 14px 0;
+  }
+  .uc-tabs button {
+    font-size: var(--font-caption);
+    padding: 9px 2px;
   }
   .uc-card > header {
     align-items: flex-start;
     flex-wrap: wrap;
   }
-  .uc-card h2 small {
+  .uc-card :where(h2) small {
     display: block;
     margin: 7px 0 0;
+  }
+}
+@media (max-width: 360px) {
+  .uc-tabs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 .uc-record-filters {
@@ -567,24 +639,13 @@
 .uc-record-filters label {
   display: grid;
   gap: 8px;
+  margin: 0;
+  min-width: 0;
 }
 .uc-record-filters input,
 .uc-record-filters select {
   width: 100%;
   min-width: 0;
-}
-.uc-center .recharge-dialog__presets button {
-  display: grid;
-  gap: 5px;
-  padding: 16px 10px;
-  border: 1px solid #4a3b24;
-  border-radius: 11px;
-  color: #1c160d;
-  background: #dfaa43;
-}
-.uc-center .recharge-dialog__presets button strong,
-.uc-center .recharge-dialog__presets button span {
-  white-space: nowrap;
 }
 .uc-center .recharge-dialog__chooser form > button {
   min-height: 44px;
@@ -599,7 +660,7 @@
 .uc-devices {
   display: flex;
   flex-direction: column;
-  gap: 22px;
+  gap: 16px;
 }
 .uc-devices__slots-head {
   display: flex;
@@ -814,7 +875,7 @@
    每张卡自带状态、最近使用与「消费占比」条。 */
 .uc-token-list {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
   gap: 14px;
   margin: 16px 0 0;
   padding: 0;
@@ -824,13 +885,19 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 14px 16px;
-  border: 1px solid var(--line);
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid #303134;
   border-radius: 10px;
-  background: #131416;
+  background: #191a1d;
 }
 .uc-token--revoked {
   opacity: 0.72;
+}
+.uc-token .uc-row-actions {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid #303134;
 }
 .uc-token__head {
   display: flex;

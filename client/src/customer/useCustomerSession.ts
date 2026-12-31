@@ -17,6 +17,7 @@ import {
   customerRegister,
   customerSwitch,
 } from "../api";
+import { companyQuery } from "../branding";
 import type { AccountAccessInput } from "./AccountAccessPage";
 import {
   type CustomerScreen,
@@ -602,7 +603,11 @@ export function useCustomerSession(store: CustomerCredentialStore): {
         setError(null);
         setConflict(null);
         noteLease(response.session_lease_expires_at);
-        window.history.replaceState(null, "", "/#studio/workbench");
+        window.history.replaceState(
+          null,
+          "",
+          `/${companyQuery()}#studio/workbench`,
+        );
         dispatch({ type: "password-login-succeeded" });
       } catch (cause) {
         if (
@@ -763,6 +768,8 @@ export function useCustomerSession(store: CustomerCredentialStore): {
       const token = sessionTokenRef.current;
       sessionTokenRef.current = null;
       sessionGenerationRef.current = logoutGeneration;
+      // 等待服务端释放时先卸载私有界面与品牌，防止离线退出仍可浏览旧账号。
+      setUser(null);
       setError(null);
       setConflict(null);
       // No live session token means there is nothing for the server to release;
@@ -966,8 +973,12 @@ function tauriCustomerCredentialStore(): CustomerCredentialStore {
       return invoke<string>("customer_device_instance_id");
     },
     devicePlatform() {
-      // The customer desktop build ships Windows-only (DESK-03 NSIS x64).
-      return "windows";
+      // 只有桌面凭据适配器上报操作系统，普通浏览器始终走网页会话。
+      const platform = `${navigator.platform} ${navigator.userAgent}`;
+      if (/Macintosh|MacIntel|Mac OS|macOS/i.test(platform)) return "macos";
+      if (/Windows|Win32|Win64/i.test(platform)) return "windows";
+      if (/Linux/i.test(platform)) return "linux";
+      return "desktop";
     },
     async loadRememberedLogin() {
       const stored = await invoke<StoredCustomerCredentials | null>(

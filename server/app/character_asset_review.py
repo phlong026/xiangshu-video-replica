@@ -103,7 +103,9 @@ def review_character_asset(
     review_id = str(uuid4())
     try:
         asset = read_character_asset_row(conn, character_asset_id)
-        version = read_version_row(conn, str(asset["character_version_id"]))
+        # 锁住版本行再判断可改性：否则读到 REVIEWING 后、写入前，另一事务可能
+        # 已把版本发布，留下“版本已发布、视图已驳回”的矛盾终态。
+        version = read_version_row(conn, str(asset["character_version_id"]), for_update=True)
         require_version_review_mutable(version)
         conn.execute(
             """
@@ -232,7 +234,7 @@ def publish_character_version(
         snapshot = publication_snapshot(prepared, version=version, published_at=published_at)
         snapshot_json = encode_json(snapshot)
         publication_hash = hashlib.sha256(snapshot_json.encode()).hexdigest()
-        latest_version = read_version_row(conn, version_id)
+        latest_version = read_version_row(conn, version_id, for_update=True)
         if str(latest_version["status"]) == "PUBLISHED":
             require_published_selection_matches(
                 conn,
@@ -243,7 +245,10 @@ def publish_character_version(
         require_no_active_character_tasks(conn, version_id)
         require_version_publishable(latest_version)
         latest_persona = read_persona_row(conn, str(latest_version["persona_id"]))
-        latest_identity = read_identity_row(conn, str(latest_persona["identity_id"]))
+        # 与版本行一起锁住身份行：撤销授权要和发布串行，不能在复制对象期间插入。
+        latest_identity = read_identity_row(
+            conn, str(latest_persona["identity_id"]), for_update=True
+        )
         require_identity_active(latest_identity)
         if effective_owner_user_id(latest_identity, fallback=actor.id) != owner_user_id:
             raise character_error(

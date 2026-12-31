@@ -854,6 +854,52 @@ def test_browser_probe_claim_waits_for_schedule_then_reschedules_on_success(
     assert row[2] > datetime.now(UTC) + timedelta(hours=23)
 
 
+def test_browser_probe_claim_skips_platforms_without_probe_adapter(
+    client: TestClient, pg: psycopg.Connection, lane_env: str
+) -> None:
+    """小红书仅支持扫码绑定、未接入探活：claim 不领取，attempt/租约不被消耗。"""
+    _seed_connected_browser_account(client, platform="xiaohongshu", cookie_value="xhs-cookie")
+    pg.execute(
+        "UPDATE publish_browser_accounts SET next_probe_at = clock_timestamp() - interval '1 hour'"
+    )
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        assert claim_browser_probe_work(conn, worker_id="w-skip") is None
+        assert claim_browser_probe_work(conn, worker_id="w-skip-2") is None
+    row = pg.execute(
+        "SELECT status, probe_attempt_count, probe_lease_owner FROM publish_browser_accounts"
+    ).fetchone()
+    assert row[0] == "connected"
+    assert row[1] == 0
+    assert row[2] is None
+
+
+def test_run_publish_round_ignores_due_xiaohongshu_account(
+    client: TestClient, pg: psycopg.Connection, lane_env: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_connected_browser_account(client, platform="xiaohongshu", cookie_value="xhs-cookie")
+    pg.execute(
+        "UPDATE publish_browser_accounts SET next_probe_at = clock_timestamp() - interval '1 hour'"
+    )
+    from app import publish_worker
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("xiaohongshu must not enter credential-based probe")
+
+    monkeypatch.setattr(publish_worker, "_perform_browser_probe", forbidden)
+    key = Fernet(os.environ[SETTINGS_KEY_ENV].encode())
+
+    @contextmanager
+    def open_txn() -> Iterator[BusinessConnection]:
+        with pg_transaction() as raw:
+            yield BusinessConnection.postgres(raw)
+
+    processed = publish_worker.run_publish_round(open_txn, worker_id="w-xhs", fernet=key)
+    assert processed == 0
+    row = pg.execute("SELECT status, probe_attempt_count FROM publish_browser_accounts").fetchone()
+    assert row[0] == "connected" and row[1] == 0
+
+
 def test_browser_probe_failure_marks_invalid_and_fences_stale_finalize(
     client: TestClient, pg: psycopg.Connection, lane_env: str
 ) -> None:

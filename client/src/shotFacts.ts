@@ -1,4 +1,4 @@
-import type { ShotCard, ShotMotion } from "./api";
+import type { ShotCard, ShotConsistencyIssue, ShotMotion } from "./api";
 
 export type ShotSubject = {
   subject_id: string;
@@ -211,6 +211,134 @@ export function invalidateShotEvidence(
         : evidence,
     ),
   };
+}
+
+const DIRECTIONAL_DIRECTIONS = new Set<ShotMotion["subject_direction"]>([
+  "toward_camera",
+  "away_from_camera",
+  "left",
+  "right",
+  "lateral",
+]);
+
+/** 服务端 FACTS_DIRECTION_CONFLICT 的本地镜像，用于判断问题在修正后是否已消失。 */
+function actionHasDirectionConflict(action: ShotSubjectAction): boolean {
+  return (
+    (action.translation === "STATIONARY" &&
+      DIRECTIONAL_DIRECTIONS.has(action.direction)) ||
+    (action.translation === "MOVING" &&
+      (action.direction === "none" || action.direction === "in_place"))
+  );
+}
+
+export function hasFactsDirectionConflict(facts: ShotFacts): boolean {
+  return facts.actions.some(actionHasDirectionConflict);
+}
+
+function inferMovingDirection(
+  action: ShotSubjectAction,
+): ShotSubjectAction["direction"] {
+  const text = [action.description ?? "", action.path, action.hand_detail].join(
+    " ",
+  );
+  if (/背离镜头|背对镜头|背向镜头|走远|远离镜头|向后走|向后移动/.test(text))
+    return "away_from_camera";
+  if (/向镜头|朝镜头|迎面|走近镜头|向前走|向前移动/.test(text))
+    return "toward_camera";
+  if (/向左|往左|左前方|左移|向画面左/.test(text)) return "left";
+  if (/向右|往右|右前方|右移|向画面右/.test(text)) return "right";
+  if (/横穿|横向|穿过画面|横移/.test(text)) return "lateral";
+  return "unknown";
+}
+
+/**
+ * 位移方向矛盾可以确定修正：保留更可靠的位移/步态/转身观察，只把方向归一。
+ * 无空间位移时只能是 none / in_place；有空间位移时不能是 none / in_place，
+ * 优先从观察文字推断方向，推断不出记为 unknown，避免再把已确认的事实拦在保存门外。
+ */
+export function repairFactsDirectionConflicts(facts: ShotFacts): {
+  facts: ShotFacts;
+  changed: boolean;
+} {
+  const changedFields: string[] = [];
+  const actions = facts.actions.map((action) => {
+    if (!actionHasDirectionConflict(action)) return action;
+    const direction: ShotSubjectAction["direction"] =
+      action.translation === "STATIONARY"
+        ? action.gait === "WALKING" ||
+          action.gait === "RUNNING" ||
+          action.turning === "TURNING"
+          ? "in_place"
+          : "none"
+        : inferMovingDirection(action);
+    changedFields.push(`actions.${action.subject_id}.direction`);
+    return { ...action, direction };
+  });
+  if (changedFields.length === 0) return { facts, changed: false };
+  return {
+    facts: invalidateShotEvidence({ ...facts, actions }, changedFields),
+    changed: true,
+  };
+}
+
+export const AUTO_FIXABLE_SHOT_ISSUE_CODES: ReadonlySet<string> = new Set([
+  "FACTS_DIRECTION_CONFLICT",
+]);
+
+function issueTargetIndexes(
+  shots: ShotCard[],
+  issue: ShotConsistencyIssue,
+): number[] {
+  const allWithFacts = shots.flatMap((shot, index) =>
+    readShotFacts(shot.facts) ? [index] : [],
+  );
+  const shotId = issue.shot_id?.trim();
+  if (!shotId) return allWithFacts;
+  const matched = shots.flatMap((shot, index) =>
+    shot.shot_id?.trim() === shotId ? [index] : [],
+  );
+  // 编号对不上时保守地按全部带事实的分镜处理：方向矛盾本身没有歧义。
+  return matched.length ? matched : allWithFacts;
+}
+
+/** 按当前编辑后的分镜过滤已消除的可自动修正问题，其余问题原样保留。 */
+export function pendingShotConsistencyIssues(
+  shots: ShotCard[],
+  issues: ShotConsistencyIssue[],
+): ShotConsistencyIssue[] {
+  return issues.filter((issue) => {
+    if (!AUTO_FIXABLE_SHOT_ISSUE_CODES.has(issue.code)) return true;
+    const indexes = issueTargetIndexes(shots, issue);
+    // 分镜尚未读回时不能把服务端问题当成已消除，否则会提前放开首帧生成。
+    if (indexes.length === 0) return true;
+    return indexes.some((index) => {
+      const facts = readShotFacts(shots[index]?.facts);
+      return facts ? hasFactsDirectionConflict(facts) : true;
+    });
+  });
+}
+
+/** 对分镜表里的可自动修正冲突做一次性修复（目前仅位移方向矛盾）。 */
+export function repairShotConsistencyConflicts(
+  shots: ShotCard[],
+  issues: ShotConsistencyIssue[],
+): { shots: ShotCard[]; repaired: number } {
+  const targets = new Set<number>();
+  for (const issue of issues) {
+    if (!AUTO_FIXABLE_SHOT_ISSUE_CODES.has(issue.code)) continue;
+    for (const index of issueTargetIndexes(shots, issue)) targets.add(index);
+  }
+  let repaired = 0;
+  const next = shots.map((shot, index) => {
+    if (!targets.has(index)) return shot;
+    const facts = readShotFacts(shot.facts);
+    if (!facts) return shot;
+    const result = repairFactsDirectionConflicts(facts);
+    if (!result.changed) return shot;
+    repaired += 1;
+    return { ...shot, facts: result.facts };
+  });
+  return { shots: next, repaired };
 }
 
 export function formatSubjectAction(action: ShotSubjectAction): string {

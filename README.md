@@ -8,7 +8,7 @@ AI 短视频复刻生产工作台：参考视频上传 → AI 拆解分镜 → �
 
 ## 核心能力
 
-- **一键复刻**支持 4–30 秒爆款或已上传视频。选定人物后确认拆解、3 张首帧和成片的最高总价，后台自动选取通过质检的首帧并生成 1 条视频。[操作教程](docs/user/一键复刻使用教程.md)
+- **一键复刻**支持 4–30 秒爆款或已上传视频。选择人物已发布的场景形象，确认拆解、3 张首帧和成片的最高总价。首帧生成和质检使用同一张场景正面全身图，成片沿用该场景下确认的首帧。[操作教程](docs/user/一键复刻使用教程.md)
 
 - **激活码体系**：批次/发放/暂停/作废/归档管理，CSPRNG 生成 + HMAC key version，掩码展示与受控明文揭示审计，
   私有对象存储密文导出，防枚举与多实例共享限流，AEAD 幂等恢复。
@@ -18,9 +18,10 @@ AI 短视频复刻生产工作台：参考视频上传 → AI 拆解分镜 → �
 - **用户公平队列**：按用户轮转、每用户默认并发 1，Worker 崩溃恢复与 Provider 提交不确定的人工核验。
 - **管理端**：独立构建的管理控制台，per-operator 账号密码 + CSRF，职责分离（管理员不可给自己调账/改价），
   auditor 只读合规审计。
-- **培训素材库**使用管理端已有的私有对象存储配置，单文件最大 2 GiB，客户可以预览或下载已上架的素材。[配置、接口与上线验收](docs/development/training-materials.md)
+- **培训素材库**改为管理端录入外部跳转网址与多级文件夹，客户只读浏览并点击卡片在软件端打开网址（不再上传文件）。[接口与上线说明](docs/development/training-materials.md)
 - **生产运维**：`/health` `/live` `/ready` 探针，结构化请求日志与 request id，集群异常探针，
-  PG16 物理备份 + PITR 恢复演练脚本，滚动发布与失败回滚。
+  PG16 物理备份 + PITR 恢复演练脚本，停写迁移与分阶段回退。
+- **桌面自动更新**沿用签名校验、系统代理和 TLS。Windows 只发布签名 EXE，关闭更新插件的 ZIP 解包。macOS 保留默认解包功能，继续安装签名的 .app.tar.gz。调整发布格式时同步验证两端更新插件。
 - **桌面端本地缓存**：源站素材由客户端直取并本地缓存（多线程分段下载、视频号本地解密），
   播放与文案提取都在本地文件上进行——音频抽取在客户端完成后再上传转写，平台不需要留存原片。
 
@@ -86,9 +87,24 @@ uv sync --project server --locked
 - 视频拆解模型可在「模型服务」设置中配置：`analysis_model` 留空使用服务端默认主模型；
   `analysis_model_fallbacks` 留空使用内置备选，填写一个模型名可替换内置备选，填写 `disabled` 可关闭自动切换。
   为控制一次任务的耗时和费用，最多允许一个备选模型；超量配置会被拒绝。
-  仅当主模型返回 HTTP 429 或明确报告模型不可用的 HTTP 400/404 时切换，网络超时及其他错误保留原失败结果。
+  视频拆解任务在主模型返回 HTTP 429、5xx、明确报告模型不可用的 HTTP 400/404，或请求超时时切换备选模型
+  （5xx 先在同一模型上重试两次；连接失败等其他错误保留原失败结果）。长视频的提示词与分镜车道按同一规则处理，
+  但单次调用超时长达 900 秒，超时后剩余预算不够备选模型再发一次，实际只在 5xx 时切换。
+  文案等文本类调用仍只在 429 或模型不可用时切换。
+
+人物库上传一张清晰、光线均匀的单人原照即可生成五视图。「标准图像」为默认绘图模型，也可选择「高清图像」。重新生成和场景造型都使用该人物的授权原照。云端出图后会对照原照检查人物长相、肤质和视角，通过后发布。未通过时可查看原因，再决定是否重新生成。
+
+五视图异步接口接受可选的 `model`，取值为 `gpt-image-2`（默认）或 `nano-banana-pro-2k`。全局与项目内创建使用 multipart 表单字段，重新生成使用查询参数，场景造型使用 JSON 字段。切换模型属于新一次生成，需使用新的 `idempotency_key`。恢复同一次提交时沿用原模型和原键。
+
+重新生成默认沿用当前发布版本所用的绘图模式。本次更新起发布的版本会冻结生成时的原照，之后补传新照不会改变这些版本重做时使用的参考图；更早的版本没有冻结记录，仍取人物当前原照。新发布的快捷人物除五类单图外，另提供合成图右下的「左 45° 近景」单图；此前发布的版本仍按五类校验，不需要补齐。
+
+授权到期、撤销或人物归档后，排队中的重新生成和场景造型会在付费出图前停止并释放预留积分；若在出图返回后才发现失效，则停止发布。项目已选用人物或场景造型但尚未确认参考图时，删除会被拦下并提示项目名。
 
 ## 验证与门禁
+
+安装前后端依赖后，在仓库根目录执行 `npm run check:api`，离线比对 FastAPI 契约与
+`client/src/generated/api.ts`。契约变更时运行 `npm run generate:api` 更新类型。
+两个命令均直接调用 `app.openapi()`，无需启动服务或连接数据库。
 
 开发期每轮迭代只跑受影响专项（秒级）：
 
@@ -101,7 +117,7 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy app
 收尾提交前跑一次全仓门禁（等价于 CI 的 Linux 质量门）：
 
 ```bash
-npm run check:static            # secret 扫描 → 前端 Biome/tsc/vitest → e2e lint → Tauri cargo → Ruff/mypy
+npm run check:static            # secret 扫描 → API 契约 → 前端 Biome/tsc/vitest → e2e lint → Tauri cargo → Ruff/mypy
 npm run check:sharded           # 四分片并行 pytest，每片一个独立 PG 容器
 # 等价顺序回退：scripts/pg-fixture.sh start && npm run check && scripts/pg-fixture.sh stop
 ```
@@ -121,8 +137,13 @@ npm run test:customer-e2e      # 客户浏览器 E2E（激活 / 设备配对 / �
 
 - 发布前必须运行 `scripts/customer_release_preflight.py` 并得到 `T45_PREFLIGHT_OK`。
 - 部署模板见 [`deploy/`](deploy/)（nginx / systemd / PG PITR 脚本 / 环境变量样例），
-  `deploy/customer-git-rollout.sh` 从明确的 40 位提交拉取代码、本机构建前端并滚动更新 API 与 Worker，
-  失败自动恢复旧镜像与静态站点。
+  按[客户部署手册](deploy/customer/README.md)用 `deploy/customer-git-rollout.sh --commit <40 位 SHA> --maintenance`
+  停写切换 API 与全部 Worker。迁移前后人工核对账务与数据库版本。失败时保持停写，按写入阶段选择恢复路径。
+- 退款受理和执行都要求资金写权限。旧账缺少唯一归属时保留原账，先按订单、支付回执和操作时授权复核，不批量扣款或退款。
+- 停写后先运行 [迁移前核对](deploy/postgres/admin-billing-preflight.sql)，迁移后重跑并追加[来源核对](deploy/postgres/admin-billing-postflight.sql)。
+  `pending_rewrite_unresolved` 等未核实项须按原始凭证逐笔确认。两份 SQL 仅读取汇总计数，不能替代支付侧对账。
+- 服务端用 OpenCV 解码已校验的 PNG 并编码支付二维码，视频号图文素材从文件头读取尺寸。
+  桌面构建通过 `node scripts/release/check-desktop-deps.mjs` 按目标平台检查实际依赖树，重新引入 ZIP 等已排除依赖前须单独评审。
 - 桌面安装包由 `.github/workflows/desktop-build.yml` 构建（Windows 未签名，macOS 为 ad-hoc 签名且未公证）。
 
 ## 工程红线

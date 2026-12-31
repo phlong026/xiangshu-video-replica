@@ -7,6 +7,7 @@ import {
 } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
+import { measureStudio } from "../test/measureStudio";
 import { createDraft, patchStudioDraft } from "./state";
 import type { StudioDraft } from "./types";
 
@@ -33,9 +34,11 @@ import { ReplicaNarration } from "./ReplicaPreparation";
 
 function Harness({
   initial,
+  accountId = "u1",
   referenceAssetId = "a1",
 }: {
   initial?: Partial<StudioDraft>;
+  accountId?: string;
   /** 项目当前的复刻参考视频；null 表示这是提取文案项目（只有音轨来源）。 */
   referenceAssetId?: string | null;
 } = {}) {
@@ -49,23 +52,14 @@ function Harness({
   });
   mocks.useStudio.mockReturnValue({
     state: { draft },
-    data: {
-      projects: [
-        {
-          id: draft.projectId,
-          name: "复刻项目",
-          reference_asset_id: referenceAssetId,
-        },
-      ],
-    },
-    user: { id: "u1", role: "customer" },
+    user: { id: accountId, role: "customer" },
     review: false,
     patchDraft: (patch: Partial<StudioDraft>) =>
       setDraft((old) => patchStudioDraft(old, patch) as typeof draft),
   });
   return (
     <>
-      <ReplicaNarration />
+      <ReplicaNarration referenceAssetId={referenceAssetId ?? undefined} />
       <button
         type="button"
         onClick={() =>
@@ -120,6 +114,108 @@ it("文案为空时确认按钮提示「确认无口播」", () => {
   });
   expect(screen.getByRole("button", { name: /^确认$/ })).toBeEnabled();
 });
+it("改写基准：复刻提交沿用原文空格，等待一次并清理本页记录", async () => {
+  const otherPage = "studio:pending-copy:u1";
+  sessionStorage.setItem(otherPage, "其他页面的恢复记录");
+  mocks.rewrite.mockResolvedValue({ id: "rw1", status: "SUCCEEDED" });
+  mocks.wait.mockResolvedValue({
+    id: "rw1",
+    status: "SUCCEEDED",
+    result: { rewritten_text: "  AI 新稿  " },
+  });
+  render(<Harness />);
+  const button = screen.getByRole("button", { name: "AI 改写" });
+  const editor = screen.getByLabelText("口播文案");
+  await measureStudio(
+    "replica",
+    async () => {
+      await act(async () => fireEvent.click(button));
+      expect(editor).toHaveValue("  AI 新稿  ");
+      expect(button).toBeEnabled();
+      expect(
+        sessionStorage.getItem("studio:pending-replica-rewrite:u1"),
+      ).toBeNull();
+    },
+    () => ({
+      requests: mocks.rewrite.mock.calls.length,
+      waits: mocks.wait.mock.calls.length,
+      latest: mocks.latest.mock.calls.length,
+      byId: mocks.task.mock.calls.length,
+    }),
+  );
+  expect(mocks.latest).toHaveBeenCalledOnce();
+  expect(mocks.wait).toHaveBeenCalledTimes(mocks.rewrite.mock.calls.length);
+  expect(sessionStorage.getItem(otherPage)).toBe("其他页面的恢复记录");
+});
+
+it("复刻等待期间正文 A→B→A 仍禁止旧回执覆盖", async () => {
+  let finish!: (value: unknown) => void;
+  mocks.wait.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  render(<Harness />);
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "AI 改写" })),
+  );
+  const editor = screen.getByLabelText("口播文案");
+  fireEvent.change(editor, { target: { value: "人工编辑" } });
+  fireEvent.change(editor, { target: { value: "当前口播" } });
+  await act(async () =>
+    finish({
+      id: "rw1",
+      status: "SUCCEEDED",
+      result: { rewritten_text: "过期结果" },
+    }),
+  );
+  expect(editor).toHaveValue("当前口播");
+  expect(screen.getByText(/迟到的改写结果未覆盖/)).toBeVisible();
+  expect(
+    sessionStorage.getItem("studio:pending-replica-rewrite:u1"),
+  ).toBeNull();
+});
+
+it("会话存储不可写时，用内存键重试，明确失败后换键", async () => {
+  const storage = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(() => {
+      throw new Error("会话存储不可写");
+    });
+  try {
+    mocks.rewrite
+      .mockRejectedValueOnce({ retryable: true })
+      .mockRejectedValueOnce({ status: 422 });
+    render(<Harness />);
+    const button = screen.getByRole("button", { name: "AI 改写" });
+    for (let i = 0; i < 3; i++) await act(async () => fireEvent.click(button));
+    const [first, retry, next] = mocks.rewrite.mock.calls;
+    expect(retry[4]).toBe(first[4]);
+    expect(next[4]).not.toBe(first[4]);
+    expect(mocks.wait).toHaveBeenCalledOnce();
+  } finally {
+    storage.mockRestore();
+  }
+});
+
+it.each([402, 422])(
+  "复刻提交明确失败 %i 时清除恢复记录，再次提交使用新键",
+  async (status) => {
+    mocks.rewrite.mockRejectedValueOnce({ status, message: "未受理" });
+    render(<Harness />);
+    const button = screen.getByRole("button", { name: "AI 改写" });
+    await act(async () => fireEvent.click(button));
+    expect(
+      sessionStorage.getItem("studio:pending-replica-rewrite:u1"),
+    ).toBeNull();
+    await act(async () => fireEvent.click(button));
+    expect(mocks.rewrite.mock.calls[1][4]).not.toBe(
+      mocks.rewrite.mock.calls[0][4],
+    );
+    expect(mocks.wait).toHaveBeenCalledOnce();
+  },
+);
+
 it("AI 改写覆盖唯一文案框并支持撤销", async () => {
   render(<Harness />);
   // ⑦ 口播文案框改为内容自适应高度，起始 3 行（原固定 10 行）。
@@ -198,16 +294,54 @@ it("重进页面恢复已完成的改写且不重复提交", async () => {
     source_asset_id: "a1",
     source_text: "当前口播",
     status: "SUCCEEDED",
-    result: { rewritten_text: "恢复的新口播" },
+    result: { rewritten_text: "  恢复的新口播  " },
   });
   render(<Harness />);
   await waitFor(() =>
     expect(screen.getByLabelText("口播文案")).toHaveValue("恢复的新口播"),
   );
   expect(mocks.rewrite).not.toHaveBeenCalled();
+  expect(mocks.wait).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "撤销上次改写" }));
   expect(screen.getByLabelText("口播文案")).toHaveValue("当前口播");
 });
+it.each([
+  ["FAILED", "FAILED", false],
+  ["SUBMISSION_UNCERTAIN", "SCRIPT_REWRITE_SUBMISSION_UNCERTAIN", true],
+] as const)(
+  "复刻恢复 %s 时按受理状态清理本账号记录",
+  async (status, error_code, keep) => {
+    const key = "studio:pending-replica-rewrite:u1";
+    const record = JSON.stringify({
+      resultText: "当前口播",
+      requestKey: "key-1",
+      startedAt: 1,
+      taskId: "rw9",
+    });
+    sessionStorage.setItem(key, record);
+    const other = render(<Harness accountId="u2" />);
+    await waitFor(() => expect(mocks.latest).toHaveBeenCalledOnce());
+    expect(mocks.task).not.toHaveBeenCalled();
+    other.unmount();
+    mocks.task.mockResolvedValue({
+      id: "rw9",
+      project_id: "p1",
+      identity_id: null,
+      source_asset_id: "a1",
+      source_text: "当前口播",
+      status,
+      error_code,
+      error_message: "暂时无法改写",
+      retryable: false,
+    });
+    render(<Harness />);
+    await screen.findByText("暂时无法改写");
+    expect(sessionStorage.getItem(key)).toBe(keep ? record : null);
+    expect(screen.getByLabelText("口播文案")).toHaveValue("当前口播");
+    expect(mocks.rewrite).not.toHaveBeenCalled();
+    expect(mocks.wait).not.toHaveBeenCalled();
+  },
+);
 it("重进页面恢复运行中的改写并自动回填", async () => {
   mocks.latest.mockResolvedValue({
     id: "rw10",
@@ -314,6 +448,59 @@ it("恢复等待期间用户编辑后结果不覆盖当前文案", async () => {
   );
   expect(screen.getByLabelText("口播文案")).toHaveValue("手工新稿");
 });
+it.each(["accepted", "succeeded", "permanent", "retryable", "same-key"])(
+  "上次离页后的迟到回执不能夺走新任务的恢复记录 %s",
+  async (stage) => {
+    let finish!: (value: unknown) => void;
+    const delayed = new Promise((resolve) => {
+      finish = resolve;
+    });
+    const task = (id: string) => ({ id, status: "RUNNING" });
+    mocks.rewrite
+      .mockReturnValueOnce(
+        stage === "accepted" ? delayed : Promise.resolve(task("old")),
+      )
+      .mockResolvedValueOnce(task("new"));
+    mocks.wait.mockImplementation((id: string) =>
+      id === "old" && stage !== "accepted" ? delayed : new Promise(() => {}),
+    );
+    const submit = async () => {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "AI 改写" }));
+      });
+    };
+    const first = render(<Harness />);
+    await submit();
+    first.unmount();
+    const sameKey = stage === "same-key";
+    const text = sameKey ? "当前口播" : "新口播";
+    const initial = {
+      projectId: sameKey ? "p2" : "p1",
+      script: { ...createDraft().script, text },
+    };
+    const second = render(<Harness initial={initial} />);
+    await submit();
+    const [a, b] = mocks.rewrite.mock.calls;
+    expect(a[4] === b[4]).toBe(sameKey);
+    const storage = "studio:pending-replica-rewrite:u1";
+    const record = sessionStorage.getItem(storage);
+    expect(JSON.parse(record ?? "null")).toMatchObject({ taskId: "new" });
+    await act(async () => {
+      if (stage === "accepted") finish(task("old"));
+      else if (stage === "succeeded")
+        finish({ status: "SUCCEEDED", result: { rewritten_text: "旧稿结果" } });
+      else finish(Promise.reject({ retryable: stage === "retryable" }));
+    });
+    expect(sessionStorage.getItem(storage)).toBe(record);
+    expect(screen.getByLabelText("口播文案")).toHaveValue(text);
+    second.unmount();
+    mocks.task.mockClear();
+    render(<Harness initial={initial} />);
+    await waitFor(() => expect(mocks.task).toHaveBeenCalledWith("new"));
+    expect(mocks.rewrite).toHaveBeenCalledTimes(2);
+  },
+);
+
 it("重进后重新提交复用未完成任务的幂等键", async () => {
   // S7：script.id 重进即重赋，指纹必变；pending 里的 requestKey 与正文一致
   // 时必须复用，服务端才能把重复提交归并到同一任务而非新建（重复扣费）。

@@ -110,16 +110,20 @@ def search_studio(
             )
             parameters = (query, actor.id)
             columns = "content.video_id AS id, content.title, content.platform"
-        row = conn.execute(
-            f"SELECT COUNT(*) AS total FROM {source} WHERE {predicate}",
-            parameters,
-        ).fetchone()
-        total = int(row["total"])
+        order = "updated_at DESC, id DESC, platform DESC"
         rows = conn.execute(
-            f"SELECT {columns} FROM {source} WHERE {predicate} "
-            f"ORDER BY content.updated_at DESC, id DESC, platform DESC {PAGE_CLAUSE}",
+            f"""
+            WITH matches AS (
+                SELECT {columns}, content.updated_at FROM {source} WHERE {predicate}
+            )
+            SELECT totals.total, page.*
+            FROM (SELECT COUNT(*) AS total FROM matches) AS totals
+            LEFT JOIN (SELECT * FROM matches ORDER BY {order} {PAGE_CLAUSE}) AS page ON TRUE
+            ORDER BY {order}
+            """,
             (*parameters, page_size, (page - 1) * page_size),
         ).fetchall()
+        total = int(rows[0]["total"])
         items = [
             StudioSearchItem(
                 id=str(item["id"]),
@@ -128,5 +132,6 @@ def search_studio(
                 platform=str(item["platform"]) or None,
             )
             for item in rows
+            if item["id"] is not None
         ]
     return StudioSearchResponse(items=items, total=total, page=page, page_size=page_size)

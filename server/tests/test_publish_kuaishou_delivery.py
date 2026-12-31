@@ -704,6 +704,34 @@ def test_worker_probe_uses_full_state_and_identity_instead_of_channels(
     assert ok is False and not web.submissions
 
 
+def test_unsupported_platform_and_empty_cookie_probes_do_not_raise() -> None:
+    """未接入探活的平台或空 Cookie 走未知/失效分支，不能打断 worker 轮。"""
+    key = Fernet(Fernet.generate_key())
+
+    def lease(platform: str, state: dict[str, Any]) -> BrowserProbeLease:
+        return BrowserProbeLease(
+            record_id="probe-" + platform,
+            platform=platform,
+            storage_state_enc=key.encrypt(json.dumps(state).encode()).decode(),
+            lease_token="lease-" + platform,
+            attempt_count=1,
+        )
+
+    xhs = lease(
+        "xiaohongshu",
+        {
+            "cookies": [{"name": "a", "value": "b", "domain": ".xiaohongshu.com"}],
+            "origins": [],
+        },
+    )
+    ok, message = publish_worker._perform_browser_probe(xhs, key)
+    assert ok is None and message == "该平台暂不支持登录态探测"
+
+    empty = lease("wechat_channels", {"cookies": [], "origins": []})
+    ok, message = publish_worker._perform_browser_probe(empty, key)
+    assert ok is False and message == "登录态材料无法读取，请重新扫码连接账号"
+
+
 class _Transaction:
     def execute(self, sql: str, *args: Any) -> SimpleNamespace:
         assert "publish_stats_sync_enabled" in sql

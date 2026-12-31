@@ -66,6 +66,7 @@ from app import replica_pipeline as rp
 from app.auth import CurrentUser
 from app.db_portable import BusinessConnection
 from app.rbac_routes import delete_project
+from app.usage_billing import accept_operation, reconcile_operations
 
 CW059_RBAC_DB_NAME = "cw059_rbac_test"
 
@@ -189,6 +190,63 @@ def _count(dsn: str, sql: str, params: tuple[object, ...] = ()) -> int:
 # ---------------------------------------------------------------------------
 # The guard, both directions, driving the real delete_project route on real PG.
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("same_owner", "source_kind"), [(True, None), (False, None), (True, "analysis_task")]
+)
+def test_project_delete_preserves_ambiguous_analysis_source(
+    rbac_dsn: str, same_owner: bool, source_kind: str | None
+) -> None:
+    _reset_and_seed(rbac_dsn, task_status="SUCCEEDED")
+    with psycopg.connect(rbac_dsn) as raw, raw.transaction(force_rollback=True):
+        conn = BusinessConnection.postgres(raw)
+        raw.execute("""
+            INSERT INTO users (id,username,display_name,role)
+            VALUES ('user_2','user_2','Two','employee');
+            INSERT INTO projects (id,name,owner_user_id) VALUES ('proj_2','Second','user_1');
+            INSERT INTO assets (id,project_id,kind,storage_uri,sha256,size_bytes,content_type)
+            VALUES ('a1','proj_1','generated_video','local://test/a1','a',0,'video/mp4'),
+                   ('a2','proj_2','generated_video','local://test/a2','b',0,'video/mp4');
+            INSERT INTO analysis_tasks(id,project_id,asset_id,created_by_user_id,
+                duration_seconds,status)
+            VALUES ('same','proj_2','a2','user_1',8,'FAILED');
+            INSERT INTO wallets(user_id,available_credits,reserved_credits) VALUES ('user_1',100,0);
+            INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES ('analysis',true,3)
+            ON CONFLICT(service) DO UPDATE SET enabled=true,unit_credits=3;
+        """)
+        raw.execute(
+            "INSERT INTO replica_prompt_tasks(id,project_id,asset_id,created_by_user_id,"
+            "duration_seconds,status) "
+            "VALUES ('same','proj_1','a1',%s,8,'SUCCEEDED')",
+            ("user_1" if same_owner else "user_2",),
+        )
+        accept_operation(
+            conn,
+            user_id="user_1",
+            service="analysis",
+            source_id="same",
+            units=1,
+            source_kind=source_kind,
+        )
+        if same_owner and source_kind is None:
+            assert reconcile_operations(conn) == 0
+            with pytest.raises(HTTPException) as exc:
+                delete_project(project_id="proj_1", conn=conn, actor=_owner_actor())
+            assert exc.value.status_code == 409
+            assert (
+                raw.execute("SELECT count(*) FROM replica_prompt_tasks WHERE id='same'").fetchone()[
+                    0
+                ]
+                == 1
+            )
+            assert reconcile_operations(conn) == 0
+        else:
+            assert (
+                delete_project(project_id="proj_1", conn=conn, actor=_owner_actor()).status_code
+                == 204
+            )
+            assert reconcile_operations(conn) == 1
 
 
 @pytest.mark.parametrize("task_status", _ACTIVE_STATUSES)
@@ -473,3 +531,68 @@ def test_pg_delete_wins_then_regenerate_cannot_create_orphan_batch(
         )
         == 1
     )
+
+
+def test_company_content_needs_separate_support_authorization(rbac_dsn: str) -> None:
+    from app.permissions import require_asset_access, require_project_access
+    from app.rbac_routes import list_projects
+    from app.tenant_service import create_member
+
+    with psycopg.connect(rbac_dsn) as raw, raw.transaction(force_rollback=True):
+        raw.execute(
+            "INSERT INTO users (id,username,display_name,role) VALUES "
+            "('company-test','company-test','甲公司','customer'),"
+            "('legacy-test','legacy-test','原账号','customer'),"
+            "('platform-test','platform-test','管理','admin')"
+        )
+        raw.execute("INSERT INTO wallets (user_id) VALUES ('company-test')")
+        raw.execute(
+            "INSERT INTO tenants (id,slug,name,valid_until) VALUES "
+            "('company-test','scope-test','甲公司',now()+interval '30 days')"
+        )
+        uid = create_member(
+            raw,
+            tenant_id="company-test",
+            username="member1",
+            display_name="成员",
+            password_hash="fixture",
+        )
+        db = BusinessConnection.postgres(raw)
+        for prefix, owner in (("company", uid), ("personal", "legacy-test")):
+            raw.execute(
+                "INSERT INTO projects(id,owner_user_id,name) VALUES (%s,%s,'同名项目')",
+                (prefix, owner),
+            )
+            for suffix, project in (("loose", None), ("attached", prefix)):
+                raw.execute(
+                    "INSERT INTO assets(id,project_id,kind,storage_uri,sha256,size_bytes,"
+                    "content_type,created_by_user_id) "
+                    "VALUES (%s,%s,'material_image',%s,%s,32,'image/png',%s)",
+                    (
+                        prefix + suffix,
+                        project,
+                        "local://" + prefix + suffix,
+                        ("a" if prefix == "company" else "b") * 64,
+                        owner,
+                    ),
+                )
+        for role in ("admin", "auditor"):
+            staff = CurrentUser("platform-test", "staff", "平台", role)
+            visible = {r.id for r in list_projects(db, staff, limit=500, offset=0)}
+            assert "personal" in visible and "company" not in visible
+            assert require_project_access(db, actor=staff, project_id="personal", action="read")
+            with pytest.raises(HTTPException) as err:
+                require_project_access(db, actor=staff, project_id="company", action="read")
+            assert err.value.status_code == 404
+            for suffix in ("loose", "attached"):
+                assert require_asset_access(
+                    db, actor=staff, asset_id="personal" + suffix, action="read"
+                )
+                with pytest.raises(HTTPException) as err:
+                    require_asset_access(
+                        db, actor=staff, asset_id="company" + suffix, action="read"
+                    )
+                assert err.value.status_code == 404
+        member = CurrentUser(uid, "member1", "成员", "customer")
+        assert [r.id for r in list_projects(db, member, limit=1, offset=0)] == ["company"]
+        assert require_asset_access(db, actor=member, asset_id="companyattached", action="read")

@@ -45,20 +45,22 @@ from app.character_image_generation import (
     CharacterImageResult,
     acquire_character_generation_task,
     character_provider_for_name,
+    character_task_from_row,
     create_character_generation_tasks,
     resolve_character_image_provider,
-    run_next_character_generation_task,
     validate_character_image_result,
 )
 from app.character_image_provider import (
     APILIO_CHARACTER_PROVIDER,
     CHARACTER_VIEW_PIXEL_SIZE,
     ApilioCharacterImageProvider,
+    ApilioSunburstSheetProvider,
     apilio_character_model_parameters,
     build_character_view_prompt,
     character_persona_prompt_lines,
     character_source_image,
 )
+from app.character_prompt_contract import CHARACTER_IDENTITY_LOCK
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool, pg_transaction
 from app.db_portable import BusinessConnection
 from app.first_frames import (
@@ -67,6 +69,7 @@ from app.first_frames import (
     ImageProviderFailed,
     RetryableImageProviderFailed,
 )
+from app.media import storage_key_from_uri
 from app.settings import SettingsRepository
 from app.storage import FakeStorageAdapter, StorageAdapter
 
@@ -198,7 +201,8 @@ class StubApilioProvider:
 # ---------------------------------------------------------------------------
 
 
-def test_generate_view_uses_gpt_size_override_and_reports_result() -> None:
+def test_generate_view_uses_sunburst_primary_model_and_reports_result() -> None:
+    """2026-12-10 用户选定：出图固定主 gpt-image-2.6-sunburst（任务记录仍为原 model）。"""
     transport = FakeApilioTransport(response_body=_b64_response(PNG_VIEW))
     provider = _character_provider(transport)
 
@@ -214,10 +218,11 @@ def test_generate_view_uses_gpt_size_override_and_reports_result() -> None:
     url, headers, body = transport.requests[0]
     assert url == "https://api.apilio.ai/v1/images/edits"
     assert headers["Authorization"] == "Bearer test-key"
-    assert b'name="model"\r\n\r\ngpt-image-2' in body
-    # gpt-image-2 只认 size：aspect_ratio 必须缺席，尺寸由 size 兑现。
-    assert b'name="size"\r\n\r\n1024x1536' in body
-    assert b'name="aspect_ratio"' not in body
+    assert b'name="model"\r\n\r\ngpt-image-2.6-sunburst' in body
+    # sunburst 与 nano 同协议：aspect_ratio 兑现尺寸，不走 size 字段。
+    assert b'name="aspect_ratio"\r\n\r\n2:3' in body
+    assert b'name="image_size"\r\n\r\n2K' in body
+    assert b'name="size"\r\n' not in body
     assert b'name="response_format"\r\n\r\nb64_json' in body
     assert b'name="n"\r\n\r\n1' in body
     assert b'filename="character-source.jpg"' in body
@@ -226,27 +231,82 @@ def test_generate_view_uses_gpt_size_override_and_reports_result() -> None:
     assert "Persona: 张工 — 设计师.".encode() in body
     assert "Costume: 深色工装".encode() in body
     assert b'Appearance constraints: {"glasses": "none"}' in body
-    assert b"Identity invariants: the exact same person" in body
+    assert b"authoritative identity reference" in body
+    assert b"visible facial asymmetry" in body
 
 
-def test_generate_view_uses_nano_aspect_ratio_and_accepts_jpeg_output() -> None:
-    view = jpeg_with_dimensions(1024, 1536)
-    transport = FakeApilioTransport(response_body=_b64_response(view, mime_type="image/jpeg"))
+class _FailingThenOkTransport(FakeApilioTransport):
+    """主模型请求注入一次失败，随后走正常响应，用于验证主备切换。"""
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.fail_next_post = True
+
+    def post(self, url, *, headers, body):
+        from collections import namedtuple
+
+        if self.fail_next_post:
+            self.fail_next_post = False
+            self.requests.append(namedtuple("Rec", ["url", "headers", "body"])(url, headers, body))
+            raise RetryableImageProviderFailed("Apilio returned HTTP 429", rate_limited=True)
+        return super().post(url, headers=headers, body=body)
+
+
+def test_generate_view_falls_back_to_2_5_sunburst_when_primary_is_rate_limited() -> None:
+    transport = _FailingThenOkTransport(response_body=_b64_response(PNG_VIEW))
     provider = _character_provider(transport)
 
-    result = provider.generate_view(_view_request(model="nano-banana-pro-2k"))
+    result = provider.generate_view(_view_request(model="gpt-image-2"))
 
-    assert result.content == view
-    assert result.content_type == "image/jpeg"
-    body = transport.requests[0][2]
-    assert b'name="aspect_ratio"\r\n\r\n2:3' in body
-    assert b'name="image_size"\r\n\r\n2K' in body
-    assert b'name="size"\r\n' not in body
+    assert result.content == PNG_VIEW
+    assert len(transport.requests) == 2
+    first_body = transport.requests[0][2]
+    second_body = transport.requests[1][2]
+    assert b'name="model"\r\n\r\ngpt-image-2.6-sunburst' in first_body
+    assert b'name="model"\r\n\r\ngpt-image-2.5-sunburst' in second_body
+    # 两次都是同一 prompt 与同一源图：备用是一次全新的等价调用。
+    # （boundary 随机，只比较 prompt 字段值。）
+
+    def _prompt_field(body):
+        crlf = b"\r\n"
+        return body.split(b'name="prompt"')[1].split(crlf, 1)[0]
+
+    assert _prompt_field(first_body) == _prompt_field(second_body)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RetryableImageProviderFailed("Apilio returned HTTP 502"),
+        RetryableImageProviderFailed("Apilio image request failed"),
+        ImageProviderFailed("Apilio returned invalid JSON"),
+    ],
+)
+def test_uncertain_character_submission_never_switches_models(failure: ImageProviderFailed) -> None:
+    transport = FakeApilioTransport(post_error=failure)
+    provider = _character_provider(transport)
+    with pytest.raises(CharacterImageProviderFailed) as caught:
+        provider.generate_view(_view_request())
+    assert not caught.value.retriable
+    assert len(transport.requests) == 1
+
+    transport.requests.clear()
+    with pytest.raises(type(failure)):
+        ApilioSunburstSheetProvider(client=provider.client).edit(
+            model="gpt-image-2",
+            prompt="五视图",
+            source_image=character_source_image(_SOURCE_JPEG),
+            character_reference_images=[],
+            output_count=1,
+        )
+    assert len(transport.requests) == 1
 
 
 def test_apilio_character_model_parameters_map_each_model() -> None:
     assert apilio_character_model_parameters("nano-banana-pro-2k") == ("2:3", None)
     assert apilio_character_model_parameters("gpt-image-2") == (None, CHARACTER_VIEW_PIXEL_SIZE)
+    assert apilio_character_model_parameters("gpt-image-2.6-sunburst") == ("2:3", None)
+    assert apilio_character_model_parameters("gpt-image-2.5-sunburst") == ("2:3", None)
 
 
 def test_unsupported_model_is_rejected_before_transport() -> None:
@@ -277,13 +337,14 @@ def test_provider_transport_failures_map_to_stable_codes() -> None:
     request = _view_request()
 
     retryable_transport = FakeApilioTransport(
-        post_error=RetryableImageProviderFailed("Apilio returned HTTP 429")
+        post_error=RetryableImageProviderFailed("Apilio returned HTTP 429", rate_limited=True)
     )
     with pytest.raises(CharacterImageProviderFailed) as retryable:
         _character_provider(retryable_transport).generate_view(request)
     assert retryable.value.code == "CHARACTER_PROVIDER_UNAVAILABLE"
     assert retryable.value.retriable is True
     assert retryable.value.http_status == 429
+    assert len(retryable_transport.requests) == 2
 
     terminal_transport = FakeApilioTransport(
         post_error=ImageProviderFailed("Apilio returned HTTP 400")
@@ -331,7 +392,32 @@ def test_view_prompt_omits_persona_block_for_empty_snapshot() -> None:
     assert "Persona:" not in prompt
     assert "Scene:" not in prompt
     assert "Appearance constraints:" not in prompt
-    assert prompt.rstrip().endswith("beauty-filter effects.")
+    assert CHARACTER_IDENTITY_LOCK in prompt
+    assert "authoritative identity reference" in prompt
+    assert "visible facial asymmetry" in prompt
+    assert "apparent age" in prompt
+    assert "Do not beautify" in prompt
+    assert "Do not invent" in prompt
+    assert "expression" in prompt
+    assert "facial contours" in prompt
+    for beautifying_anchor in ("Canon", "85mm", "Elinchrom", "commercial", "editorial"):
+        assert beautifying_anchor not in prompt
+
+
+@pytest.mark.parametrize(
+    ("view_type", "required_angle"),
+    [
+        ("FRONT_FACE", "fully frontal"),
+        ("LEFT_45", "person's left side faces the camera"),
+        ("LEFT_SIDE", "person's left profile"),
+    ],
+)
+def test_view_prompt_uses_unambiguous_person_relative_angles(
+    view_type: str,
+    required_angle: str,
+) -> None:
+    prompt = build_character_view_prompt(_view_request(view_type=view_type))  # type: ignore[arg-type]
+    assert required_angle in prompt
 
 
 def test_validate_character_image_result_accepts_allowed_formats_and_rejects_mismatch() -> None:
@@ -620,11 +706,17 @@ def _run_character_round(
         lease = acquire_character_generation_task(conn, worker_id=worker_id)
     if lease is None:
         return None
+    from app.generation_worker import _run_view
+
+    _run_view(lease, storage, provider)
     with pg_transaction() as raw:
-        conn = BusinessConnection.postgres(raw)
-        return run_next_character_generation_task(
-            conn, worker_id=worker_id, storage=storage, provider=provider, lease=lease
+        row = (
+            BusinessConnection.postgres(raw)
+            .execute("SELECT * FROM character_generation_tasks WHERE id=%s", (lease["id"],))
+            .fetchone()
         )
+        assert row is not None
+        return character_task_from_row(row)
 
 
 def test_character_tasks_require_saved_provider_config(pg_state: str) -> None:
@@ -778,6 +870,90 @@ def test_worker_full_chain_reaches_reviewing_with_assets_and_billing(pg_state: s
     assert _one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='admin_1'") == 0
 
 
+def _real_encoded_image(content_type: str) -> bytes:
+    """用 ffmpeg 从可解码 PNG 转出真实 JPEG/WebP，供格式归一用例使用。"""
+    import subprocess
+
+    from app.character_image_generation import deterministic_png
+    from app.media_tools import resolve_media_binary
+
+    ffmpeg = resolve_media_binary("ffmpeg")
+    suffix = {"image/jpeg": ("mjpeg", "jpg"), "image/webp": ("libwebp", "webp")}[content_type]
+    completed = subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-f",
+            "image2pipe",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            suffix[0],
+            "pipe:1",
+        ],
+        input=deterministic_png(b"format-normalization", width=256, height=384),
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        pytest.skip(f"本机 ffmpeg 缺少 {suffix[0]} 编码器")
+    return completed.stdout
+
+
+@pytest.mark.parametrize("content_type", ["image/jpeg", "image/webp"])
+def test_worker_normalizes_non_png_output_before_archiving(
+    pg_state: str, content_type: str
+) -> None:
+    """高级版供应商返回 JPEG/WebP 时归一为 PNG 入库，发布校验才不会卡在最后一步。"""
+    encoded = _real_encoded_image(content_type)
+    assert encoded, "ffmpeg 应产出非空图片"
+
+    class EncodedProvider(StubApilioProvider):
+        def generate_view(self, request: CharacterImageRequest) -> CharacterImageResult:
+            self.requests.append(request)
+            return CharacterImageResult(
+                content=encoded,
+                content_type=content_type,
+                provider_task_id=f"stub-encoded-{request.task_id[:8]}",
+                cost_amount=0.5,
+            )
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    version_id = cast(str, graph["version_id"])
+    _save_apilio_config(pg_state)
+    tasks = _create_tasks(pg_state, version_id=version_id)
+    storage = cast(StorageAdapter, graph["storage"])
+    stub = EncodedProvider()
+
+    for _ in range(len(tasks)):
+        result = _run_character_round(storage=storage, provider=stub)
+        assert result is not None and result.status == "SUCCEEDED"
+
+    rows = _rows(
+        pg_state,
+        "SELECT a.content_type, a.sha256, a.size_bytes, a.storage_uri FROM character_assets ca "
+        "JOIN assets a ON a.id = ca.asset_id WHERE ca.character_version_id = %s",
+        (version_id,),
+    )
+    assert len(rows) == len(tasks)
+    assert {row["content_type"] for row in rows} == {"image/png"}
+    normalized_hashes = set()
+    for row in rows:
+        content = storage.get_object(storage_key_from_uri(str(row["storage_uri"])))
+        assert content.startswith(b"\x89PNG\r\n\x1a\n")
+        assert hashlib.sha256(content).hexdigest() == row["sha256"]
+        assert len(content) == row["size_bytes"]
+        normalized_hashes.add(row["sha256"])
+    # 同一输入转出的五张 PNG 字节完全一致，归一后的哈希也一致。
+    assert len(normalized_hashes) == 1
+
+
 def test_missing_config_requeues_running_task_until_config_returns(pg_state: str) -> None:
     _seed_base(pg_state)
     graph = _seed_character_graph(pg_state)
@@ -819,6 +995,28 @@ def test_missing_config_requeues_running_task_until_config_returns(pg_state: str
     assert recovered.id == stalled.id
     assert recovered.status == "SUCCEEDED"
     assert len(stub.requests) == 1
+
+
+def test_unknown_view_receipt_is_not_returned_to_the_paid_queue(pg_state: str) -> None:
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    transport = FakeApilioTransport(
+        post_error=RetryableImageProviderFailed("Apilio returned HTTP 502")
+    )
+    result = _run_character_round(
+        storage=cast(StorageAdapter, graph["storage"]), provider=_character_provider(transport)
+    )
+    assert result is not None
+    assert len(transport.requests) == 1
+    row = _rows(
+        pg_state,
+        "SELECT status, next_poll_at FROM character_generation_tasks WHERE id = %s",
+        (result.id,),
+    )[0]
+    assert row["status"] == "FAILED"
+    assert row["next_poll_at"] is None
 
 
 def test_terminal_provider_failure_settles_billing_and_fails_version_after_drain(
@@ -871,3 +1069,364 @@ def test_terminal_provider_failure_settles_billing_and_fails_version_after_drain
         )
         == 0
     )
+
+
+@pytest.mark.parametrize("event", ["invalid", "storage", "replaced", "revoked"])
+def test_view_worker_guards_paid_result(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    from app.generation_worker import run_pg_worker_once
+    from app.storage import StoredObject
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    storage = cast(FakeStorageAdapter, graph["storage"])
+    put = storage.put_object
+    saved: list[str] = []
+
+    class Provider(StubApilioProvider):
+        def generate_view(self, request: CharacterImageRequest) -> CharacterImageResult:
+            result = super().generate_view(request)
+            if event == "invalid":
+                return CharacterImageResult(b"bad", "image/png", result.provider_task_id, -1)
+            return result
+
+    provider = Provider()
+
+    def archive(key: str, content: bytes, *, content_type: str) -> StoredObject:
+        if event == "storage":
+            raise OSError("write failed")
+        obj = put(key, content, content_type=content_type)
+        saved.append(key)
+        if event == "replaced":
+            _exec(
+                pg_state,
+                "UPDATE character_generation_tasks SET locked_by='new', attempt=attempt+1 "
+                "WHERE id=%s",
+                (provider.requests[0].task_id,),
+            )
+        elif event == "revoked":
+            _exec(
+                pg_state,
+                "UPDATE person_identities SET authorization_expires_at=now()-interval '1 day'",
+            )
+        return obj
+
+    monkeypatch.setattr(storage, "put_object", archive)
+    assert (
+        run_pg_worker_once(
+            worker_id="view", storage=storage, character_provider=provider, max_tasks=1
+        )
+        == 1
+    )
+    assert len(provider.requests) == 1
+    task_id = provider.requests[0].task_id
+    task = _rows(
+        pg_state,
+        "SELECT status,locked_by,attempt,error_code,provider_task_id,cost_amount,next_poll_at "
+        "FROM character_generation_tasks WHERE id=%s",
+        (task_id,),
+    )[0]
+    assert _one(pg_state, "SELECT count(*) FROM character_assets") == 0
+    assert _one(pg_state, "SELECT count(*) FROM assets WHERE kind='character_generated_image'") == 0
+    assert len(saved) == int(event in ("replaced", "revoked"))
+    for key in saved:
+        with pytest.raises(KeyError):
+            storage.get_object(key)
+    assert (
+        _one(
+            pg_state,
+            "SELECT count(*) FROM operation_cost_records "
+            "WHERE source_type='character_generation_task' "
+            "AND source_id=%s AND status='ACTUAL' AND usage_amount=1",
+            (f"{task_id}:1",),
+        )
+        == 1
+    )
+    terminal = event in ("invalid", "revoked")
+    assert _one(pg_state, "SELECT reserved_credits FROM wallets") == (4 if terminal else 5)
+    assert _one(
+        pg_state, "SELECT count(*) FROM billing_operations WHERE state='FAILED' AND actual_units=0"
+    ) == int(terminal)
+    if event == "replaced":
+        assert (task["status"], task["locked_by"], task["attempt"]) == ("RUNNING", "new", 2)
+        assert task["provider_task_id"] is None
+        assert (
+            _one(
+                pg_state,
+                "SELECT count(*) FROM audit_logs "
+                "WHERE action='character_generation.stale_worker_ignored'",
+            )
+            == 1
+        )
+    else:
+        assert task["status"] == ("FAILED" if terminal else "PENDING")
+        assert (task["next_poll_at"] is None) == terminal
+        assert task["provider_task_id"] == f"stub-apilio-{task_id[:8]}"
+        assert task["cost_amount"] == (None if event == "invalid" else 0.5)
+        assert (
+            task["error_code"]
+            == {
+                "invalid": "CHARACTER_PROVIDER_INVALID_RESPONSE",
+                "revoked": "IDENTITY_NOT_ACTIVE",
+                "storage": "CHARACTER_STORAGE_UNAVAILABLE",
+            }[event]
+        )
+
+
+def test_view_worker_releases_connection_during_paid_call(pg_state: str) -> None:
+    from app.db_pg import get_pg_pool
+    from app.generation_worker import run_pg_worker_once
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    observed: list[int] = []
+
+    class Provider(StubApilioProvider):
+        def generate_view(self, request: CharacterImageRequest) -> CharacterImageResult:
+            stats = get_pg_pool().get_stats()
+            observed.append(stats["pool_size"] - stats["pool_available"])
+            return super().generate_view(request)
+
+    assert (
+        run_pg_worker_once(
+            worker_id="view",
+            storage=cast(StorageAdapter, graph["storage"]),
+            character_provider=Provider(),
+            max_tasks=1,
+        )
+        == 1
+    )
+    assert observed == [0]
+
+
+def test_view_worker_preserves_committed_asset_on_lost_ack(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    from app import generation_worker as worker
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    storage = cast(FakeStorageAdapter, graph["storage"])
+    transaction = worker._worker_transaction
+
+    @contextmanager
+    def lose_ack() -> Iterator[BusinessConnection]:
+        with transaction() as conn:
+            yield conn
+        if _one(pg_state, "SELECT count(*) FROM character_assets"):
+            raise ConnectionError("lost acknowledgement")
+
+    monkeypatch.setattr(worker, "_worker_transaction", lose_ack)
+    with pytest.raises(ConnectionError, match="lost acknowledgement"):
+        _run_character_round(storage=storage, provider=StubApilioProvider())
+    uri = _one(pg_state, "SELECT storage_uri FROM assets WHERE kind='character_generated_image'")
+    assert storage.get_object(storage_key_from_uri(uri)) == PNG_VIEW
+    assert _one(pg_state, "SELECT count(*) FROM billing_operations WHERE state='SUCCEEDED'") == 1
+
+
+def test_view_worker_expiry_skips_in_flight_publication(pg_state: str) -> None:
+    from app.character_image_generation import finalize_expired_character_generation_leases
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    _exec(
+        pg_state,
+        "UPDATE character_generation_tasks SET status='RUNNING', attempt=max_attempts, "
+        "locked_by='old', locked_until=now()-interval '1 minute'",
+    )
+
+    with psycopg.connect(pg_state) as winner:
+        winner.execute(
+            "UPDATE character_generation_tasks SET status='SUCCEEDED' "
+            "WHERE id=(SELECT min(id) FROM character_generation_tasks)"
+        )
+        with pg_transaction() as raw:
+            raw.execute("SET LOCAL lock_timeout='250ms'")
+            finalize_expired_character_generation_leases(BusinessConnection.postgres(raw))
+    assert (
+        _one(pg_state, "SELECT count(*) FROM character_generation_tasks WHERE status='SUCCEEDED'")
+        == 1
+    )
+    assert (
+        _one(
+            pg_state,
+            "SELECT count(*) FROM audit_logs WHERE action='character_generation.lease_expired'",
+        )
+        == 4
+    )
+
+
+def test_view_worker_rejects_incomplete_snapshot_before_charge(pg_state: str) -> None:
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    _exec(
+        pg_state,
+        "UPDATE character_generation_tasks "
+        "SET request_snapshot_json=(request_snapshot_json::jsonb - 'owner_user_id')::text",
+    )
+    provider = StubApilioProvider()
+    task = _run_character_round(storage=cast(StorageAdapter, graph["storage"]), provider=provider)
+    assert provider.requests == []
+    assert (
+        task and task.status == "FAILED" and task.error_code == "CHARACTER_VERSION_SOURCE_MISSING"
+    )
+    assert _one(pg_state, "SELECT count(*) FROM operation_cost_records") == 0
+    assert _one(pg_state, "SELECT reserved_credits FROM wallets") == 4
+
+
+def test_view_worker_records_output_even_if_publication_rolls_back(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import character_image_generation as views
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    original = views.publish_character_view
+
+    def fail_after_write(*args: Any, **kwargs: Any) -> None:
+        original(*args, **kwargs)
+        raise RuntimeError("rollback publication")
+
+    monkeypatch.setattr(views, "publish_character_view", fail_after_write)
+    with pytest.raises(RuntimeError, match="rollback publication"):
+        _run_character_round(
+            storage=cast(StorageAdapter, graph["storage"]), provider=StubApilioProvider()
+        )
+    assert _one(pg_state, "SELECT status FROM operation_cost_records") == "ACTUAL"
+    assert _one(pg_state, "SELECT count(*) FROM character_assets") == 0
+    assert _one(pg_state, "SELECT reserved_credits FROM wallets") == 5
+
+
+def test_view_worker_retries_cost_write_without_second_paid_call(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import generation_worker as worker
+    from app.operation_costs import complete_operation_cost
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    provider = StubApilioProvider()
+    records: list[str] = []
+
+    def interrupt_once(conn: BusinessConnection, *, record_id: str, usage_amount: int) -> None:
+        complete_operation_cost(conn, record_id=record_id, usage_amount=usage_amount)
+        records.append(record_id)
+        if len(records) == 1:
+            raise psycopg.OperationalError("interrupted cost transaction")
+
+    monkeypatch.setattr(worker, "complete_operation_cost", interrupt_once)
+    task = _run_character_round(storage=cast(StorageAdapter, graph["storage"]), provider=provider)
+    assert task and task.status == "SUCCEEDED" and len(provider.requests) == 1
+    assert len(records) == 2 and records[0] == records[1]
+    assert _rows(pg_state, "SELECT id, status FROM operation_cost_records") == [
+        {"id": records[0], "status": "ACTUAL"}
+    ]
+    assert _one(pg_state, "SELECT count(*) FROM billing_operations WHERE state='SUCCEEDED'") == 1
+
+
+@pytest.mark.parametrize("frame_arrives", [False, True])
+def test_view_worker_probes_remaining_queues_after_delivery(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch, frame_arrives: bool
+) -> None:
+    from app import generation_worker as worker
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    _exec(pg_state, "INSERT INTO projects (id, owner_user_id, name) VALUES ('p','admin_1','p')")
+    order: list[str] = []
+
+    class Provider(StubApilioProvider):
+        def generate_view(self, request: CharacterImageRequest) -> CharacterImageResult:
+            if frame_arrives and not order:
+                _exec(
+                    pg_state,
+                    "INSERT INTO first_frame_tasks (id,created_by_user_id,project_id,"
+                    "idempotency_key,request_hash,request_json,status) "
+                    "VALUES ('f','admin_1','p','k',%s,'{}','PENDING')",
+                    ("a" * 64,),
+                )
+            order.append("view")
+            return super().generate_view(request)
+
+    def probe(*args: Any, **kwargs: Any) -> None:
+        order.append("frame")
+
+    monkeypatch.setattr(worker, "acquire_first_frame_task", probe)
+    count = worker.run_pg_worker_once(
+        worker_id="queue-probe",
+        storage=cast(StorageAdapter, graph["storage"]),
+        character_provider=Provider(),
+        max_tasks=2,
+    )
+    assert count == 2
+    assert order == (["view", "frame", "view"] if frame_arrives else ["view", "view"])
+    assert _one(pg_state, "SELECT count(*) FROM character_generation_tasks WHERE attempt=0") == 3
+
+
+@pytest.mark.parametrize("frame", [True, False])
+def test_image_only_round_skips_unrelated_claims(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch, frame: bool
+) -> None:
+    from app import generation_worker as worker
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    if frame:
+        _exec(pg_state, "INSERT INTO projects (id, owner_user_id, name) VALUES ('p','admin_1','p')")
+        _exec(
+            pg_state,
+            "INSERT INTO first_frame_tasks (id, created_by_user_id, project_id, "
+            "idempotency_key, request_hash, request_json, status) "
+            "VALUES ('f', 'admin_1', 'p', 'k', %s, '{}', 'RUNNING')",
+            ("a" * 64,),
+        )
+    else:
+        _exec(
+            pg_state,
+            "INSERT INTO character_sheet_tasks (id, created_by_user_id, identity_id, "
+            "idempotency_key, request_hash, request_json, status, operation, source_storage_uri, "
+            "source_content_type, source_sha256, source_size_bytes) "
+            "VALUES ('s','admin_1','identity-1','k',%s,'{}','SUBMISSION_UNCERTAIN','CREATE',"
+            "'fake://cos/p.png','image/png',%s,9)",
+            ("a" * 64, "b" * 64),
+        )
+
+    calls: list[str] = []
+    for name in (
+        "acquire_character_generation_task",
+        "acquire_analysis_task",
+        "acquire_replica_prompt_task",
+        "acquire_script_rewrite_task",
+        "acquire_script_from_audio_task",
+        "acquire_generation_reconcile_operation",
+        "_run_pg_source_frame_once",
+        "acquire_first_frame_task",
+        "acquire_character_sheet_task",
+    ):
+        monkeypatch.setattr(worker, name, lambda *a, key=name, **kw: calls.append(key))
+    assert (
+        worker.run_pg_worker_once(
+            worker_id="probe", storage=cast(StorageAdapter, graph["storage"]), max_tasks=1
+        )
+        == 0
+    )
+    assert calls == (["acquire_first_frame_task"] if frame else ["acquire_character_sheet_task"])

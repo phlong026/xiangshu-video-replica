@@ -57,6 +57,16 @@ class StorageBackendUnavailable(RuntimeError):
     """Raised for configured cloud operations that require a real SDK/client."""
 
 
+class StorageObjectNotFound(StorageBackendUnavailable):
+    """Raised when a cloud read names an object that is no longer there.
+
+    Still a ``StorageBackendUnavailable`` for every existing handler, but it
+    is not a transient fault: the 2026-12 「素材库暂不可用，请稍后重试」 loop
+    was a source photo whose object had been deleted, so callers that owe the
+    customer an accurate answer can tell the two apart.
+    """
+
+
 @dataclass(frozen=True)
 class StorageObjectRef:
     provider: StorageProvider
@@ -808,6 +818,8 @@ class CloudStorageAdapter(_BaseStorageAdapter):
             stream = response["Body"].get_raw_stream()
             return bytes(stream.read())
         except Exception as exc:
+            if _is_missing_object(exc):
+                raise StorageObjectNotFound("cloud object is missing") from exc
             raise StorageBackendUnavailable("cloud object download failed") from exc
         finally:
             if stream is not None:
@@ -835,6 +847,8 @@ class CloudStorageAdapter(_BaseStorageAdapter):
                     return
                 yield bytes(chunk)
         except Exception as exc:
+            if _is_missing_object(exc):
+                raise StorageObjectNotFound("cloud object is missing") from exc
             raise StorageBackendUnavailable("cloud object stream failed") from exc
         finally:
             if stream is not None:
@@ -1006,6 +1020,15 @@ def _is_not_found(exc: Exception) -> bool:
         or "NoSuchResource" in error_text
         or "NotFound" in error_text
     )
+
+
+def _is_missing_object(exc: Exception) -> bool:
+    """COS answers ``NoSuchKey`` for an object that is gone.
+
+    Narrower than :func:`_is_not_found` on purpose: a bare 404 also covers a
+    missing bucket, which is an outage rather than a deleted object.
+    """
+    return "NoSuchKey" in str(exc)
 
 
 def _header(headers: dict[str, Any], name: str, default: str) -> Any:

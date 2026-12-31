@@ -35,6 +35,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = REPO_ROOT / "deploy" / "customer"
 COMPOSE = PACKAGE_DIR / "compose.yaml"
@@ -114,7 +116,7 @@ def test_compose_declares_exactly_the_rollout_topology() -> None:
     assert optional_line is not None
     assert required_line.group(1).split() + optional_line.group(1).split() == list(ROLLOUT_SERVICES)
     # Optional services are only rolled when the target compose declares them.
-    assert "mapfile -t CONFIGURED_SERVICES < <(compose config --services)" in rollout
+    assert "configured=$(compose config --services)" in rollout
     assert "OPTIONAL_SERVICES=(" in rollout
     assert 'SERVICES+=("$service")' in rollout
 
@@ -133,14 +135,20 @@ def test_migrate_is_the_only_schema_ddl_role() -> None:
 
 def test_connection_pool_budget_fits_the_database_limit() -> None:
     text = (REPO_ROOT / "server" / "app" / "db_pg.py").read_text(encoding="utf-8")
-    default_max = int(re.search(r"DEFAULT_POOL_MAX = (\d+)", text).group(1))
+    match = re.search(r"DEFAULT_POOL_MAX = (\d+)", text)
+    assert match is not None
+    default_max = int(match.group(1))
     assert default_max == 8
     processes = sum(1 for service in ROLLOUT_SERVICES if service.startswith(("api", "worker")))
     assert processes == 8
     budget = processes * default_max
     compose = _compose_text()
-    max_connections = int(re.search(r"max_connections=(\d+)", compose).group(1))
-    reserved = int(re.search(r"superuser_reserved_connections=(\d+)", compose).group(1))
+    match = re.search(r"max_connections=(\d+)", compose)
+    assert match is not None
+    max_connections = int(match.group(1))
+    match = re.search(r"superuser_reserved_connections=(\d+)", compose)
+    assert match is not None
+    reserved = int(match.group(1))
     # 64 + 1 transient migrate + 3 reserved <= declared limit (README §3).
     assert budget + 1 + reserved <= max_connections, (budget, max_connections)
     assert "VIDEO_REPLICA_PG_POOL_MAX" in compose
@@ -150,6 +158,8 @@ def test_api_wiring_matches_nginx_and_health_contract() -> None:
     compose = _compose_text()
     nginx = NGINX.read_text(encoding="utf-8")
     assert "127.0.0.1:8001:8000" in compose and "127.0.0.1:8002:8000" in compose
+    # 缺尾斜线的公司管理链接必须保留入口和公司短码。
+    assert "return 301 /admin/$is_args$args;" in nginx
     assert "127.0.0.1:8001" in nginx and "127.0.0.1:8002" in nginx
     # Health checks: db pg_isready; api /health via the in-image python.
     assert "pg_isready" in compose
@@ -281,7 +291,9 @@ def test_container_health_probe_preserves_ingress_headers_and_fails_on_not_ready
         thread.join(timeout=5)
 
 
-def test_readiness_probe_headers_pass_production_boundary_without_bypassing_it(monkeypatch) -> None:
+def test_readiness_probe_headers_pass_production_boundary_without_bypassing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from fastapi.testclient import TestClient
 
     from app import main as main_module
@@ -338,6 +350,41 @@ def test_readme_documents_log_rotation_and_retention() -> None:
     assert "max-size" in readme and "max-file" in readme
     assert "/var/lib/docker/containers" in readme
     assert "logs --since" in readme and "logs -f" in readme
+
+
+def test_api_services_carry_memory_ceiling_but_data_store_does_not() -> None:
+    """2026-12-18：API 进程内同步转码 4K 素材，ffmpeg 被内核 OOM 杀时占 1.78–2.12GB；
+    两个转码并行时整机进入交换分区抖动，两台 API 连接池耗尽、全站 500。API 容器
+    设上限后，失控的转码只死在自己的容器内，由重启策略拉起；数据库不设上限——
+    它是唯一真源，绝不能被 OOM 杀。"""
+    for service in ("api-1", "api-2"):
+        limit = re.search(r"(?m)^    mem_limit: (\d+)m$", _service_block(service))
+        assert limit is not None, f"{service} 必须声明 mem_limit"
+        # 2048m 的依据：api 常驻实测 0.4–0.63GB，加一次 2K 成片归档规范化 709MB
+        # （本机实测），再留 HDR 浮点管线的余量；低于此会把合法归档误杀。
+        assert int(limit.group(1)) == 2048, service
+    assert "mem_limit" not in _service_block("db")
+    # 上限是运维口径的一部分：手册必须写明数值与调整方法。
+    readme = README.read_text(encoding="utf-8")
+    assert "mem_limit" in readme and "2048m" in readme
+
+
+def test_api_memory_ceiling_also_caps_swap() -> None:
+    """只设 mem_limit 时，Docker 默认还允许容器再用等量的 swap。事故宿主有 2GB
+    swap，空闲时就用着 1.4GB——超限的转码会先进交换分区抖动而不是被杀，正是要
+    消除的现象。memswap_limit 与 mem_limit 相等即对该容器禁用 swap，超限时立刻
+    OOM，只死自己。宿主是 cgroup v2 且 docker info 的 SwapLimit 为 true（2026-12-18
+    实查），该字段可生效。"""
+    for service in ("api-1", "api-2"):
+        block = _service_block(service)
+        limit = re.search(r"(?m)^    mem_limit: (\d+)m$", block)
+        swap = re.search(r"(?m)^    memswap_limit: (\d+)m$", block)
+        assert swap is not None, f"{service} 必须声明 memswap_limit，否则超限转码先进 swap"
+        assert limit is not None and swap.group(1) == limit.group(1), service
+    for service in ("db", "worker-1"):
+        assert "memswap_limit" not in _service_block(service)
+    readme = README.read_text(encoding="utf-8")
+    assert "memswap_limit" in readme
 
 
 def test_customer_rollout_excludes_historical_sqlite_tooling() -> None:

@@ -12,6 +12,8 @@ import type {
   GenerationVersionState,
   PromptOptimizeResult,
 } from "../api";
+import type { OpeningShotWindow } from "../openingFrame";
+import { isOpeningFrame } from "../openingFrame";
 import {
   DEFAULT_OPENING_ACTION,
   type FinalReplicaSnapshot,
@@ -168,6 +170,7 @@ function FinalHarness({
   duration = 4,
   sourceDuration = 4,
   sourceFrameTimestamp = 0,
+  firstShotWindow,
   restoreEnabled = true,
   initialText = "",
   initialSnapshot = null,
@@ -178,6 +181,7 @@ function FinalHarness({
   duration?: number;
   sourceDuration?: number;
   sourceFrameTimestamp?: number;
+  firstShotWindow?: OpeningShotWindow | null;
   restoreEnabled?: boolean;
   initialText?: string;
   initialSnapshot?: FinalReplicaSnapshot | null;
@@ -190,6 +194,7 @@ function FinalHarness({
       <ReplicaFinalPromptControls
         sourceDuration={sourceDuration}
         sourceFrameTimestamp={sourceFrameTimestamp}
+        firstShotWindow={firstShotWindow}
         restoreEnabled={restoreEnabled}
         input={{
           projectId: "project",
@@ -765,7 +770,7 @@ describe("最终提示词后置", () => {
     expect(screen.getByLabelText("开场衔接")).toBeInTheDocument();
   });
 
-  // 服务端把「未知时间戳」(-1) 与「中段帧」(>0.25) 一起判为必须填开场衔接。前端曾把
+  // 服务端把「未知时间戳」(-1) 与「后段帧」(超过开场容差) 一起判为必须填开场衔接。前端曾把
   // 未知当成 0（视频开头），于是该必填时输入框折叠进高级设置，用户点合成必然撞 409
   // 却看不到修正入口。草稿里的时间戳没有恢复路径，未知是常态而非边缘情况。
   it("时间戳未知时按服务端口径要求开场衔接，不折叠进高级设置", () => {
@@ -803,6 +808,58 @@ describe("最终提示词后置", () => {
     );
 
     view.rerender(<FinalHarness sourceFrameTimestamp={0} />);
+    expect(screen.getByLabelText("开场衔接（可选）")).toHaveValue("");
+  });
+
+  // 开场容差放宽到 1 秒，与服务端一致：0.5 秒的画面仍算开场，不要求开场衔接。
+  it("开场 1 秒内的画面不要求开场衔接", () => {
+    const view = render(<FinalHarness sourceFrameTimestamp={0.5} />);
+    expect(screen.getByLabelText("开场衔接（可选）")).toHaveValue("");
+
+    view.rerender(<FinalHarness sourceFrameTimestamp={1.2} />);
+    expect(screen.getByLabelText("开场衔接")).toHaveValue(
+      DEFAULT_OPENING_ACTION,
+    );
+  });
+
+  it.each([
+    [0, true],
+    [0.5, true],
+    [1, true],
+    [1.2, false],
+    [-1, false],
+    [undefined, false],
+  ])("开场帧判定：%s 秒 → %s", (timestamp, expected) => {
+    expect(isOpeningFrame(timestamp)).toBe(expected);
+  });
+
+  // 第一镜头不足 1 秒时，1 秒内却已到第二镜头的画面在服务端合成时要求开场衔接。
+  // 页面把第一镜头时间窗交给最后一步，按同一规则提前显示输入框，不让客户点了合成才被拦。
+  it("容差内但不在第一镜头的画面直接显示开场衔接", () => {
+    render(
+      <FinalHarness
+        sourceFrameTimestamp={0.8}
+        firstShotWindow={{ start_time: 0, end_time: 0.5 }}
+      />,
+    );
+    expect(screen.getByLabelText("开场衔接")).toHaveValue(
+      DEFAULT_OPENING_ACTION,
+    );
+    expect(screen.queryByLabelText("开场衔接（可选）")).toBeNull();
+  });
+
+  it("拿到第一镜头时间窗后，片头黑场之后的画面仍按开场画面处理", () => {
+    render(
+      <FinalHarness
+        sourceFrameTimestamp={0.8}
+        firstShotWindow={{ start_time: 0.6, end_time: 3 }}
+      />,
+    );
+    expect(screen.getByLabelText("开场衔接（可选）")).toHaveValue("");
+  });
+
+  it("第一镜头时间窗读不出时只看开场容差", () => {
+    render(<FinalHarness sourceFrameTimestamp={0.8} firstShotWindow={null} />);
     expect(screen.getByLabelText("开场衔接（可选）")).toHaveValue("");
   });
 

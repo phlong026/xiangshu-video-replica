@@ -1879,3 +1879,118 @@ def test_regular_published_list_returns_next_visibility_boundary(
     assert (target in {item["videoId"] for item in refreshed.json()["items"]}) is (
         boundary == "start"
     )
+
+
+@pytest.mark.parametrize(
+    ("fixture", "path", "service"),
+    [
+        ("search_client", "search", "viral_search"),
+        ("search_refresh_client", "search/refresh", "viral_search_refresh"),
+        ("source_client", "videos/source", "viral_search_refresh"),
+    ],
+)
+@pytest.mark.parametrize("failed", [False, True])
+def test_viral_response_owns_accepted_round(
+    request: pytest.FixtureRequest,
+    route_state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture: str,
+    path: str,
+    service: str,
+    failed: bool,
+) -> None:
+    from collections.abc import Callable
+    from typing import Any, cast
+
+    from fastapi.testclient import TestClient
+
+    from app.billing_meter import meter_call
+    from app.usage_billing import accept_operation, finish_operation
+    from app.viral_tikhub import ViralSourceError
+
+    http = request.getfixturevalue(fixture)
+    login = cast(Callable[[TestClient, str], tuple[dict[str, str], str]], account)
+    headers, uid = login(http, "viral_round")
+    video_id = f"v-{uid}"
+    with psycopg.connect(route_state) as raw:
+        _seed_source_video(raw, uid, platform="douyin", video_id=video_id)
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits) "
+            "VALUES('viral_search',true,2) ON CONFLICT(service) "
+            "DO UPDATE SET enabled=true,unit_credits=2"
+        )
+
+    def upstream() -> None:
+        # 同键并发重放先结束首单，随后发起下一轮。迟到回包必须只处理自己的订单。
+        with meter_call("viral_data"):
+            with psycopg.connect(route_state) as raw:
+                conn = BusinessConnection.postgres(raw)
+                row = raw.execute(
+                    "SELECT id,source_id,request_fingerprint FROM billing_operations "
+                    "WHERE user_id=%s AND service=%s",
+                    (uid, service),
+                ).fetchone()
+                assert row is not None
+                first, source_id, fingerprint = row
+                finish_operation(conn, operation_id=first, units=1, succeeded=True)
+                accept_operation(
+                    conn,
+                    user_id=uid,
+                    service=service,
+                    source_id=source_id,
+                    request_fingerprint=fingerprint,
+                    units=1,
+                    billing_round=2,
+                )
+            if failed:
+                raise ViralSourceError("迟到的失败响应")
+
+    class Stub(_SearchStub, _SourceStub):
+        def __init__(self) -> None:
+            _SourceStub.__init__(self)
+            self.calls = []
+
+        def douyin_search_page(self, **kwargs: Any) -> Any:
+            upstream()
+            search = cast(Callable[..., Any], super().douyin_search_page)
+            return search(**kwargs)
+
+        def douyin_refresh(self, **kwargs: Any) -> Any:
+            upstream()
+            return super().douyin_refresh(**kwargs)
+
+    stub = Stub()
+    if path == "search":
+        _patch_search_infra(monkeypatch)
+        _use_search_stub(http, stub)
+        body = {"platform": "douyin", "keyword": "农村建房"}
+    else:
+        body = {"platform": "douyin", "videoId": video_id}
+        if path == "search/refresh":
+            _patch_refresh_infra(monkeypatch)
+            _use_refresh_stub(http, stub)
+        else:
+            _use_source_stub(http, stub)
+    response = http.post(
+        f"/api/viral/{path}", headers={**headers, "Idempotency-Key": "k"}, json=body
+    )
+    assert response.status_code == (503 if failed else 200), response.text
+    if not failed:
+        assert response.json()["billing"] == {"charged": 2, "unit": "call"}
+    with psycopg.connect(route_state) as raw:
+        rows = raw.execute(
+            "SELECT id,state,charged_credits FROM billing_operations "
+            "WHERE user_id=%s AND service=%s ORDER BY billing_round",
+            (uid, service),
+        ).fetchall()
+        assert [row[1:] for row in rows] == [("SUCCEEDED", 2), ("PENDING", 0)]
+        assert raw.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s", (uid,)
+        ).fetchone() == (46, 2)
+        assert raw.execute(
+            "SELECT operation_id FROM billing_attempts WHERE operation_id=%s", (rows[0][0],)
+        ).fetchall() == [(rows[0][0],)]
+        if path == "search" and not failed:
+            assert raw.execute(
+                "SELECT id FROM viral_search_events WHERE user_id=%s", (uid,)
+            ).fetchall() == [(rows[0][0],)]

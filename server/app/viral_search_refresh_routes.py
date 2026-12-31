@@ -19,9 +19,13 @@ from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
 from app.media_routes import api_base_url, get_media_storage
 from app.permissions import require_not_auditor
-from app.usage_billing import finish_source
+from app.usage_billing import finish_operation
 from app.viral_routes import _require_client_enabled
-from app.viral_search import archive_search_covers_bounded
+from app.viral_search import (
+    archive_search_covers_bounded,
+    release_viral_operation,
+    reserve_search_operation,
+)
 from app.viral_search_routes import require_priced_viral_service
 from app.viral_store import get_viral_video, update_viral_cover, upsert_viral_videos
 from app.viral_tikhub import (
@@ -110,7 +114,6 @@ def refresh_viral_video(
     （fenced_pg_transaction 在行锁下复核会话并抛 401），此处无需预解析。
     """
     _require_client_enabled()
-    from app.usage_billing import accept_operation
 
     key = (idempotency_key or "").strip()
     if not key or len(key) > 128:
@@ -186,31 +189,18 @@ def refresh_viral_video(
             fingerprint = f"{payload.platform}:{payload.videoId}:{key}"
             # 预留计费。只有 PENDING（在途重试）复用轮次；SUCCEEDED 也开
             # 新一轮，保证每一次真实外呼都对应一次扣费。
-            latest = conn.execute(
-                "SELECT billing_round, state FROM billing_operations "
-                "WHERE user_id=%s AND service=%s "
-                "AND source_id=%s ORDER BY billing_round DESC LIMIT 1",
-                (actor.id, REFRESH_SERVICE, source_id),
-            ).fetchone()
-            billing_round = 1
-            if latest is not None:
-                billing_round = int(latest["billing_round"])
-                if str(latest["state"]) != "PENDING":
-                    billing_round += 1
-            # 返回值按仓库既有惯例丢弃：结算走 source_id + service 定位
-            # （见 usage_billing.finish_source），与其余 10 处调用点一致。
-            accept_operation(
+            operation_id = reserve_search_operation(
                 conn,
                 user_id=actor.id,
                 service=REFRESH_SERVICE,
                 source_id=source_id,
-                units=1,
-                billing_round=billing_round,
                 request_fingerprint=fingerprint,
             )
             storage = get_media_storage(conn)
     try:
-        with billing_context(source_id):
+        with billing_context(
+            source_id, user_id=actor.id, source_kind=REFRESH_SERVICE, operation_id=operation_id
+        ):
             # 重新外呼获取最新数据
             videos = client.douyin_refresh(platform=payload.platform, video_id=payload.videoId)
             # 搜索是按「ID 当关键词」模拟的：只有返回列表里精确命中请求的
@@ -224,37 +214,13 @@ def refresh_viral_video(
                     f"No matching record returned for {payload.platform}:{payload.videoId}"
                 )
     except ViralSourceError as exc:
-        # 外呼失败释放预留
-        with db.write() as (fail_conn, _fail_actor):
-            with fail_conn:
-                latest = fail_conn.execute(
-                    "SELECT state FROM billing_operations WHERE service=%s "
-                    "AND source_id=%s AND user_id=%s "
-                    "ORDER BY billing_round DESC LIMIT 1 FOR UPDATE",
-                    (REFRESH_SERVICE, source_id, actor.id),
-                ).fetchone()
-                if latest is not None and str(latest["state"]) == "PENDING":
-                    finish_source(
-                        fail_conn, source_id, units=0, succeeded=False, service=REFRESH_SERVICE
-                    )
+        release_viral_operation(db, operation_id)
         raise HTTPException(
             status_code=503,
             detail={"code": "VIRAL_SEARCH_REFRESH_UPSTREAM_FAILED", "message": str(exc)},
         ) from exc
     except Exception:
-        # Fallback: release reserved credits for all unexpected exceptions
-        with db.write() as (fail_conn, _fail_actor):
-            with fail_conn:
-                latest = fail_conn.execute(
-                    "SELECT state FROM billing_operations WHERE service=%s "
-                    "AND source_id=%s AND user_id=%s "
-                    "ORDER BY billing_round DESC LIMIT 1 FOR UPDATE",
-                    (REFRESH_SERVICE, source_id, actor.id),
-                ).fetchone()
-                if latest is not None and str(latest["state"]) == "PENDING":
-                    finish_source(
-                        fail_conn, source_id, units=0, succeeded=False, service=REFRESH_SERVICE
-                    )
+        release_viral_operation(db, operation_id)
         raise
     # 封面归档并 upsert 视频数据。用限时版：无界版在源站图床挂起时会无限
     # 拖住整个刷新结果落库；超时保留源站封面链接兜底（CoverEnricher 的
@@ -279,15 +245,7 @@ def refresh_viral_video(
             # 成功交付必须结算：与 persist_viral_search 同一约定。原先只读
             # charged_credits 而不结算，计费单永远停在 PENDING —— 返回值恒为 0，
             # 且预留在 reserved_credits 里永不释放（客户积分被长期占住）。
-            finish_source(conn, source_id, units=1, succeeded=True, service=REFRESH_SERVICE)
-            charged = int(
-                conn.execute(
-                    "SELECT charged_credits FROM billing_operations "
-                    "WHERE service=%s AND source_id=%s AND user_id=%s "
-                    "ORDER BY billing_round DESC LIMIT 1",
-                    (REFRESH_SERVICE, source_id, actor.id),
-                ).fetchone()[0]
-            )
+            charged = finish_operation(conn, operation_id=operation_id, units=1, succeeded=True)
     return ViralSearchRefreshResponse(
         video=_search_item(updated_video, has_copy=False),
         billing=ViralSearchRefreshBilling(charged=charged, unit=SERVICES[REFRESH_SERVICE].unit),

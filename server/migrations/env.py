@@ -186,7 +186,20 @@ def run_migrations_online() -> None:
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
+            migration = context.get_context()
+            from_merge = connection.dialect.name == "postgresql" and (
+                migration.get_current_heads()
+                in {("20261227T1300_merge_admin_billing",), ("20261231T1000_tenants",)}
+            )
             context.run_migrations()
+            # 本次分叉的账务侧只有一个修订。只拦截它和管理侧并存的状态，
+            # 不能把更早版本原有的并行修订误判为账务回退未完成。
+            heads = migration.get_current_heads() if from_merge else ()
+            if len(heads) > 1 and "20261226T1000_billing_task_facts" in heads:
+                raise RuntimeError(
+                    "rollback would leave multiple revisions; use the branch-qualified "
+                    "downgrade in the customer deployment runbook"
+                )
 
 
 if context.is_offline_mode():

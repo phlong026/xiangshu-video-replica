@@ -335,3 +335,36 @@ def test_blocks_delete_with_project_selection(scene_db: str) -> None:
             "(SELECT count(*) FROM character_personas WHERE id='persona-1')"
         ).fetchone()
     assert tuple(counts) == (1, 1)
+
+
+def test_blocks_delete_when_only_project_main_character_binding_exists(scene_db: str) -> None:
+    """项目只把场景造型选为主角、尚未确认参考图时，删除必须被拦下。"""
+    dsn = scene_db
+    _reset(dsn)
+    _seed_scene_look(dsn)
+    with psycopg.connect(dsn, autocommit=True) as pg:
+        pg.execute(
+            "INSERT INTO projects (id, owner_user_id, name) VALUES "
+            "('project-main', 'user_1', '场景主角项目')"
+        )
+        pg.execute(
+            "INSERT INTO project_main_characters (project_id, character_id, "
+            "character_version_id, selected_by_user_id) VALUES "
+            "('project-main', NULL, 'version-1', 'user_1')"
+        )
+
+    with pytest.raises(HTTPException) as exc:
+        _attempt_delete(dsn)
+    assert exc.value.status_code == 409
+    assert exc.value.detail["code"] == "SCENE_LOOK_IN_USE"
+    assert "场景主角项目" in exc.value.detail["message"]
+    with psycopg.connect(dsn) as pg:
+        binding = pg.execute(
+            "SELECT character_version_id FROM project_main_characters WHERE project_id = %s",
+            ("project-main",),
+        ).fetchone()
+        persona = pg.execute(
+            "SELECT count(*) FROM character_personas WHERE id = 'persona-1'"
+        ).fetchone()
+    assert binding is not None and binding[0] == "version-1"
+    assert persona is not None and persona[0] == 1

@@ -12,12 +12,13 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, LiteralString, cast
 from uuid import uuid4
 
 import psycopg
 
 from app import content_store
+from app.billing_catalog import CreditOverflow
 from app.db_portable import BusinessConnection
 from app.external_calls import external_call_context, parse_provider_error
 from app.generation import (
@@ -37,25 +38,17 @@ from app.hifly import (
 from app.internal_billing import finalize_oral_billing, release_oral_queue_slot
 from app.media import storage_key_from_uri
 from app.media_tools import (
-    FFMPEG_TIMEOUT_SECONDS,
     MediaToolFailed,
     MediaToolUnavailable,
     MediaValidationFailed,
     inspect_media_bytes,
     normalize_audio_to_mp3,
-    normalize_generated_video,
 )
 from app.oral import DEFAULT_VOICE_LANGUAGE, oral_vendor_title
+from app.oral_delivery import confirmed_result, matches_order
 from app.storage import StorageAdapter, StoredObject
 
 logger = logging.getLogger(__name__)
-ORAL_ARCHIVE_MAX_BYTES = 512 * 1024 * 1024
-# 长成片的全解码校验会撞上短视频的 600 秒预算。租约还要覆盖下载、探测和上传，
-# 否则其它 worker 会在媒体处理中途把本次归档隔离。缺时长时先按长成片留足时间。
-_ORAL_LONG_ARCHIVE_AFTER_SECONDS = 120
-_ORAL_LONG_ARCHIVE_NORMALIZE_SECONDS = 30 * 60
-_ORAL_LONG_ARCHIVE_LEASE_SECONDS = 60 * 60
-
 # 与 generation 侧的 GENERATION_MAX_POLL_AGE_SECONDS 同款看播：供应商任务停在
 # 非终态超过该窗口即转入 SUBMISSION_UNCERTAIN 并释放队列槽。口播 RUNNING 占住
 # 用户唯一公平队列槽与全平台共享生成额度，没有这个上限，供应商侧两个卡死任务
@@ -82,7 +75,7 @@ OralWorkKind = Literal[
     "task_poll",
     "task_archive",
 ]
-OralOutcome = Literal["submitted", "waiting", "uncertain", "failed", "ready", "archive"]
+OralOutcome = Literal["submitted", "waiting", "uncertain", "failed", "ready", "invalid"]
 
 
 @dataclass(frozen=True)
@@ -93,6 +86,14 @@ class OralWorkLease:
     lease_token: str
     attempt_count: int
     row: dict[str, Any]
+
+    @property
+    def billing_service(self) -> str:
+        if self.kind.startswith("avatar"):
+            return "avatar_clone"
+        if self.kind.startswith("voice"):
+            return "voice_clone"
+        return "oral"
 
 
 @dataclass(frozen=True)
@@ -150,7 +151,7 @@ def _claim_row(
 
 
 def _quarantine_expired_submissions(conn: BusinessConnection, now: str) -> None:
-    for table in ("oral_avatars", "oral_voices"):
+    for table, service in (("oral_avatars", "avatar_clone"), ("oral_voices", "voice_clone")):
         stopped = conn.execute(
             f"""
             UPDATE {table}
@@ -158,14 +159,21 @@ def _quarantine_expired_submissions(conn: BusinessConnection, now: str) -> None:
                 lease_expires_at = NULL, error_message = %s,
                 updated_at = CURRENT_TIMESTAMP
             WHERE submission_state = 'SUBMITTING' AND lease_expires_at <= %s
-            RETURNING id
+            RETURNING id, owner_user_id
             """,  # noqa: S608 - fixed table names
             ("供应商提交结果未知，已停止自动重试", now),
         ).fetchall()
         from app.usage_billing import finish_source
 
         for clone in stopped:
-            finish_source(conn, str(clone["id"]), units=0, succeeded=False)
+            finish_source(
+                conn,
+                str(clone["id"]),
+                units=0,
+                succeeded=False,
+                service=service,
+                user_id=str(clone["owner_user_id"]),
+            )
     uncertain_tasks = conn.execute(
         """
         UPDATE oral_tasks
@@ -188,7 +196,7 @@ def _quarantine_expired_submissions(conn: BusinessConnection, now: str) -> None:
         WHERE status = 'ARCHIVING' AND lease_expires_at <= %s
         RETURNING id
         """,
-        ("成片归档中断，可安全重试归档", now),
+        ("成片链接获取中断，请重新获取", now),
     ).fetchall()
     for row in interrupted_archives:
         release_oral_queue_slot(conn, oral_task_id=str(row["id"]))
@@ -205,6 +213,10 @@ def _pg_oral_submit_candidate(
     per-user cursor slot and the cross-type concurrency ceiling, but full
     round-robin ordering across generation and oral queues remains follow-up.
     """
+    # No queued rows means no cursor to seed. This is only a negative
+    # shortcut; every actual claim still takes the shared capacity lock.
+    if conn.execute("SELECT 1 FROM oral_tasks WHERE status = 'QUEUED' LIMIT 1").fetchone() is None:
+        return None
     runtime = read_runtime_limits(conn)
     if not shared_generation_capacity_available(
         conn,
@@ -268,12 +280,6 @@ def _pg_oral_submit_candidate(
         (str(owner["user_id"]), now_text, now_text),
     ).fetchone()
     return None if task is None else dict(task)
-
-
-def _archive_normalize_timeout(duration_sec: Any) -> int:
-    if duration_sec is None or float(duration_sec) > _ORAL_LONG_ARCHIVE_AFTER_SECONDS:
-        return _ORAL_LONG_ARCHIVE_NORMALIZE_SECONDS
-    return FFMPEG_TIMEOUT_SECONDS
 
 
 def claim_oral_work(
@@ -347,13 +353,6 @@ def claim_oral_work(
                 if status == "QUEUED"
                 else "status = status"
             )
-            task_expires = expires
-            if (
-                kind == "task_archive"
-                and _archive_normalize_timeout(row.get("duration_sec")) > FFMPEG_TIMEOUT_SECONDS
-            ):
-                archive_lease_seconds = max(lease_seconds, _ORAL_LONG_ARCHIVE_LEASE_SECONDS)
-                task_expires = _iso(now + timedelta(seconds=archive_lease_seconds))
             lease_token = uuid4().hex
             attempt_count = _claim_row(
                 conn,
@@ -363,7 +362,7 @@ def claim_oral_work(
                 current_state_sql="status = %s",
                 current_state_params=(status,),
                 assignments=assignments,
-                lease_expires_at=task_expires,
+                lease_expires_at=expires,
             )
             if attempt_count is not None:
                 if status == "QUEUED" and conn.is_postgres:
@@ -594,43 +593,25 @@ def _perform_oral_work(
                 _, reason = parse_provider_error(json.dumps(voice_snapshot.raw), provider="hifly")
                 return OralWorkResult("failed", message=reason or "声音服务返回失败，未附原因")
             return OralWorkResult("waiting")
-        if lease.kind == "task_poll":
+        if lease.kind in ("task_poll", "task_archive"):
+            # 老任务的 ARCHIVING 仅复查原订单，不再取回、转码或存储成片。
+            if not row.get("vendor_task_id"):
+                return OralWorkResult("invalid")
             video_snapshot = vendor.video_task(str(row["vendor_task_id"]))
-            if video_snapshot.status == "DONE" and video_snapshot.video_url:
+            if video_snapshot.status == "DONE":
+                if not confirmed_result(row, video_snapshot):
+                    return OralWorkResult("invalid")
                 return OralWorkResult(
-                    "archive",
+                    "ready",
                     provider_result_url=video_snapshot.video_url,
                     duration_sec=video_snapshot.duration,
                 )
             if video_snapshot.status == "FAILED":
+                if not matches_order(row, video_snapshot):
+                    return OralWorkResult("invalid")
                 _, reason = parse_provider_error(json.dumps(video_snapshot.raw), provider="hifly")
                 return OralWorkResult("failed", message=reason or "生成服务返回失败，未附原因")
             return OralWorkResult("waiting")
-        if lease.kind == "task_archive":
-            result_url = str(row["provider_result_url"] or "")
-            if not result_url:
-                return OralWorkResult("failed", message="口播成片地址缺失")
-            content = vendor.download(result_url)
-            verified = inspect_media_bytes(content, suffix=".mp4", expected_type="video")
-            if verified.width is None or verified.height is None:
-                return OralWorkResult("failed", message="口播成片尺寸无效")
-            normalized = normalize_generated_video(
-                content,
-                target_width=verified.width,
-                target_height=verified.height,
-                max_bytes=ORAL_ARCHIVE_MAX_BYTES,
-                # Archive validation must not invent a duration limit after
-                # the task has already been accepted and reserved.
-                max_duration_seconds=float("inf"),
-                timeout_seconds=_archive_normalize_timeout(row.get("duration_sec")),
-            )
-            stored = storage.put_object(
-                f"generation-results/oral/{lease.record_id}/attempt-{lease.attempt_count}-"
-                f"{lease.lease_token}.mp4",
-                normalized.content,
-                content_type="video/mp4",
-            )
-            return OralWorkResult("ready", stored=stored, duration_sec=normalized.duration_seconds)
     except MediaValidationFailed:
         logger.warning("oral media validation failed: kind=%s", lease.kind)
         return OralWorkResult("failed", message=_invalid_media_message(lease.kind))
@@ -649,8 +630,6 @@ def _perform_oral_work(
             lease.kind,
             type(exc).__name__,
         )
-        if lease.kind == "task_archive":
-            return OralWorkResult("failed", message="口播成片归档失败")
         if lease.kind.endswith("submit"):
             return OralWorkResult("uncertain", message="口播任务提交结果未知")
         return OralWorkResult("waiting")
@@ -670,7 +649,7 @@ def _perform_submission(
         extension = "png" if image_source else "mp4"
         # 本地只校验可解码，时长/编码/分辨率等约束交给厂商（错误码 2014/2015 已在
         # hifly._VENDOR_CODE_MESSAGES 中给出可操作提示）。历史经验（分身素材本地
-        # 臆造时长门禁会误杀边缘素材，见 task_archive 的同类注释）表明此处不宜硬校验；
+        # 臆造时长门禁会误杀边缘素材）表明此处不宜硬校验；
         # 前端已前置展示文档约束 5s~30min / H.264 / 360p~4K。
         inspect_media_bytes(
             content,
@@ -741,8 +720,6 @@ def _perform_submission(
 def _invalid_media_message(kind: OralWorkKind) -> str:
     if kind == "voice_poll":
         return "声音克隆试听文件无效"
-    if kind == "task_archive":
-        return "口播成片文件无效"
     if kind == "avatar_submit":
         return "分身素材无法解码，请重新上传"
     if kind == "voice_submit":
@@ -831,230 +808,181 @@ def finalize_oral_work(
     )
     now = _now()
     retry_at = _iso(now + timedelta(seconds=15))
+
+    submitting = lease.kind.endswith("submit")
+    if submitting:
+        phase, expected = "submission", "SUBMITTING"
+    elif lease.kind == "task_archive":
+        phase, expected = "archive", "ARCHIVING"
+    else:
+        phase, expected = ("poll" if table == "oral_tasks" else "clone"), "RUNNING"
+    state_column = "submission_state" if submitting and table != "oral_tasks" else "status"
+
+    def transition(assignments: LiteralString, *values: object) -> None:
+        cursor = conn.execute(
+            f"""
+            UPDATE {table}
+            SET {assignments}, lease_owner = NULL, lease_expires_at = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s AND {state_column} = %s AND lease_owner = %s AND attempt_count = %s
+            """,  # noqa: S608 - fixed internal table, column and SET literals
+            (*values, lease.record_id, expected, lease.lease_token, lease.attempt_count),
+        )
+        if cursor.rowcount != 1:
+            raise OralLeaseLostError(f"oral {phase} lease was lost")
+
+    def save_asset(stored: StoredObject, kind: str, content_type: str) -> str:
+        asset_id = str(uuid4())
+        conn.execute(
+            """
+            INSERT INTO assets (
+                id, project_id, kind, storage_uri, sha256, size_bytes,
+                content_type, created_by_user_id
+            ) VALUES (%s, NULL, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                asset_id,
+                kind,
+                stored.uri,
+                stored.sha256,
+                stored.size,
+                content_type,
+                lease.row["owner_user_id"],
+            ),
+        )
+        return asset_id
+
     with conn:
         if table == "oral_tasks":
             lock_shared_generation_capacity(conn)
-        if lease.kind.endswith("submit"):
+        if submitting:
             if result.outcome == "submitted":
                 if table == "oral_tasks":
-                    sql = """
-                        UPDATE oral_tasks SET status = 'RUNNING', submission_state = 'SUBMITTED',
-                            provider_charge_state = 'CHARGED', vendor_task_id = %s,
-                            submitted_at = %s,
-                            lease_owner = NULL, lease_expires_at = NULL,
-                            next_attempt_at = %s, error_message = NULL,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE id = %s AND status = 'SUBMITTING' AND lease_owner = %s
-                          AND attempt_count = %s
-                    """
-                    params: tuple[object, ...] = (
+                    transition(
+                        """status = 'RUNNING', submission_state = 'SUBMITTED',
+                           provider_charge_state = 'CHARGED', vendor_task_id = %s,
+                           submitted_at = %s, next_attempt_at = %s, error_message = NULL""",
                         result.provider_task_id,
                         _iso(now),
                         retry_at,
-                        lease.record_id,
-                        lease.lease_token,
-                        lease.attempt_count,
                     )
                 else:
-                    sql = f"""
-                        UPDATE {table} SET status = 'RUNNING', submission_state = 'SUBMITTED',
-                            vendor_task_id = %s, lease_owner = NULL, lease_expires_at = NULL,
-                            next_attempt_at = %s, error_message = NULL,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE id = %s AND submission_state = 'SUBMITTING' AND lease_owner = %s
-                          AND attempt_count = %s
-                    """  # noqa: S608 - fixed table
-                    params = (
+                    transition(
+                        """status = 'RUNNING', submission_state = 'SUBMITTED',
+                           vendor_task_id = %s, next_attempt_at = %s, error_message = NULL""",
                         result.provider_task_id,
                         retry_at,
-                        lease.record_id,
-                        lease.lease_token,
-                        lease.attempt_count,
                     )
-                cursor = conn.execute(sql, params)
-            else:
-                uncertain = result.outcome == "uncertain"
-                if table == "oral_tasks":
-                    status = "SUBMISSION_UNCERTAIN" if uncertain else "FAILED"
-                    submission = "SUBMISSION_UNKNOWN" if uncertain else "FAILED"
-                    cursor = conn.execute(
-                        """
-                        UPDATE oral_tasks SET status = %s, submission_state = %s,
-                            provider_charge_state = %s,
-                            lease_owner = NULL, lease_expires_at = NULL,
-                            next_attempt_at = NULL, error_message = %s,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE id = %s AND status = 'SUBMITTING' AND lease_owner = %s
-                          AND attempt_count = %s
-                        """,
-                        (
-                            status,
-                            submission,
-                            "UNKNOWN" if uncertain else "NOT_CHARGED",
-                            result.message,
-                            lease.record_id,
-                            lease.lease_token,
-                            lease.attempt_count,
-                        ),
-                    )
-                else:
-                    submission = "SUBMISSION_UNKNOWN" if uncertain else "FAILED"
-                    status = "FAILED"
-                    cursor = conn.execute(
-                        f"""
-                        UPDATE {table} SET status = %s, submission_state = %s,
-                            lease_owner = NULL, lease_expires_at = NULL,
-                            next_attempt_at = NULL, error_message = %s,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE id = %s AND submission_state = 'SUBMITTING' AND lease_owner = %s
-                          AND attempt_count = %s
-                        """,  # noqa: S608 - fixed table
-                        (
-                            status,
-                            submission,
-                            result.message,
-                            lease.record_id,
-                            lease.lease_token,
-                            lease.attempt_count,
-                        ),
-                    )
-                if cursor.rowcount == 1 and table == "oral_tasks":
-                    if uncertain:
-                        release_oral_queue_slot(conn, oral_task_id=lease.record_id)
-                    else:
-                        finalize_oral_billing(conn, oral_task_id=lease.record_id)
-            if cursor.rowcount != 1:
-                raise OralLeaseLostError("oral submission lease was lost")
-            if table != "oral_tasks" and result.outcome != "submitted":
-                from app.usage_billing import finish_source
+                return
 
-                finish_source(conn, lease.record_id, units=0, succeeded=False)
-            return
-
-        if lease.kind in {"avatar_poll", "voice_poll"}:
-            if result.outcome == "waiting":
-                cursor = conn.execute(
-                    f"""
-                    UPDATE {table} SET lease_owner = NULL, lease_expires_at = NULL,
-                        next_attempt_at = %s, updated_at = CURRENT_TIMESTAMP
-                    WHERE id = %s AND status = 'RUNNING' AND lease_owner = %s
-                      AND attempt_count = %s
-                    """,  # noqa: S608
-                    (retry_at, lease.record_id, lease.lease_token, lease.attempt_count),
+            uncertain = result.outcome == "uncertain"
+            submission = "SUBMISSION_UNKNOWN" if uncertain else "FAILED"
+            if table == "oral_tasks":
+                transition(
+                    """status = %s, submission_state = %s, provider_charge_state = %s,
+                       next_attempt_at = NULL, error_message = %s""",
+                    "SUBMISSION_UNCERTAIN" if uncertain else "FAILED",
+                    submission,
+                    "UNKNOWN" if uncertain else "NOT_CHARGED",
+                    result.message,
                 )
-            elif result.outcome == "failed":
-                cursor = conn.execute(
-                    f"""
-                    UPDATE {table} SET status = 'FAILED', submission_state = 'FAILED',
-                        lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
-                        error_message = %s, updated_at = CURRENT_TIMESTAMP
-                    WHERE id = %s AND status = 'RUNNING' AND lease_owner = %s
-                      AND attempt_count = %s
-                    """,  # noqa: S608
-                    (
-                        result.message,
-                        lease.record_id,
-                        lease.lease_token,
-                        lease.attempt_count,
-                    ),
+                if uncertain:
+                    release_oral_queue_slot(conn, oral_task_id=lease.record_id)
+                else:
+                    finalize_oral_billing(conn, oral_task_id=lease.record_id)
+                return
+            transition(
+                """status = 'FAILED', submission_state = %s,
+                   next_attempt_at = NULL, error_message = %s""",
+                submission,
+                result.message,
+            )
+
+        elif table != "oral_tasks":
+            if result.outcome == "waiting":
+                transition("next_attempt_at = %s", retry_at)
+                return
+            if result.outcome == "failed":
+                transition(
+                    """status = 'FAILED', submission_state = 'FAILED',
+                       next_attempt_at = NULL, error_message = %s""",
+                    result.message,
                 )
             elif lease.kind == "avatar_poll":
-                cursor = conn.execute(
-                    """
-                    UPDATE oral_avatars SET status = 'READY', vendor_avatar_id = %s,
-                        lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
-                        error_message = NULL, updated_at = CURRENT_TIMESTAMP
-                    WHERE id = %s AND status = 'RUNNING' AND lease_owner = %s
-                      AND attempt_count = %s
-                    """,
-                    (
-                        result.provider_resource_id,
-                        lease.record_id,
-                        lease.lease_token,
-                        lease.attempt_count,
-                    ),
+                transition(
+                    """status = 'READY', vendor_avatar_id = %s,
+                       next_attempt_at = NULL, error_message = NULL""",
+                    result.provider_resource_id,
                 )
             else:
                 if result.stored is None:
                     raise ValueError("voice ready result requires archived demo")
-                asset_id = str(uuid4())
-                conn.execute(
-                    """
-                    INSERT INTO assets (
-                        id, project_id, kind, storage_uri, sha256, size_bytes,
-                        content_type, created_by_user_id
-                    ) VALUES (%s, NULL, 'oral_audio', %s, %s, %s, 'audio/mpeg', %s)
-                    """,
-                    (
-                        asset_id,
-                        result.stored.uri,
-                        result.stored.sha256,
-                        result.stored.size,
-                        lease.row["owner_user_id"],
-                    ),
+                transition(
+                    """status = 'READY', vendor_voice_id = %s, demo_asset_id = %s,
+                       next_attempt_at = NULL, error_message = NULL""",
+                    result.provider_resource_id,
+                    save_asset(result.stored, "oral_audio", "audio/mpeg"),
                 )
-                cursor = conn.execute(
-                    """
-                    UPDATE oral_voices SET status = 'READY', vendor_voice_id = %s,
-                        demo_asset_id = %s, lease_owner = NULL, lease_expires_at = NULL,
-                        next_attempt_at = NULL, error_message = NULL,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = %s AND status = 'RUNNING' AND lease_owner = %s
-                      AND attempt_count = %s
-                    """,
-                    (
-                        result.provider_resource_id,
-                        asset_id,
-                        lease.record_id,
-                        lease.lease_token,
-                        lease.attempt_count,
-                    ),
-                )
-            if cursor.rowcount != 1:
-                raise OralLeaseLostError("oral clone lease was lost")
-            if result.outcome != "waiting":
-                from app.usage_billing import finish_source
 
-                finish_source(conn, lease.record_id, units=1, succeeded=result.outcome != "failed")
+        if table != "oral_tasks":
+            from app.usage_billing import finish_source
+
+            finish_source(
+                conn,
+                lease.record_id,
+                units=0 if submitting else 1,
+                succeeded=not submitting and result.outcome != "failed",
+                service=lease.billing_service,
+                user_id=str(lease.row["owner_user_id"]),
+            )
+            return
+
+        if result.outcome == "ready":
+            from app.usage_billing import complete_source_attempt
+
+            try:
+                # 成本和积分都有存储上限。溢出时一起撤销交付与结算，保留外层租约。
+                with conn.raw.transaction():
+                    transition(
+                        """status = 'SUCCEEDED', provider_result_url = %s, duration_sec = %s,
+                           next_attempt_at = NULL, error_message = NULL""",
+                        result.provider_result_url,
+                        result.duration_sec,
+                    )
+                    complete_source_attempt(
+                        conn,
+                        lease.record_id,
+                        usage=result.duration_sec,
+                        service="oral",
+                        user_id=str(lease.row["owner_user_id"]),
+                    )
+                    finalize_oral_billing(conn, oral_task_id=lease.record_id)
+                return
+            except (CreditOverflow, psycopg.errors.NumericValueOutOfRange) as exc:
+                logger.warning(
+                    "oral settlement out of range: task=%s error=%s",
+                    lease.record_id,
+                    type(exc).__name__,
+                )
+                result = OralWorkResult("invalid")
+
+        if lease.kind == "task_archive" or result.outcome == "invalid":
+            # 缺少可信回执时保留原冻结。仅用户主动重试时复查，不重提、不退款。
+            transition(
+                "status = 'ARCHIVE_FAILED', next_attempt_at = NULL, error_message = %s",
+                "口播成片链接或时长无效" if result.outcome == "invalid" else "暂时无法获取成片链接",
+            )
+            release_oral_queue_slot(conn, oral_task_id=lease.record_id)
             return
 
         poll_timed_out = False
         if lease.kind == "task_poll":
-            if result.outcome == "archive":
-                cursor = conn.execute(
-                    """
-                    UPDATE oral_tasks SET status = 'ARCHIVING', provider_result_url = %s,
-                        duration_sec = %s, lease_owner = NULL, lease_expires_at = NULL,
-                        next_attempt_at = %s, error_message = NULL,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = %s AND status = 'RUNNING' AND lease_owner = %s
-                      AND attempt_count = %s
-                    """,
-                    (
-                        result.provider_result_url,
-                        result.duration_sec,
-                        _iso(now),
-                        lease.record_id,
-                        lease.lease_token,
-                        lease.attempt_count,
-                    ),
+            if result.outcome == "failed":
+                transition(
+                    "status = 'FAILED', next_attempt_at = NULL, error_message = %s",
+                    result.message,
                 )
-            elif result.outcome == "failed":
-                cursor = conn.execute(
-                    """
-                    UPDATE oral_tasks SET status = 'FAILED', lease_owner = NULL,
-                        lease_expires_at = NULL, next_attempt_at = NULL, error_message = %s,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = %s AND status = 'RUNNING' AND lease_owner = %s
-                      AND attempt_count = %s
-                    """,
-                    (
-                        result.message,
-                        lease.record_id,
-                        lease.lease_token,
-                        lease.attempt_count,
-                    ),
-                )
+                finalize_oral_billing(conn, oral_task_id=lease.record_id)
             else:
                 # 轮询年龄看播（镜像 generation 的 reschedule_generation_poll）：
                 # waiting 不再无限续轮——COALESCE(submitted_at, created_at) 距
@@ -1107,27 +1035,10 @@ def finalize_oral_work(
                     poll_timed_out = (
                         poll_row is not None and str(poll_row["status"]) == "SUBMISSION_UNCERTAIN"
                     )
+                    if cursor.rowcount != 1:
+                        raise OralLeaseLostError("oral poll lease was lost")
                 else:
-                    cursor = conn.execute(
-                        """
-                        UPDATE oral_tasks SET lease_owner = NULL, lease_expires_at = NULL,
-                            next_attempt_at = %s, error_message = %s,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE id = %s AND status = 'RUNNING' AND lease_owner = %s
-                          AND attempt_count = %s
-                        """,
-                        (
-                            retry_at,
-                            result.message,
-                            lease.record_id,
-                            lease.lease_token,
-                            lease.attempt_count,
-                        ),
-                    )
-            if cursor.rowcount != 1:
-                raise OralLeaseLostError("oral poll lease was lost")
-            if result.outcome == "failed":
-                finalize_oral_billing(conn, oral_task_id=lease.record_id)
+                    transition("next_attempt_at = %s, error_message = %s", retry_at, result.message)
             if poll_timed_out:
                 # 与提交不确定路径同一槽位语义：释放用户公平队列槽与共享额度，
                 # 计费预留保持冻结等人工对账（这里不动 finalize_oral_billing，
@@ -1153,65 +1064,6 @@ def finalize_oral_work(
                     ),
                 )
             return
-
-        if result.outcome == "ready" and result.stored is not None:
-            asset_id = str(uuid4())
-            conn.execute(
-                """
-                INSERT INTO assets (
-                    id, project_id, kind, storage_uri, sha256, size_bytes,
-                    content_type, created_by_user_id
-                ) VALUES (%s, NULL, 'oral_video', %s, %s, %s, 'video/mp4', %s)
-                """,
-                (
-                    asset_id,
-                    result.stored.uri,
-                    result.stored.sha256,
-                    result.stored.size,
-                    lease.row["owner_user_id"],
-                ),
-            )
-            cursor = conn.execute(
-                """
-                UPDATE oral_tasks SET status = 'SUCCEEDED', result_asset_id = %s, duration_sec = %s,
-                    lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
-                    error_message = NULL, updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s AND status = 'ARCHIVING' AND lease_owner = %s
-                  AND attempt_count = %s
-                """,
-                (
-                    asset_id,
-                    result.duration_sec,
-                    lease.record_id,
-                    lease.lease_token,
-                    lease.attempt_count,
-                ),
-            )
-            if cursor.rowcount == 1:
-                from app.usage_billing import complete_source_attempt
-
-                complete_source_attempt(conn, lease.record_id, usage=result.duration_sec)
-                finalize_oral_billing(conn, oral_task_id=lease.record_id)
-        else:
-            cursor = conn.execute(
-                """
-                UPDATE oral_tasks SET status = 'ARCHIVE_FAILED', lease_owner = NULL,
-                    lease_expires_at = NULL, next_attempt_at = NULL, error_message = %s,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s AND status = 'ARCHIVING' AND lease_owner = %s
-                  AND attempt_count = %s
-                """,
-                (
-                    result.message,
-                    lease.record_id,
-                    lease.lease_token,
-                    lease.attempt_count,
-                ),
-            )
-        if cursor.rowcount != 1:
-            raise OralLeaseLostError("oral archive lease was lost")
-        if result.outcome != "ready":
-            release_oral_queue_slot(conn, oral_task_id=lease.record_id)
 
 
 def discard_uncommitted_oral_asset(
@@ -1279,12 +1131,17 @@ def request_oral_archive_retry(
                 queue_slot_acquired = %s, error_message = NULL,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = %s AND owner_user_id = %s AND status = 'ARCHIVE_FAILED'
-              AND provider_result_url IS NOT NULL
+              AND result_asset_id IS NULL AND submission_state='SUBMITTED'
+              AND provider_charge_state='CHARGED' AND NULLIF(trim(vendor_task_id),'') IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM customer_oral_task_visibility v
+                  WHERE v.user_id=oral_tasks.owner_user_id AND v.task_id=oral_tasks.id
+              )
             """,
             (_iso(_now()), 1 if conn.is_postgres else 0, task_id, owner_user_id),
         )
         if cursor.rowcount != 1:
-            raise ValueError("only an archive-failed oral task with a result URL can retry")
+            raise ValueError("only failed delivery of a submitted oral task can retry")
         if conn.is_postgres:
             acquired = conn.execute(
                 """

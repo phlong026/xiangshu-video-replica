@@ -30,7 +30,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote, unquote, urlencode, urlparse
 
 import requests
@@ -218,42 +218,57 @@ def calc_target_size(width: int, height: int) -> Tuple[int, int]:
     return width, height
 
 
-def parse_image_size(path: str) -> Tuple[int, int]:
-    """读取图片宽高；优先 Pillow，失败则解析 JPEG/PNG 头。"""
-    p = Path(path)
-    try:
-        from PIL import Image
-
-        with Image.open(p) as im:
-            w, h = im.size
-            if w > 0 and h > 0:
-                return int(w), int(h)
-    except Exception:
-        pass
-
-    data = p.read_bytes()
-    # PNG
-    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
-        w, h = struct.unpack(">II", data[16:24])
-        return int(w), int(h)
-    # JPEG SOF
-    if data[:2] == b"\xff\xd8":
-        i = 2
-        while i + 9 < len(data):
-            if data[i] != 0xFF:
-                i += 1
-                continue
-            marker = data[i + 1]
-            if marker == 0xD9:
+def _jpeg_size(stream: BinaryIO) -> tuple[int, int]:
+    """按段跳过元数据，到达 SOF 即停。"""
+    stream.seek(2)
+    while stream.read(1) == b"\xff":
+        marker = stream.read(1)
+        while marker == b"\xff":
+            marker = stream.read(1)
+        if not marker or marker in (b"\xda", b"\xd9"):
+            break
+        code = marker[0]
+        if code == 1 or 0xD0 <= code <= 0xD8:
+            continue
+        length = int.from_bytes(stream.read(2), "big")
+        if length < 2:
+            break
+        if 0xC0 <= code <= 0xCF and code not in (0xC4, 0xC8, 0xCC):
+            sof = stream.read(5)
+            if length < 8 or len(sof) < 5:
                 break
-            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-                h, w = struct.unpack(">HH", data[i + 5 : i + 9])
-                return int(w), int(h)
-            if marker == 0x00 or marker == 0x01 or (0xD0 <= marker <= 0xD9):
-                i += 2
-                continue
-            seg_len = struct.unpack(">H", data[i + 2 : i + 4])[0]
-            i += 2 + seg_len
+            h, w = struct.unpack_from(">HH", sof, 1)
+            return w, h
+        stream.seek(length - 2, os.SEEK_CUR)
+    raise ValueError("invalid JPEG header")
+
+
+def parse_image_size(path: str) -> Tuple[int, int]:
+    """只读图文素材的原始画布尺寸，避免解码大图或按 EXIF 旋转。"""
+    from app.character_asset_quality import image_dimensions
+
+    try:
+        with Path(path).open("rb") as stream:
+            data = stream.read(30)
+            if data.startswith(b"\xff\xd8"):
+                w, h = _jpeg_size(stream)
+            elif data.startswith((b"GIF87a", b"GIF89a")) and len(data) >= 13:
+                w, h = struct.unpack_from("<HH", data, 6)
+            elif data.startswith(b"BM") and len(data) >= 26:
+                dib = struct.unpack_from("<I", data, 14)[0]
+                if dib == 12:
+                    w, h = struct.unpack_from("<HH", data, 18)
+                elif dib in (40, 52, 56, 64, 108, 124):
+                    w, h = struct.unpack_from("<ii", data, 18)
+                    h = abs(h)
+                else:
+                    raise ValueError("invalid BMP header")
+            else:
+                w, h = image_dimensions(data)
+    except ValueError as exc:
+        raise RuntimeError(f"无法解析图片尺寸: {path}") from exc
+    if w > 0 and h > 0:
+        return w, h
     raise RuntimeError(f"无法解析图片尺寸: {path}")
 
 

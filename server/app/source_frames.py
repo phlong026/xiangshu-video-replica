@@ -21,6 +21,7 @@ from app import content_store
 from app.analysis import insert_version
 from app.auth import CurrentUser, Role
 from app.db_portable import BusinessConnection, BusinessRow
+from app.first_frame_guards import require_first_frame_idle
 from app.media import is_reference_video_asset
 from app.permissions import (
     require_asset_access,
@@ -35,11 +36,20 @@ from app.storage import (
     storage_object_ref_from_uri,
 )
 from app.task_lease import TaskLease, claim_source_frame_task
+from app.versions import latest_version as latest_version
+from app.versions import latest_versions
 
 SOURCE_FRAME_CANDIDATES_KIND = "source_frame_candidates"
 SOURCE_FRAME_SELECTION_KIND = "source_frame_selection"
 SOURCE_FRAME_SCHEMA_VERSION = "b4.source-frame.v2"
 SOURCE_FRAME_TIMESTAMPS_SECONDS = (0.5, 1.5, 2.5)
+# 自动复刻先抽开场 0.25 秒内的画面，一次最多五张；这一段没有清晰且有人的画面时，
+# 再从 0.3 秒到 0.9 秒补抽一次。分两次而不是一次抽完：逐帧检查要把每张画面都
+# 送给视觉模型看，多抽就多花调用成本和等待时间，而多数任务在第一步就有可用画面
+# （2026-12 生产 29 条开场失败样本回放，25 条只凭 0 秒那一帧就能过）；分开抽还能
+# 让已有任务的行为保持不变。手动选帧仍沿用原时点。
+REPLICA_OPENING_TIMESTAMPS = (0.0, 0.06, 0.12, 0.18, 0.24)
+REPLICA_OPENING_FALLBACK_TIMESTAMPS = (0.3, 0.45, 0.6, 0.75, 0.9)
 FFMPEG_TIMEOUT_SECONDS = 15
 SCENE_BOUNDARY_THRESHOLD = 0.35
 MAX_SCENE_BOUNDARY_CANDIDATES = 24
@@ -235,26 +245,51 @@ class FFmpegSourceFrameExtractor:
                 directory_path / f"frame-{index}.gray" for index in range(len(timestamps_seconds))
             ]
             command = [ffmpeg, "-v", "error", "-y"]
-            for timestamp in timestamps_seconds:
-                command.extend(["-ss", str(timestamp), "-i", video_path])
+            opening = timestamps_seconds in (
+                REPLICA_OPENING_TIMESTAMPS,
+                REPLICA_OPENING_FALLBACK_TIMESTAMPS,
+            )
+            if opening:
+                # 只解码一次。trim 保留源帧时间，避免输入端跳转把下一镜当成请求时刻。
+                command.extend(["-i", video_path])
+            else:
+                for timestamp in timestamps_seconds:
+                    command.extend(["-ss", str(timestamp), "-i", video_path])
             for index, (image_path, grayscale_path) in enumerate(
                 zip(image_paths, grayscale_paths, strict=True)
             ):
+                stream = "0:v:0" if opening else f"{index}:v:0"
+                command.extend(["-map", stream, "-frames:v", "1", "-q:v", "2"])
+                gray_filter = "scale=160:-2,format=gray"
+                if opening:
+                    trim = f"trim=start={timestamps_seconds[index]}"
+                    image_path = directory_path / f"frame-{index}-%d.jpg"
+                    gray_filter = f"{trim},{gray_filter}"
+                    # 低帧率尾部可能没有帧，仍需让空输出按 JPEG 全范围初始化。
+                    # 每路只编码一张，避免为每个输出启动整组线程。
+                    command.extend(
+                        [
+                            "-vf",
+                            f"{trim},format=pix_fmts=yuvj420p|yuvj422p|yuvj444p",
+                            "-threads:v",
+                            "1",
+                            "-fps_mode",
+                            "passthrough",
+                            "-enc_time_base",
+                            "1:1000000",
+                            "-frame_pts",
+                            "1",
+                        ]
+                    )
                 command.extend(
                     [
-                        "-map",
-                        f"{index}:v:0",
-                        "-frames:v",
-                        "1",
-                        "-q:v",
-                        "2",
                         str(image_path),
                         "-map",
-                        f"{index}:v:0",
+                        stream,
                         "-frames:v",
                         "1",
                         "-vf",
-                        "scale=160:-2,format=gray",
+                        gray_filter,
                         "-f",
                         "rawvideo",
                         "-pix_fmt",
@@ -276,12 +311,26 @@ class FFmpegSourceFrameExtractor:
             if result.returncode != 0:
                 raise SourceFrameExtractionFailed("ffmpeg could not extract source frames")
             frames: list[ExtractedSourceFrame] = []
-            for timestamp, image_path, grayscale_path in zip(
-                timestamps_seconds,
-                image_paths,
-                grayscale_paths,
-                strict=True,
+            seen_times: set[float] = set()
+            for index, (timestamp, image_path, grayscale_path) in enumerate(
+                zip(timestamps_seconds, image_paths, grayscale_paths, strict=True)
             ):
+                if opening:
+                    # image2 将实际显示时间（微秒）写入文件名。低帧率时多个请求会落在同一帧。
+                    prefix = f"frame-{index}-"
+                    decoded_path = next(directory_path.glob(f"{prefix}*.jpg"), None)
+                    if decoded_path is None:
+                        continue
+                    image_path = decoded_path
+                    timestamp = int(image_path.stem.removeprefix(prefix)) / 1_000_000
+                    # trim 取到的是请求时刻之后的第一帧。实际显示时间超出最后一个请求时刻
+                    # （帧率过低时一帧跨过好几个请求）或与已取的帧重复时丢弃。
+                    if (
+                        not 0 <= timestamp <= timestamps_seconds[-1] + 0.01
+                        or timestamp in seen_times
+                    ):
+                        continue
+                    seen_times.add(timestamp)
                 image = image_path.read_bytes() if image_path.exists() else b""
                 grayscale = grayscale_path.read_bytes() if grayscale_path.exists() else b""
                 if not image or not grayscale:
@@ -625,6 +674,7 @@ def enqueue_source_frame_task(
     if active is not None:
         return cast(BusinessRow, active)
 
+    require_first_frame_idle(conn, project_id)
     task_id = str(uuid4())
     conn.execute(
         """
@@ -982,6 +1032,7 @@ def confirm_source_frame(
         entity_id=project_id,
     )
     require_project_access(conn, actor=actor, project_id=project_id, action="source_frame.confirm")
+    require_first_frame_idle(conn, project_id)
     candidate_version = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
     if candidate_version is None:
         raise source_frame_error(
@@ -1052,23 +1103,25 @@ def confirm_source_frame(
     return row
 
 
-def latest_version(
+def current_source_frame_selection(
     conn: BusinessConnection,
+    *,
     project_id: str,
-    kind: str,
-) -> BusinessRow | None:
-    row = conn.execute(
-        """
-        SELECT id, project_id, asset_id, kind, version_number, payload_json, created_by_user_id,
-               created_at
-        FROM versions
-        WHERE project_id = %s AND kind = %s
-        ORDER BY version_number DESC
-        LIMIT 1
-        """,
-        (project_id, kind),
-    ).fetchone()
-    return None if row is None else cast(BusinessRow, row)
+    required: str = "Confirm a source frame first.",
+    stale: str = "源画面候选已更新，请重新确认源画面后再生成候选首帧。",
+    decode: Callable[[str], dict[str, object]] = json.loads,
+) -> tuple[dict[str, object], BusinessRow]:
+    versions = latest_versions(
+        conn, project_id, SOURCE_FRAME_SELECTION_KIND, SOURCE_FRAME_CANDIDATES_KIND
+    )
+    selection = versions.get(SOURCE_FRAME_SELECTION_KIND)
+    candidates = versions.get(SOURCE_FRAME_CANDIDATES_KIND)
+    if selection is None or candidates is None:
+        raise source_frame_error(409, "SOURCE_FRAME_SELECTION_REQUIRED", required)
+    payload = decode(str(selection["payload_json"]))
+    if payload.get("source_frame_candidates_version_id") != str(candidates["id"]):
+        raise source_frame_error(409, "SOURCE_FRAME_SELECTION_STALE", stale)
+    return payload | {"id": str(selection["id"])}, candidates
 
 
 def source_frame_error(status_code: int, code: str, message: str) -> HTTPException:

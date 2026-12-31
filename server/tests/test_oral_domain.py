@@ -11,7 +11,7 @@ PostgreSQL — never SQLite, never a mock-persisted store, never a missing-PG sk
 fixture is unreachable).
 
 Vendor transport stays scripted and storage stays stubbed at the module seam
-(``app.oral.storage_for_asset`` / ``app.oral.get_media_storage``): CW-010 allows
+(``app.oral.storage_for_asset`` / worker storage): CW-010 allows
 a controlled Provider double (real paid Provider calls are CW-050), so clone and
 task flows exercise submission, polling, archival, and billing without network
 or real buckets. The *database* is the only thing that must be real.
@@ -47,7 +47,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -88,7 +88,7 @@ from app.internal_billing import (
     reconcile_oral_billing_by_evidence,
 )
 from app.main import app
-from app.media_routes import get_media_storage
+from app.media_routes import get_request_media_storage
 from app.media_tools import resolve_media_binary
 from app.oral import (
     ORAL_CONSENT_TEXT_VERSION,
@@ -114,9 +114,6 @@ from app.oral import (
     oral_unit_price_fen,
     read_avatar_clone,
     read_voice_clone,
-    refresh_avatar_clone,
-    refresh_oral_task,
-    refresh_voice_clone,
     rename_avatar_clone,
     rename_voice_clone,
     start_avatar_clone,
@@ -125,7 +122,6 @@ from app.oral import (
 from app.oral_routes import get_oral_vendor
 from app.oral_worker import (
     OralLeaseLostError,
-    OralWorkKind,
     OralWorkLease,
     OralWorkResult,
     claim_oral_work,
@@ -555,21 +551,6 @@ def _hide_task(**kwargs: Any) -> None:
         hide_oral_task(BusinessConnection.postgres(raw), **kwargs)
 
 
-def _refresh_task(**kwargs: Any) -> dict[str, Any]:
-    with pg_transaction() as raw:
-        return refresh_oral_task(BusinessConnection.postgres(raw), **kwargs)
-
-
-def _refresh_avatar(**kwargs: Any) -> dict[str, Any]:
-    with pg_transaction() as raw:
-        return refresh_avatar_clone(BusinessConnection.postgres(raw), **kwargs)
-
-
-def _refresh_voice(**kwargs: Any) -> dict[str, Any]:
-    with pg_transaction() as raw:
-        return refresh_voice_clone(BusinessConnection.postgres(raw), **kwargs)
-
-
 def _confirm_voice(**kwargs: Any) -> dict[str, Any]:
     with pg_transaction() as raw:
         return confirm_voice_clone(BusinessConnection.postgres(raw), **kwargs)
@@ -789,7 +770,7 @@ def _avatar_compatibility_client(
 ) -> Iterator[tuple[TestClient, _PgBusinessDb]]:
     db_override, holder = _make_business_db_override(current_actor)
     app.dependency_overrides[get_business_db] = db_override
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     try:
         yield TestClient(app, raise_server_exceptions=False), holder
     finally:
@@ -836,20 +817,76 @@ def test_avatar_compatibility_http_preserves_legacy_clone_and_reuses_derivative(
     assert storage.get_object("legacy/avatar-source.mp4") == oral_test_media.video
 
 
-def test_avatar_compatibility_http_records_storage_failure_and_retries(
-    scene: str, oral_test_media: OralTestMedia
+def test_avatar_compatibility_transcodes_within_hd_canvas(
+    scene: str, oral_test_media: OralTestMedia, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """分身视频的兼容转码收在「长边 ≤1920、短边 ≤1080」内并改用快预设。
+
+    2026-12-04 生产实测：约 40MB 的 4K 素材按原分辨率转码，ffmpeg 被内核 OOM 杀
+    （1.75GB），随后 API 连接池耗尽。兼容预览没有成片级画幅需求。
+    """
+    from dataclasses import replace
+
+    from app import oral
+
+    storage = FakeStorageAdapter(provider="fake", bucket="oral-compat")
+    _seed_legacy_ready_video_avatar(storage, oral_test_media)
+    real_inspect = oral.inspect_media_bytes
+    real_normalize = oral.normalize_generated_video
+    calls: list[dict[str, object]] = []
+
+    def oversized_inspect(content: bytes, **kwargs: object):
+        return replace(real_inspect(content, **kwargs), width=3840, height=2160)
+
+    def record_normalize(content: bytes, **kwargs: object):
+        calls.append(kwargs)
+        # 夹具视频本身很小：按原尺寸真实转码即可，这里只核对调用参数。
+        inspected = real_inspect(content, suffix=".mp4", expected_type="video")
+        return real_normalize(
+            content,
+            target_width=inspected.width,
+            target_height=inspected.height,
+            max_duration_seconds=None,
+        )
+
+    monkeypatch.setattr(oral, "inspect_media_bytes", oversized_inspect)
+    monkeypatch.setattr(oral, "normalize_generated_video", record_normalize)
+
+    with _avatar_compatibility_client(actor(), storage) as (client, _holder):
+        response = client.post("/api/oral/avatars/avatar-ready/compatibility")
+
+    assert response.status_code == 200, response.text
+    # 画幅收窄交给转码函数按显示方向完成，调用方只开关，不自行预算 1080p。
+    assert [(call["target_width"], call["target_height"]) for call in calls] == [(3840, 2160)]
+    assert [call["cap_within_hd"] for call in calls] == [True]
+    assert [call["preset"] for call in calls] == ["veryfast"]
+
+
+def test_avatar_compatibility_http_records_storage_failure_and_retries(
+    scene: str, oral_test_media: OralTestMedia, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="app.oral")
     storage = FakeStorageAdapter(provider="fake", bucket="oral-compat")
     _seed_legacy_ready_video_avatar(storage, oral_test_media)
     wrong_backend = FakeStorageAdapter(provider="fake", bucket="other-bucket")
     db_override, _holder = _make_business_db_override(actor())
     active_storage = [wrong_backend]
     app.dependency_overrides[get_business_db] = db_override
-    app.dependency_overrides[get_media_storage] = lambda: active_storage[0]
+    app.dependency_overrides[get_request_media_storage] = lambda: active_storage[0]
     try:
         client = TestClient(app, raise_server_exceptions=False)
         failed = client.post("/api/oral/avatars/avatar-ready/compatibility")
         assert failed.status_code == 422, failed.text
+        # 底层原因不外泄给客户，但必须落日志：否则线上只能看到一句「请重试」。
+        transcode_warnings = [
+            record
+            for record in caplog.records
+            if "oral avatar compatibility transcode failed" in record.getMessage()
+        ]
+        assert len(transcode_warnings) == 1
+        assert transcode_warnings[0].args and transcode_warnings[0].args[0]
         failed_relation = _fetch(
             "SELECT compatible_asset_id, status FROM video_compat_derivatives "
             "WHERE original_asset_id = 'asset-src'"
@@ -987,7 +1024,10 @@ class _PgBusinessDb:
 
 
 class _WriteExitFaultBusinessDb(_PgBusinessDb):
-    """Make only the first route writer fail during __exit__ on real PG."""
+    """Make only the second route writer (落库) fail during __exit__ on real PG.
+
+    三段式路由：第一次 write 是事务一（校验），第二次是落库，第三次是对账。
+    """
 
     def __init__(self, current_actor: CurrentUser, *, commit_succeeds: bool) -> None:
         super().__init__(current_actor)
@@ -997,7 +1037,7 @@ class _WriteExitFaultBusinessDb(_PgBusinessDb):
     @contextmanager
     def write(self, *, isolation: Any = None) -> Iterator[tuple[BusinessConnection, CurrentUser]]:
         self.write_calls += 1
-        should_fail = self.write_calls == 1
+        should_fail = self.write_calls == 2
         try:
             with pg_transaction() as raw:
                 yield BusinessConnection.postgres(raw), self.current_actor
@@ -1064,7 +1104,7 @@ def test_avatar_compatibility_http_reconciles_ambiguous_write_exit(
     before_wallet_entries = _count("SELECT COUNT(*) FROM wallet_transactions")
     before_tasks = _count("SELECT COUNT(*) FROM oral_tasks")
     app.dependency_overrides[get_business_db] = lambda: db
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     try:
         response = TestClient(app, raise_server_exceptions=False).post(
             "/api/oral/avatars/avatar-ready/compatibility"
@@ -1073,7 +1113,7 @@ def test_avatar_compatibility_http_reconciles_ambiguous_write_exit(
         app.dependency_overrides.clear()
 
     assert response.status_code == expected_status, response.text
-    assert db.write_calls == 2
+    assert db.write_calls == 3
     assert _count("SELECT COUNT(*) FROM wallet_transactions") == before_wallet_entries
     assert _count("SELECT COUNT(*) FROM oral_tasks") == before_tasks
     avatar = _fetch(
@@ -1145,7 +1185,6 @@ def test_consent_read_keeps_foreign_and_missing_identity_indistinguishable(scene
 
 
 def test_auditor_is_denied_from_every_oral_write_service(scene: str) -> None:
-    vendor, _ = make_vendor()
     auditor = actor("auditor_1", "auditor")
     operations: list[tuple[str, Callable[[], object]]] = [
         (
@@ -1198,18 +1237,6 @@ def test_auditor_is_denied_from_every_oral_write_service(scene: str) -> None:
         ),
         ("oral.task.cancel", lambda: _cancel_task(task_id="missing", actor=auditor)),
         ("oral.task.hide", lambda: _hide_task(task_id="missing", actor=auditor)),
-        (
-            "oral.task.refresh",
-            lambda: _refresh_task(task_id="missing", actor=auditor, vendor=vendor),
-        ),
-        (
-            "oral.avatar.refresh",
-            lambda: _refresh_avatar(avatar_id="missing", actor=auditor, vendor=vendor),
-        ),
-        (
-            "oral.voice.refresh",
-            lambda: _refresh_voice(voice_id="missing", actor=auditor, vendor=vendor),
-        ),
         ("oral.voice.confirm", lambda: _confirm_voice(voice_id="missing", actor=auditor)),
         (
             "oral.voice.settings",
@@ -1252,6 +1279,43 @@ def test_auditor_is_denied_from_every_oral_write_service(scene: str) -> None:
         )
     }
     assert audited_actions == {action for action, _operation in operations}
+
+
+def test_refresh_routes_only_read_owner_state(scene: str) -> None:
+    avatar_id, voice_id = _seed_ready_assets()
+    _seed_oral_task_row(
+        "task-running", owner_user_id="employee_1", avatar_id=avatar_id, status="RUNNING"
+    )
+    vendor, transport = make_vendor()
+    for resource, record_id in (
+        ("tasks", "task-running"),
+        ("avatars", avatar_id),
+        ("voices", voice_id),
+    ):
+        table = f"oral_{resource}"
+        _exec(
+            f"UPDATE {table} SET status = 'RUNNING', vendor_task_id = 'vendor-task', "
+            "submission_state = 'SUBMITTED' WHERE id = %s",
+            (record_id,),
+        )
+        before = dict(_fetch(f"SELECT * FROM {table} WHERE id = %s", (record_id,)))
+        path = f"/api/oral/{resource}/{record_id}/refresh"
+        with _voice_settings_client(actor(), vendor) as client:
+            response = client.post(path)
+            assert response.status_code == 200, response.text
+            data = response.json()
+            assert data["id"] == record_id
+            assert data["status"] == "RUNNING"
+            assert not any(key.startswith("vendor_") for key in data)
+
+        with _voice_settings_client(actor("auditor_1", "auditor"), vendor) as client:
+            foreign = client.post(path)
+            missing = client.post(f"/api/oral/{resource}/missing/refresh")
+            expected_status = 404 if resource == "tasks" else 422
+            assert foreign.status_code == missing.status_code == expected_status
+            assert foreign.json() == missing.json()
+        assert dict(_fetch(f"SELECT * FROM {table} WHERE id = %s", (record_id,))) == before
+    assert transport.calls == []
 
 
 def test_auditor_cannot_request_oral_archive_retry(scene: str) -> None:
@@ -1598,6 +1662,8 @@ def test_delete_avatar_and_voice_routes(scene: str) -> None:
         assert avatar_resp.status_code == 200, avatar_resp.text
         voice_resp = client.delete(f"/api/oral/voices/{voice_id}")
         assert voice_resp.status_code == 200, voice_resp.text
+        assert client.post(f"/api/oral/avatars/{avatar_id}/refresh").status_code == 422
+        assert client.post(f"/api/oral/voices/{voice_id}/refresh").status_code == 422
 
         avatars = client.get("/api/oral/avatars", params={"identity_id": "ident-1"})
         assert avatar_id not in [row["id"] for row in avatars.json()]
@@ -1685,6 +1751,9 @@ def test_hide_oral_task_route_hides_from_list_and_detail(scene: str) -> None:
         detail = client.get("/api/oral/tasks/task-hide-1")
         assert detail.status_code == 404, detail.text
         assert detail.json()["detail"]["code"] == "ORAL_TASK_NOT_FOUND"
+        refresh = client.post("/api/oral/tasks/task-hide-1/refresh")
+        assert refresh.status_code == 404
+        assert refresh.json() == detail.json()
     finally:
         app.dependency_overrides.clear()
     # 隐藏不是删除：任务行与账务痕迹原样保留，审计只记一次。
@@ -1887,6 +1956,9 @@ def test_avatar_clone_start_then_refresh_to_ready(
     refreshed = _fetch("SELECT * FROM oral_avatars WHERE id = %s", (started.task_id,))
     assert refreshed["status"] == "READY"
     assert refreshed["vendor_avatar_id"] == "vendor-avatar-1"
+    assert refreshed["owner_user_id"] == "employee_1"
+    assert refreshed["lease_owner"] is None
+    assert refreshed["next_attempt_at"] is None
     # 上传走 PUT；创建与查询各一次 POST/GET。
     assert any(method == "PUT" for method, _ in transport.calls)
 
@@ -2215,6 +2287,16 @@ def test_voice_clone_ready_requires_explicit_confirmation(
     refreshed = _fetch("SELECT * FROM oral_voices WHERE id = %s", (started.task_id,))
     assert refreshed["status"] == "READY"
     assert refreshed["vendor_voice_id"] == "vendor-voice-2"
+    assert refreshed["demo_asset_id"]
+    demo = _fetch("SELECT * FROM assets WHERE id = %s", (refreshed["demo_asset_id"],))
+    assert demo["kind"] == "oral_audio"
+    assert demo["project_id"] is None
+    assert demo["created_by_user_id"] == "employee_1"
+    assert demo["content_type"] == "audio/mpeg"
+    assert demo["size_bytes"] == len(fake_source_storage.media.audio)
+    assert fake_source_storage.objects[demo["storage_uri"].removeprefix("fake://assets/")] == (
+        fake_source_storage.media.audio
+    )
     assert refreshed["confirmed"] == 0
     assert refreshed["confirmed_by_user_id"] is None
     assert refreshed["confirmed_at"] is None
@@ -2984,6 +3066,43 @@ def test_create_oral_task_rejects_unready_assets(scene: str) -> None:
         )
 
 
+def test_oral_billing_uses_task_owner(scene: str, fake_source_storage: FakeSourceStorage) -> None:
+    from app.usage_billing import accept_operation
+
+    avatar_id, voice_id = _seed_ready_assets()
+    task = _create_task(
+        actor=actor(),
+        identity_id="ident-1",
+        avatar_id=avatar_id,
+        voice_id=voice_id,
+        mode="TTS",
+        title="取消任务",
+        script_text="文案",
+        audio_asset_id=None,
+        subtitle=None,
+        idempotency_key="oral-cancel-billing",
+        vendor=make_vendor()[0],
+    )
+    with pg_transaction() as raw:
+        accept_operation(
+            BusinessConnection.postgres(raw),
+            user_id="employee_2",
+            service="oral",
+            source_id=task.task_id,
+            units=2,
+            billing_round=2,
+        )
+    _cancel_task(task_id=task.task_id, actor=actor())
+    rows = _fetchall(
+        "SELECT user_id,state FROM billing_operations WHERE source_id=%s ORDER BY billing_round",
+        (task.task_id,),
+    )
+    assert [(row[0], row[1]) for row in rows] == [
+        ("employee_1", "CANCELLED"),
+        ("employee_2", "PENDING"),
+    ]
+
+
 @pytest.mark.parametrize("mode", ["TTS", "AUDIO"])
 def test_oral_billing_cancel_releases_once_and_success_settles_once(
     scene: str, fake_source_storage: FakeSourceStorage, mode: str
@@ -3254,69 +3373,6 @@ def test_audio_without_explicit_purpose_is_rejected(
     assert transport.calls == []
 
 
-def test_refresh_oral_task_archives_result_asset(
-    scene: str,
-    monkeypatch: pytest.MonkeyPatch,
-    fake_source_storage: FakeSourceStorage,
-) -> None:
-    avatar_id, voice_id = _seed_ready_assets()
-    vendor, transport = make_vendor()
-    transport.on("POST", "/api/v2/hifly/video/create_by_tts", envelope({"task_id": "vt-task-2"}))
-    created = _create_task(
-        actor=actor(),
-        identity_id="ident-1",
-        avatar_id=avatar_id,
-        voice_id=voice_id,
-        mode="TTS",
-        title="乡墅口播",
-        script_text="文案",
-        audio_asset_id=None,
-        subtitle=None,
-        idempotency_key="idem-key-0003",
-        vendor=vendor,
-    )
-    _exec(
-        "UPDATE oral_tasks SET status = 'RUNNING', vendor_task_id = 'vt-task-2', "
-        "submission_state = 'SUBMITTED' WHERE id = %s",
-        (created.task_id,),
-    )
-
-    # 任务已 RUNNING：供应商查询 DONE 并返回临时视频地址 → 归档为平台资产。
-    transport.on(
-        "GET",
-        "/api/v2/hifly/video/task",
-        envelope({"status": 3, "video_Url": "https://tmp.example/v.mp4", "duration": 32}),
-    )
-    transport.on("GET", "https://tmp.example/v.mp4", fake_source_storage.media.video)
-
-    class FakeResultStorage:
-        def put_object(self, key: str, content: bytes, *, content_type: str) -> StoredObject:
-            return StoredObject(
-                provider="fake",
-                bucket="assets",
-                key=key,
-                uri=f"fake://assets/{key}",
-                size=len(content),
-                content_type=content_type,
-                sha256="hash-" + str(len(content)),
-                updated_at=datetime.now(tz=UTC),
-            )
-
-    storage = FakeResultStorage()
-    monkeypatch.setattr("app.oral.get_media_storage", lambda _conn: storage)
-
-    refreshed = _refresh_task(task_id=created.task_id, actor=actor(), vendor=vendor)
-    assert refreshed["status"] == "SUCCEEDED"
-    assert refreshed["result_asset_id"]
-    assert refreshed["duration_sec"] == 32
-
-    asset = _fetch(
-        "SELECT kind, project_id FROM assets WHERE id = %s", (refreshed["result_asset_id"],)
-    )
-    assert asset["kind"] == "oral_video"
-    assert asset["project_id"] is None
-
-
 @pytest.mark.parametrize("mode", ["TTS", "AUDIO"])
 def test_task_create_never_calls_vendor_inside_request_transaction(
     scene: str, fake_source_storage: FakeSourceStorage, mode: str
@@ -3531,6 +3587,58 @@ def test_uncertain_submit_lease_loss_does_not_release_winner_slot(scene: str) ->
     assert [entry["type"] for entry in transactions] == ["RESERVE"]
 
 
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("resolution", ["SETTLE", "RELEASE"])
+def test_legacy_oral_terminal_replays_preserve_frozen_source(
+    scene: str, manual: bool, resolution: str
+) -> None:
+    avatar_id, _ = _seed_ready_assets()
+    _seed_oral_task_row("legacy", owner_user_id="employee_1", avatar_id=avatar_id, status="FAILED")
+    _exec("UPDATE wallets SET available_credits=17, reserved_credits=3 WHERE user_id='employee_1'")
+    _exec(
+        "INSERT INTO wallet_transactions (id,user_id,type,available_delta,reserved_delta,"
+        "oral_task_id,billing_round,idempotency_key,auth_source,pricing_snapshot_json) "
+        "VALUES ('old','employee_1','RESERVE',-3,3,'legacy',2,'old-key','session',%s)",
+        ('{"unit_credits":3}',),
+    )
+    if manual:
+        _exec("UPDATE oral_tasks SET provider_charge_state='UNKNOWN' WHERE id='legacy'")
+        request = {
+            "oral_task_id": "legacy",
+            "reconciliation_operation_id": "legacy-review",
+            "provider_outcome": "FAILED",
+            "provider_charge_state": "CHARGED" if resolution == "SETTLE" else "NOT_CHARGED",
+            "resolution": resolution,
+            "reason": "核对凭证",
+            "evidence_asset_id": "asset-src",
+            "evidence_sha256": "a" * 64,
+        }
+        first = _reconcile_by_evidence(**request)
+        replay = _reconcile_by_evidence(**request)
+        with pytest.raises(BillingInvariantError, match="conflicts"):
+            _reconcile_by_evidence(**{**request, "reason": "不同凭证"})
+    else:
+        if resolution == "SETTLE":
+            _exec(
+                "UPDATE oral_tasks SET status='SUCCEEDED', result_asset_id='asset-src' "
+                "WHERE id='legacy'"
+            )
+        first = _finalize_billing(oral_task_id="legacy")
+        replay = _finalize_billing(oral_task_id="legacy")
+    assert first == replay
+    assert (first.billing_round, first.transaction_type, first.seconds) == (2, resolution, 1)
+    refund = 3 if resolution == "RELEASE" else 0
+    assert _wallet() == (17 + refund, 0)
+    rows = _fetchall(
+        "SELECT idempotency_key,available_delta,reserved_delta,auth_source,pricing_snapshot_json "
+        "FROM wallet_transactions WHERE oral_task_id='legacy' AND type<>'RESERVE'"
+    )
+    prefix = "oral-manual-" if manual else "oral-"
+    assert [tuple(row) for row in rows] == [
+        (f"{prefix}{resolution.lower()}:legacy:2", refund, -3, "session", '{"unit_credits":3}')
+    ]
+
+
 def test_dangling_oral_reservation_reconciles_only_known_not_charged_failure(
     scene: str, fake_source_storage: FakeSourceStorage
 ) -> None:
@@ -3662,9 +3770,10 @@ def test_oral_clone_claim_is_exclusive_and_expired_submit_is_quarantined(
 @pytest.mark.parametrize("kind", ["avatar", "voice"])
 @pytest.mark.parametrize("expired", [False, True])
 def test_stopped_clone_refunds_budget_and_rejects_late_receipt(
-    scene: str, kind: str, expired: bool
+    scene: str, kind: str, expired: bool, fake_source_storage: FakeSourceStorage
 ):
     from app.oral_worker import OralLeaseLostError, OralWorkResult, finalize_oral_work
+    from app.usage_billing import accept_operation
 
     _exec(
         "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES(%s,true,7)",
@@ -3690,6 +3799,15 @@ def test_stopped_clone_refunds_budget_and_rejects_late_receipt(
             idempotency_key="paid-clone",
         )
     assert _wallet("employee_1") == (13, 7)
+    with pg_transaction() as raw:
+        accept_operation(
+            BusinessConnection.postgres(raw),
+            user_id="employee_2",
+            service=f"{kind}_clone",
+            source_id=started.task_id,
+            units=1,
+            billing_round=2,
+        )
     lease = _claim("clone-worker")
     assert lease is not None
     if expired:
@@ -3698,6 +3816,8 @@ def test_stopped_clone_refunds_budget_and_rejects_late_receipt(
             "lease_expires_at='2000-01-01T00:00:00Z' WHERE id=%s",
             (started.task_id,),
         )
+        assert _run_pg_worker(worker_id="recovery", storage=fake_source_storage) == 0
+        assert _wallet("employee_1") == (20, 0)
         assert _claim("recovery-worker") is None
     else:
         with pg_transaction() as raw:
@@ -3705,6 +3825,7 @@ def test_stopped_clone_refunds_budget_and_rejects_late_receipt(
                 BusinessConnection.postgres(raw), lease=lease, result=OralWorkResult("uncertain")
             )
     assert _wallet("employee_1") == (20, 0)
+    assert _wallet("employee_2") == (13, 7)
     with pytest.raises(OralLeaseLostError):
         with pg_transaction() as raw:
             finalize_oral_work(
@@ -4017,7 +4138,9 @@ def test_manual_oral_reconciliation_rejects_non_attention_states(
         )
 
 
-def test_expired_oral_submission_releases_queue_slot_once(scene: str) -> None:
+def test_expired_oral_submission_releases_queue_slot_once(
+    scene: str, fake_source_storage: FakeSourceStorage
+) -> None:
     avatar_id, voice_id = _seed_ready_assets()
     task = _create_task(
         actor=actor(),
@@ -4038,6 +4161,11 @@ def test_expired_oral_submission_releases_queue_slot_once(scene: str) -> None:
         (task.task_id,),
     )
 
+    assert _run_pg_worker(worker_id="expiry-worker", storage=fake_source_storage) == 0
+    assert (
+        _fetch("SELECT status FROM oral_tasks WHERE id = %s", (task.task_id,))["status"]
+        == "SUBMISSION_UNCERTAIN"
+    )
     assert _claim("expiry-worker") is None
     assert _claim("expiry-worker-2") is None
     row = _fetch(
@@ -4137,9 +4265,8 @@ def test_oral_poll_timeout_goes_uncertain_and_releases_queue_slot(
     assert _claim("post-timeout-worker") is None
 
 
-@pytest.mark.parametrize("kind", ["voice_poll", "task_archive"])
 def test_oral_outputs_use_existing_authorized_cloud_namespaces(
-    fake_source_storage: FakeSourceStorage, kind: OralWorkKind
+    fake_source_storage: FakeSourceStorage,
 ) -> None:
     vendor, transport = make_vendor()
     transport.on(
@@ -4154,7 +4281,6 @@ def test_oral_outputs_use_existing_authorized_cloud_namespaces(
         ),
     )
     transport.on("GET", "https://tmp.example/cloud-demo.mp3", fake_source_storage.media.audio)
-    transport.on("GET", "https://tmp.example/cloud-result.mp4", fake_source_storage.media.video)
     original_put = fake_source_storage.put_object
 
     def restricted_put(key: str, content: bytes, *, content_type: str) -> StoredObject:
@@ -4165,14 +4291,13 @@ def test_oral_outputs_use_existing_authorized_cloud_namespaces(
     fake_source_storage.put_object = restricted_put  # type: ignore[method-assign]
     result = perform_oral_work(
         OralWorkLease(
-            kind=kind,
+            kind="voice_poll",
             record_id="cloud-oral-record",
             worker_id="cloud-oral-worker",
             lease_token="cloud-oral-lease",
             attempt_count=1,
             row={
                 "vendor_task_id": "cloud-oral-vendor",
-                "provider_result_url": "https://tmp.example/cloud-result.mp4",
             },
         ),
         vendor=vendor,
@@ -4184,9 +4309,161 @@ def test_oral_outputs_use_existing_authorized_cloud_namespaces(
     assert all(method == "GET" for method, _ in transport.calls)
 
 
-def test_generation_worker_completes_oral_task_and_settles_once(
+def test_oral_delivery_requires_matching_unreleased_legacy_reservation(scene: str) -> None:
+    avatar, _ = _seed_ready_assets()
+    _seed_oral_task_row("direct", owner_user_id="employee_1", avatar_id=avatar, status="SUCCEEDED")
+    _exec(
+        "UPDATE oral_tasks SET provider_charge_state='CHARGED', submission_state='SUBMITTED', "
+        "vendor_task_id='original', billing_round=2, duration_sec=2, "
+        "provider_result_url='https://hfcdn.lingverse.co/sample.mp4' WHERE id='direct'"
+    )
+    with pytest.raises(BillingInvariantError, match="reservation"):
+        _finalize_billing(oral_task_id="direct")
+    _exec("UPDATE wallets SET available_credits=17, reserved_credits=3 WHERE user_id='employee_1'")
+    _exec(
+        "INSERT INTO wallet_transactions (id,user_id,type,available_delta,reserved_delta,"
+        "oral_task_id,billing_round,idempotency_key,auth_source,pricing_snapshot_json) "
+        "VALUES ('old','employee_1','RESERVE',-3,3,'direct',1,'old-key','session',%s)",
+        ('{"unit_credits":3}',),
+    )
+    with pytest.raises(BillingInvariantError, match="reservation"):
+        _finalize_billing(oral_task_id="direct")
+    assert _wallet("employee_1") == (17, 3)
+    _exec(
+        "UPDATE oral_tasks SET status='FAILED', billing_round=1, "
+        "provider_charge_state='NOT_CHARGED' WHERE id='direct'"
+    )
+    assert _finalize_billing(oral_task_id="direct").transaction_type == "RELEASE"
+    _exec(
+        "UPDATE oral_tasks SET status='SUCCEEDED', provider_charge_state='CHARGED' "
+        "WHERE id='direct'"
+    )
+    with pytest.raises(BillingInvariantError, match="reservation"):
+        _finalize_billing(oral_task_id="direct")
+    assert _wallet("employee_1") == (20, 0)
+
+
+def test_oral_legacy_review_requires_same_owner_round_and_direct_proof(scene: str) -> None:
+    from app.billing_reviews import save_review
+
+    avatar, _ = _seed_ready_assets()
+    _seed_oral_task_row("direct", owner_user_id="employee_1", avatar_id=avatar, status="SUCCEEDED")
+    url = "https://hfcdn.lingverse.co/sample.mp4"
+    _exec(
+        "UPDATE oral_tasks SET provider_charge_state='CHARGED', submission_state='SUBMITTED', "
+        "vendor_task_id='original', billing_round=1, duration_sec=2, provider_result_url=%s "
+        "WHERE id='direct'",
+        (url,),
+    )
+    _exec("UPDATE wallets SET available_credits=17, reserved_credits=3 WHERE user_id='employee_1'")
+    _exec(
+        "INSERT INTO wallet_transactions (id,user_id,type,available_delta,reserved_delta,"
+        "oral_task_id,billing_round,idempotency_key,auth_source,pricing_snapshot_json) "
+        "VALUES ('old','employee_1','RESERVE',-3,3,'direct',1,'old-key','session',%s)",
+        ('{"unit_credits":3}',),
+    )
+    assert _finalize_billing(oral_task_id="direct").transaction_type == "SETTLE"
+    settlement = _fetch(
+        "SELECT id FROM wallet_transactions WHERE oral_task_id='direct' AND type='SETTLE'"
+    )
+
+    def verify() -> dict[str, object]:
+        with pg_transaction() as raw:
+            return save_review(
+                BusinessConnection.postgres(raw),
+                subject_id=settlement["id"],
+                kind="legacy_settlement",
+                state="verified",
+                owner="admin_1",
+                actor_id="admin_1",
+                next_step="已核对原始订单",
+                next_review_on=None,
+                evidence_ref="receipt",
+                expected_version=0,
+            )
+
+    for owner, billing_round, proof in [
+        ("admin_1", 1, url),
+        ("employee_1", 2, url),
+        ("employee_1", 1, "https://example.org/wrong.mp4"),
+        ("employee_1", 1, url),
+    ]:
+        _exec(
+            "UPDATE oral_tasks SET owner_user_id=%s, billing_round=%s, provider_result_url=%s "
+            "WHERE id='direct'",
+            (owner, billing_round, proof),
+        )
+        if (owner, billing_round, proof) == ("employee_1", 1, url):
+            assert verify()["state"] == "verified"
+        else:
+            with pytest.raises(HTTPException) as err:
+                verify()
+            assert err.value.status_code == 409
+    assert _wallet() == (17, 0)
+    assert _count("SELECT count(*) FROM wallet_transactions WHERE oral_task_id='direct'") == 2
+
+
+def test_oral_delivery_rejects_stale_attempt_and_replayed_result(
     scene: str, fake_source_storage: FakeSourceStorage
 ) -> None:
+    avatar, voice = _seed_ready_assets()
+    task = _create_task(
+        actor=actor(),
+        identity_id="ident-1",
+        avatar_id=avatar,
+        voice_id=voice,
+        mode="TTS",
+        title="口播交付",
+        script_text="旧轮次不能改变本轮归档。",
+        audio_asset_id=None,
+        subtitle=None,
+        idempotency_key="oral-delivery-attempt",
+    )
+    submit = _claim("submit")
+    assert submit is not None and submit.kind == "task_submit"
+    _finalize_work(lease=submit, result=OralWorkResult("submitted", provider_task_id="vt"))
+    _exec("UPDATE oral_tasks SET next_attempt_at=NULL WHERE id=%s", (task.task_id,))
+    poll = _claim("poll")
+    assert poll is not None and poll.kind == "task_poll"
+    with pytest.raises(OralLeaseLostError, match="oral poll"):
+        _finalize_work(
+            lease=replace(poll, attempt_count=poll.attempt_count - 1),
+            result=OralWorkResult("failed", message="晚到的失败"),
+        )
+    result = OralWorkResult(
+        "ready", provider_result_url="https://hfcdn.lingverse.co/demo.mp4", duration_sec=1
+    )
+    with pytest.raises(OralLeaseLostError, match="oral poll"):
+        _finalize_work(lease=replace(poll, attempt_count=poll.attempt_count - 1), result=result)
+    assert _wallet("employee_1") == (19, 1)
+    _exec("UPDATE oral_tasks SET billing_round=2 WHERE id=%s", (task.task_id,))
+    with pytest.raises(BillingInvariantError, match="billing round"):
+        _finalize_work(lease=poll, result=result)
+    assert _wallet("employee_1") == (19, 1)
+    assert (
+        _fetch("SELECT status FROM oral_tasks WHERE id=%s", (task.task_id,))["status"] == "RUNNING"
+    )
+    _exec("UPDATE oral_tasks SET billing_round=1 WHERE id=%s", (task.task_id,))
+    _finalize_work(lease=poll, result=result)
+    with pytest.raises(OralLeaseLostError, match="oral poll"):
+        _finalize_work(lease=poll, result=result)
+    assert _wallet("employee_1") == (19, 0)
+    assert [
+        row["type"]
+        for row in _fetchall(
+            "SELECT type FROM wallet_transactions WHERE oral_task_id=%s ORDER BY ledger_sequence",
+            (task.task_id,),
+        )
+    ] == ["RESERVE", "SETTLE"]
+
+
+def test_generation_worker_completes_oral_task_and_settles_once(
+    scene: str, fake_source_storage: FakeSourceStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import oral_routes
+    from app.usage_billing import accept_operation
+
+    url = "https://hfcdn.lingverse.co/synthetic.mp4?signature=demo%2Bvalue&v=2"
     avatar_id, voice_id = _seed_ready_assets()
     vendor, transport = make_vendor()
     transport.on("POST", "/api/v2/hifly/video/create_by_tts", envelope({"task_id": "oral-vt-1"}))
@@ -4196,16 +4473,12 @@ def test_generation_worker_completes_oral_task_and_settles_once(
         envelope(
             {
                 "status": 3,
-                "video_url": "https://tmp.example/oral-result.mp4",
+                "video_url": url,
                 "duration": 12,
             }
         ),
     )
-    transport.on(
-        "GET",
-        "https://tmp.example/oral-result.mp4",
-        fake_source_storage.media.video,
-    )
+    monkeypatch.setattr(oral_routes, "hifly_client_from_settings", lambda conn: vendor)
     created = _create_task(
         actor=actor(),
         identity_id="ident-1",
@@ -4218,8 +4491,17 @@ def test_generation_worker_completes_oral_task_and_settles_once(
         subtitle=None,
         idempotency_key="oral-worker-success-key",
     )
+    with pg_transaction() as raw:
+        accept_operation(
+            BusinessConnection.postgres(raw),
+            user_id="employee_2",
+            service="oral",
+            source_id=created.task_id,
+            units=2,
+            billing_round=2,
+        )
 
-    for index in range(3):
+    for index in range(2):
         if index == 1:
             _exec(
                 "UPDATE oral_tasks SET next_attempt_at = NULL WHERE id = %s",
@@ -4236,19 +4518,87 @@ def test_generation_worker_completes_oral_task_and_settles_once(
         )
 
     task = _fetch(
-        "SELECT status, result_asset_id, provider_charge_state FROM oral_tasks WHERE id = %s",
+        "SELECT status, result_asset_id, duration_sec, provider_charge_state "
+        "FROM oral_tasks WHERE id = %s",
         (created.task_id,),
     )
     assert task is not None
     assert task["status"] == "SUCCEEDED"
-    assert task["result_asset_id"]
-    assert task["provider_charge_state"] == "CHARGED"
-    assert _wallet("employee_1") == (19, 0)
-    ledger = _fetchall(
-        "SELECT type FROM wallet_transactions WHERE oral_task_id = %s ORDER BY ledger_sequence",
+    assert task["result_asset_id"] is None
+    assert task["duration_sec"] == 12
+    assert not any(
+        key.startswith("generation-results/oral/") for key in fake_source_storage.objects
+    )
+    assert not _fetchall("SELECT id FROM assets WHERE kind = 'oral_video'")
+    path = f"/api/oral/tasks/{created.task_id}"
+    for user, code in [(actor("employee_2"), 404), (actor("auditor_1", "auditor"), 403)]:
+        with _voice_settings_client(user, vendor) as client:
+            assert client.post(path + "/result-link").status_code == code
+    assert len(transport.calls) == 2
+    with _voice_settings_client(actor(), vendor) as client:
+        for reply in (
+            client.get(path),
+            client.get("/api/oral/tasks"),
+            client.post(path + "/refresh"),
+        ):
+            assert reply.status_code == 200
+            assert "direct_result" in reply.text and "hfcdn" not in reply.text
+            assert "provider_result_url" not in reply.text
+        for _ in range(2):
+            grant = client.post(path + "/result-link")
+            assert grant.status_code == 200 and grant.json() == {"url": url}
+            assert "no-store" in grant.headers["cache-control"]
+        assert len(transport.calls) == 2
+        from app.studio_messages import _oral_messages
+
+        with pg_transaction() as raw:
+            messages = _oral_messages(BusinessConnection.postgres(raw), "employee_1")
+        message = next(m for m in messages if m.key == f"oral:{created.task_id}")
+        assert "请尽快下载原片" in message.summary and "网页版" in message.summary
+        assert "hfcdn" not in message.summary
+        _exec(
+            "UPDATE oral_tasks SET provider_result_url = %s WHERE id = %s",
+            ("https://bad.example/invalid.mp4", created.task_id),
+        )
+        rejected = client.post(path + "/result-link")
+        assert rejected.status_code == 409 and "bad.example" not in rejected.text
+        _exec(
+            "UPDATE oral_tasks SET provider_result_url = %s WHERE id = %s", (url, created.task_id)
+        )
+        _exec(
+            "INSERT INTO customer_oral_task_visibility(user_id, task_id) VALUES (%s,%s)",
+            ("employee_1", created.task_id),
+        )
+        assert client.post(path + "/result-link").status_code == 404
+    assert len(transport.calls) == 2
+    assert all("hfcdn" not in uri for _, uri in transport.calls)
+    audits = _fetchall(
+        "SELECT metadata_json FROM audit_logs "
+        "WHERE action='oral.task.result_link' AND entity_id=%s",
         (created.task_id,),
     )
-    assert [row["type"] for row in ledger] == ["RESERVE", "SETTLE"]
+    assert len(audits) == 2 and "hfcdn" not in str(audits)
+    assert task["provider_charge_state"] == "CHARGED"
+    assert _wallet("employee_1") == (19, 0)
+    attempts = _fetchall(
+        "SELECT o.user_id,a.usage FROM billing_attempts a JOIN billing_operations o "
+        "ON o.id=a.operation_id WHERE o.source_id=%s",
+        (created.task_id,),
+    )
+    assert len(attempts) == 1
+    assert attempts[0]["user_id"] == "employee_1"
+    assert attempts[0]["usage"] > 0
+    assert _wallet("employee_2") == (19, 1)
+    ledger = _fetchall(
+        "SELECT user_id,type FROM wallet_transactions WHERE oral_task_id = %s "
+        "ORDER BY ledger_sequence",
+        (created.task_id,),
+    )
+    assert [(row["user_id"], row["type"]) for row in ledger] == [
+        ("employee_1", "RESERVE"),
+        ("employee_2", "RESERVE"),
+        ("employee_1", "SETTLE"),
+    ]
     assert sum(1 for _, url in transport.calls if url.endswith("video/create_by_tts")) == 1
 
 
@@ -4377,10 +4727,90 @@ def test_oral_audio_task_submit_embeds_short_ref_in_vendor_title(
     assert stored["title"] == long_title
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://hfcdn.lingverse.co.other.example/clip.mp4",
+        "https://hfcdn.lingverse.co@other.example/clip.mp4",
+        "https://user@hfcdn.lingverse.co/clip.mp4",
+        "https://hfcdn.lingverse.co:443/clip.mp4",
+        "https://hfcdn.lingverse.co/",
+        "http://hfcdn.lingverse.co/clip.mp4",
+        "https://hfcdn.lingverse.co/clip.mp4#fragment",
+        "https://hfcdn.lingverse.co/a\\b",
+        "https://hfcdn.lingverse.co/clip.mp4\n",
+        "javascript:alert(1)",
+        "",
+    ],
+)
+def test_oral_delivery_rejects_untrusted_link(url: str) -> None:
+    from app.oral_delivery import valid_result_url
+
+    assert not valid_result_url(url)
+
+
+def test_oral_receipt_requires_original_task_duration_and_private_url() -> None:
+    from app.hifly import HiflyVideoTaskSnapshot
+    from app.oral_delivery import confirmed_result
+
+    url = "https://hfcdn.lingverse.co/private-file.mp4?s=temporary"
+    row = {"vendor_task_id": "order-1", "duration_sec": 12}
+    snapshot = HiflyVideoTaskSnapshot("DONE", url, 12, {"task_id": "order-1"})
+    assert confirmed_result(row, snapshot)
+    assert not confirmed_result(row, replace(snapshot, raw={"task_id": "order-2"}))
+    assert not confirmed_result(row, replace(snapshot, duration=13))
+    assert confirmed_result(
+        {"vendor_task_id": "order-1"}, replace(snapshot, duration=2_147_483_647)
+    )
+    for invalid in [None, 0, -1, True, 2_147_483_648, 10**12]:
+        assert not confirmed_result(
+            {"vendor_task_id": "order-1"}, replace(snapshot, duration=invalid)
+        )
+
+
+@pytest.mark.parametrize("scheme", ["https", "HTTPS", "hTtPs"])
+def test_oral_original_link_redacted_in_provider_diagnostics(scheme: str) -> None:
+    from app.external_calls import redact_text
+
+    url = f"{scheme}://hfcdn.lingverse.co/private-file.mp4?s=temporary"
+    for text in [url, *(json.dumps({key: url}) for key in ("video_Url", "video_url"))]:
+        redacted = redact_text(text)
+        assert "private-file" not in redacted and "temporary" not in redacted
+
+
+@pytest.mark.parametrize("status", [3.1, 4.01, True])
+def test_oral_non_integer_status_cannot_determine_billing(status: object) -> None:
+    vendor, transport = make_vendor()
+    transport.on("GET", "/api/v2/hifly/video/task", envelope({"status": status}))
+    assert vendor.video_task("order-1").status == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    ("receipt", "price", "cost"),
+    [
+        (
+            {"status": 3, "video_url": "https://tmp.example/invalid-result.mp4", "duration": 12},
+            0.1,
+            0.05,
+        ),
+        ({"status": 4, "task_id": "other-order"}, 0.1, 0.05),
+        ({"status": 3, "duration": 2_147_483_648}, 0.1, 0.05),
+        ({"status": 3, "duration": 1_073_741_824}, 2, 0.05),
+        ({"status": 3, "duration": 100_000_000}, 0.1, 100_000_000),
+    ],
+)
 def test_oral_worker_rejects_invalid_provider_video_without_settlement(
-    scene: str, fake_source_storage: FakeSourceStorage
+    scene: str,
+    fake_source_storage: FakeSourceStorage,
+    receipt: dict[str, object],
+    price: float,
+    cost: float,
 ) -> None:
     avatar_id, voice_id = _seed_ready_assets()
+    _exec(
+        "UPDATE billing_tariffs SET unit_credits=%s, unit_cost_fen=%s WHERE service='oral'",
+        (price, cost),
+    )
     vendor, transport = make_vendor()
     transport.on(
         "POST",
@@ -4390,13 +4820,7 @@ def test_oral_worker_rejects_invalid_provider_video_without_settlement(
     transport.on(
         "GET",
         "/api/v2/hifly/video/task",
-        envelope(
-            {
-                "status": 3,
-                "video_url": "https://tmp.example/invalid-result.mp4",
-                "duration": 12,
-            }
-        ),
+        envelope({"video_url": "https://hfcdn.lingverse.co/sample.mp4", **receipt}),
     )
     transport.on("GET", "https://tmp.example/invalid-result.mp4", b"not-a-video")
     created = _create_task(
@@ -4412,8 +4836,20 @@ def test_oral_worker_rejects_invalid_provider_video_without_settlement(
         idempotency_key="oral-invalid-result-key",
         vendor=vendor,
     )
+    reserved_wallet = _wallet()
+    assert reserved_wallet[1] > 0
 
     _run_oral_worker_step(vendor=vendor, storage=fake_source_storage)
+    from app.usage_billing import begin_attempt
+
+    operation = _fetch(
+        "SELECT id FROM billing_operations WHERE service='oral' AND source_id=%s",
+        (created.task_id,),
+    )
+    with pg_transaction() as raw:
+        attempt = begin_attempt(
+            BusinessConnection.postgres(raw), operation_id=operation["id"], attempt_key="submit"
+        )
     _exec("UPDATE oral_tasks SET next_attempt_at = NULL WHERE id = %s", (created.task_id,))
     _run_oral_worker_step(vendor=vendor, storage=fake_source_storage)
     _run_oral_worker_step(vendor=vendor, storage=fake_source_storage)
@@ -4423,8 +4859,12 @@ def test_oral_worker_rejects_invalid_provider_video_without_settlement(
         (created.task_id,),
     )
     assert task is not None
-    assert tuple(task) == ("ARCHIVE_FAILED", None, "口播成片文件无效")
-    assert _wallet("employee_1") == (19, 1)
+    assert tuple(task) == ("ARCHIVE_FAILED", None, "口播成片链接或时长无效")
+    assert _wallet() == reserved_wallet
+    assert (
+        _fetch("SELECT state FROM billing_attempts WHERE id=%s", (attempt,))["state"] == "PENDING"
+    )
+    assert _count("SELECT queue_slot_acquired FROM oral_tasks WHERE id=%s", (created.task_id,)) == 0
     ledger = _fetchall(
         "SELECT type FROM wallet_transactions WHERE oral_task_id = %s ORDER BY ledger_sequence",
         (created.task_id,),
@@ -4435,39 +4875,17 @@ def test_oral_worker_rejects_invalid_provider_video_without_settlement(
     )
 
 
-@pytest.mark.parametrize(
-    ("provider_duration", "normalize_seconds", "lease_seconds"),
-    [(30, 600, 900), (384, 1800, 3600)],
-)
+@pytest.mark.parametrize("provider_duration", [30, 384])
 def test_oral_archive_retry_reuses_result_without_resubmit_or_rereserve(
     scene: str,
     fake_source_storage: FakeSourceStorage,
-    monkeypatch: pytest.MonkeyPatch,
     provider_duration: int,
-    normalize_seconds: int,
-    lease_seconds: int,
 ) -> None:
-    from app import oral_worker
-
     avatar_id, voice_id = _seed_ready_assets()
     vendor, transport = make_vendor()
     transport.on("POST", "/api/v2/hifly/video/create_by_tts", envelope({"task_id": "oral-vt-2"}))
-    transport.on(
-        "GET",
-        "/api/v2/hifly/video/task",
-        envelope(
-            {
-                "status": 3,
-                "video_url": "https://tmp.example/retry.mp4",
-                "duration": provider_duration,
-            }
-        ),
-    )
-    transport.on(
-        "GET",
-        "https://tmp.example/retry.mp4",
-        fake_source_storage.media.video,
-    )
+    url = "https://hfcdn.lingverse.co/retry.mp4"
+    transport.on("GET", "/api/v2/hifly/video/task", envelope({"status": 3, "video_Url": url}))
     created = _create_task(
         actor=actor(),
         identity_id="ident-1",
@@ -4484,41 +4902,29 @@ def test_oral_archive_retry_reuses_result_without_resubmit_or_rereserve(
     _exec("UPDATE oral_tasks SET next_attempt_at = NULL WHERE id = %s", (created.task_id,))
     _run_oral_worker_step(vendor=vendor, storage=fake_source_storage)
 
-    normalize = oral_worker.normalize_generated_video
-
-    def check_archive_budget(content: bytes, **kwargs: Any):
-        assert kwargs["timeout_seconds"] == normalize_seconds
-        row = _fetch(
-            "SELECT extract(epoch FROM (lease_expires_at::timestamptz - now())) AS remaining "
-            "FROM oral_tasks WHERE id = %s",
-            (created.task_id,),
-        )
-        assert row is not None
-        assert lease_seconds - 30 < float(row["remaining"]) <= lease_seconds
-        return normalize(content, **kwargs)
-
-    monkeypatch.setattr(oral_worker, "normalize_generated_video", check_archive_budget)
-    original_put = fake_source_storage.put_object
-    failures = 0
-
-    def fail_once(key: str, content: bytes, *, content_type: str) -> StoredObject:
-        nonlocal failures
-        if failures == 0 and key.startswith("generation-results/oral/"):
-            failures += 1
-            raise RuntimeError("temporary storage outage")
-        return original_put(key, content, content_type=content_type)
-
-    fake_source_storage.put_object = fail_once  # type: ignore[method-assign]
-    _run_oral_worker_step(vendor=vendor, storage=fake_source_storage)
     failed = _fetch(
         "SELECT status, provider_result_url FROM oral_tasks WHERE id = %s",
         (created.task_id,),
     )
     assert failed is not None
     assert failed["status"] == "ARCHIVE_FAILED"
-    assert failed["provider_result_url"] == "https://tmp.example/retry.mp4"
+    assert failed["provider_result_url"] is None
+    from app.studio_messages import _oral_messages
+
+    with pg_transaction() as raw:
+        [message] = _oral_messages(BusinessConnection.postgres(raw), "employee_1")
+        assert "链接" in message.title and "归档" not in message.status_label
+    with pytest.raises(ValueError):
+        _request_archive_retry(task_id=created.task_id, owner_user_id="employee_2")
+    transport.on(
+        "GET",
+        "/api/v2/hifly/video/task",
+        envelope({"status": 3, "video_Url": url, "duration": provider_duration}),
+    )
 
     _request_archive_retry(task_id=created.task_id, owner_user_id="employee_1")
+    with pytest.raises(ValueError):
+        _request_archive_retry(task_id=created.task_id, owner_user_id="employee_1")
     _run_oral_worker_step(vendor=vendor, storage=fake_source_storage)
     succeeded = _fetch("SELECT status FROM oral_tasks WHERE id = %s", (created.task_id,))
     assert succeeded is not None
@@ -4694,16 +5100,17 @@ def test_oral_task_serialization_reports_billing_status_and_available_actions(
         _exec(
             """
             UPDATE oral_tasks SET status = 'ARCHIVE_FAILED',
-                provider_result_url = 'https://tmp.example/a.mp4' WHERE id = %s
+                vendor_task_id = 'task-resume', submission_state='SUBMITTED',
+                provider_charge_state='CHARGED' WHERE id = %s
             """,
             (uncertain.task_id,),
         )
         single = client.get(f"/api/oral/tasks/{uncertain.task_id}", headers=headers)
         assert single.json()["available_actions"] == ["archive_retry"]
 
-        # 归档失败但没有成片地址：与 archive-retry 路由守卫一致，不给动作。
+        # 交付失败但没有原任务编号：与 archive-retry 路由守卫一致，不给动作。
         _exec(
-            "UPDATE oral_tasks SET provider_result_url = NULL WHERE id = %s",
+            "UPDATE oral_tasks SET vendor_task_id = NULL WHERE id = %s",
             (uncertain.task_id,),
         )
         single = client.get(f"/api/oral/tasks/{uncertain.task_id}", headers=headers)
@@ -4734,6 +5141,9 @@ def test_oral_task_serialization_reports_billing_status_and_available_actions(
         single = client.get(f"/api/oral/tasks/{uncertain.task_id}", headers=headers)
         assert single.json()["billing_status"] == "SETTLED"
         assert single.json()["available_actions"] == []
+        assert single.json()["result_asset_id"] == "oral-final-result"
+        old_link = client.post(f"/api/oral/tasks/{uncertain.task_id}/result-link")
+        assert old_link.status_code == 409
 
         listing = client.get("/api/oral/tasks", headers=headers).json()
         assert listing["total"] == 2
@@ -5384,3 +5794,37 @@ def test_worker_submit_query_skips_task_whose_avatar_was_deleted_after_enqueue(
     assert row is None
     # 分身被删后 worker 从未发起外部调用。
     assert transport.calls == []
+
+
+def test_avatar_compatibility_transcodes_outside_any_write_transaction(
+    scene, oral_test_media, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-04：转码吃满 idle-in-transaction 护栏会把 API 连接池整批拖垮。
+
+    转码期间（最长的外部工作）不得有任何连接停在打开的写事务里。
+    """
+    import psycopg
+
+    from app import oral
+
+    storage = FakeStorageAdapter(provider="fake", bucket="oral-compat")
+    _seed_legacy_ready_video_avatar(storage, oral_test_media)
+    dsn = os.environ[DATABASE_URL_ENV]
+    real_normalize = oral.normalize_generated_video
+    in_transaction_samples: list[int] = []
+
+    def check_connections(content: bytes, **kwargs):
+        with psycopg.connect(dsn) as probe:
+            row = probe.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'idle in transaction'"
+            ).fetchone()
+        in_transaction_samples.append(int(row[0]))
+        return real_normalize(content, **kwargs)
+
+    monkeypatch.setattr(oral, "normalize_generated_video", check_connections)
+
+    with _avatar_compatibility_client(actor(), storage) as (client, _holder):
+        response = client.post("/api/oral/avatars/avatar-ready/compatibility")
+
+    assert response.status_code == 200, response.text
+    assert in_transaction_samples and max(in_transaction_samples) == 0

@@ -113,6 +113,8 @@ const FORBIDDEN_CONTENT_ADMIN = Object.freeze([
   "fetchAdminSession",
   "loginAdminWithPassword",
   "/api/control/",
+  "/api/company/",
+  "X-Company-CSRF",
   "X-Control-Proxy-Token",
   "激活码批次",
   "总览仪表盘",
@@ -133,6 +135,8 @@ const FORBIDDEN_CONTENT_ADMIN = Object.freeze([
  *  伪绿的关键：needle 失效与制品干净在输出上原本完全同形。 */
 const POSITIVE_CONTROL_NEEDLES = Object.freeze([
   "/api/control/",
+  "/api/company/",
+  "X-Company-CSRF",
   "总览仪表盘",
   "审计事件列表",
   "资金中心",
@@ -325,7 +329,11 @@ function countNeedleFiles(textArtifacts, needles) {
 // ─────────────────────────────────────────────────────────────────────────────
 const REQUIRED_CUSTOMER_CSS_NEEDLES = Object.freeze([
   ".customer-access", // 账户屏样式锚点
-  ".stage-block", // 拆解工作台老组件样式锚点
+  // 只检查在用的布局，避免已退役的容器规则掩盖深创作面板缺样式。
+  ".projects-page{",
+  ".task-records-layout{",
+  ".first-frame-selection{",
+  ".shot-table{",
   ".recharge-dialog", // 客户充值弹窗样式锚点（收款主链路）
 ]);
 const FORBIDDEN_CUSTOMER_CSS_NEEDLE = ".admin-";

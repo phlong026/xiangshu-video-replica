@@ -73,4 +73,65 @@ describe("客户失败任务编号", () => {
     expect(JSON.stringify(result)).toContain("任务编号：full-task-reference");
     expect(JSON.stringify(result)).not.toContain("错误编号");
   });
+  it("编排任务的失败说明挂在 failure.message 上，编号追加在同一字段", async () => {
+    const read = vi.fn().mockResolvedValue({ short_ref: "9F8D1022" });
+    const result = (await attachCustomerTaskReferences(
+      "/api/viral/replica-pipelines/rplc-1",
+      {
+        id: "rplc-1",
+        status: "FAILED",
+        failure: { code: "STORYBOARD_REVIEW_REQUIRED", message: "分镜待确认" },
+      },
+      read,
+      (message, fallback) =>
+        typeof message === "string" && message ? message : fallback,
+    )) as { failure: { message: string }; error_message?: string };
+    expect(read).toHaveBeenCalledWith("REPLICA_PIPELINE", "rplc-1");
+    expect(result.failure.message).toBe("分镜待确认 错误编号：9F8D1022");
+    expect(result.error_message).toBeUndefined();
+  });
+  it("编排任务成功后不请求编号", async () => {
+    const read = vi.fn();
+    const result = await attachCustomerTaskReferences(
+      "/api/viral/replica-pipelines/rplc-2",
+      { id: "rplc-2", status: "DELIVERED" },
+      read,
+      String,
+    );
+    expect(read).not.toHaveBeenCalled();
+    expect(result).toEqual({ id: "rplc-2", status: "DELIVERED" });
+  });
+});
+
+it("批次复用已授权的错误编号，旧服务和无效编号逐项回退", async () => {
+  const read = vi.fn().mockResolvedValue({ short_ref: "AAAA1111" });
+  const tasks = [
+    { id: "inline", status: "FAILED", short_ref: "0123ABCD" },
+    {
+      id: "archive",
+      status: "SUCCEEDED",
+      archive_status: "ARCHIVE_FAILED",
+      short_ref: "FEED1234",
+    },
+    { id: "invalid", status: "UNKNOWN", short_ref: "not-an-id" },
+    { id: "old", status: "SUBMISSION_UNCERTAIN" },
+    { id: "success", status: "SUCCEEDED" },
+  ];
+  const result = (await attachCustomerTaskReferences(
+    "/api/generation-batches",
+    { items: [{ tasks }] },
+    read,
+    () => "提示",
+  )) as { items: { tasks: { error_message?: string }[] }[] };
+  expect(result.items[0].tasks.map((t) => t.error_message)).toEqual([
+    "提示 错误编号：0123ABCD",
+    "提示 错误编号：FEED1234",
+    "提示 错误编号：AAAA1111",
+    "提示 错误编号：AAAA1111",
+    undefined,
+  ]);
+  expect(read.mock.calls).toEqual([
+    ["VIDEO", "invalid"],
+    ["VIDEO", "old"],
+  ]);
 });

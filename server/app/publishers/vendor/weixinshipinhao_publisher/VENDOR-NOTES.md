@@ -27,7 +27,9 @@
 
 1. `channels_publisher.py`：删除 `find_default_video()` / `main()` / `__main__`；一行相对导入。
 2. 运行依赖：`requests`（已在 pyproject）；`opencv-python-headless`（仅未指定封面时抽帧用，
-   适配层会尽量自行传封面路径从而触发该路径）、`pillow`（图片尺寸解析，视频链路未用）。
+   适配层会尽量自行传封面路径从而触发该路径）。
+3. `parse_image_size()` 仅用于图文发布，按文件头读取 PNG、JPEG、WebP、GIF、BMP 原始尺寸。
+   PNG 和 WebP 复用项目现有尺寸解析函数，JPEG 按段读至 SOF。视频封面沿用上传和裁剪流程。
 
 ## 已知运行约束
 

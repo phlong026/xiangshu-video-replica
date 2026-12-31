@@ -16,6 +16,7 @@ import type {
   StudioStats,
   ViralVideoItem,
 } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import * as live from "./live";
 import { createDraft } from "./state";
 
@@ -90,6 +91,12 @@ const api = vi.hoisted(() => ({
 vi.mock("../api", () => api);
 
 import {
+  batchFixture,
+  oralFixture,
+  replicaFixture,
+  taskFactsFixture,
+} from "../test/studioTaskFacts";
+import {
   cancelStudioTask,
   discardCloudDraft,
   downloadStudioTaskResult,
@@ -98,23 +105,39 @@ import {
   loadMoreGenerationTasks,
   loadMoreOralTasks,
   loadMorePeople,
+  loadMoreReplicaTasks,
   loadPeopleEntries,
   loadPersonAssets,
   loadProjectDraft,
   loadStudioData,
   loadStudioTaskDetail,
   loadTaskPreview,
-  mergePolledTasks,
   publishScriptVersion,
   refreshStaleTasks,
   reloadTasks,
   removeStudioGenerationTask,
   renameStudioGenerationTask,
   retryStudioTask,
-  sameTasks,
+  selectTasks,
   studioTaskStatus,
+  type TaskDetail,
 } from "./live";
-import type { StudioTask } from "./types";
+import { mergeTaskPages } from "./taskResults";
+import type { StudioStore, StudioTask, TaskFacts } from "./types";
+
+function taskStore(taskFacts: TaskFacts): StudioStore {
+  return {
+    people: [],
+    assets: [],
+    materials: [],
+    videos: [],
+    projects: [],
+    errors: [],
+    loading: false,
+    stats: null,
+    taskFacts,
+  };
+}
 
 describe("studioTaskStatus（FIX-01 批次展示态）", () => {
   const progress = (counts: Record<string, number>) => ({
@@ -176,6 +199,52 @@ describe("studioTaskStatus（FIX-01 批次展示态）", () => {
 });
 
 describe("一键复刻任务进入统一任务列表", () => {
+  it("翻页重复主任务按最新绑定更新，旧批次不补新批次的成片与费用", async () => {
+    const pipeline = (await api.listReplicaPipelines()).items[0];
+    const [previous] = await reloadTaskRows(user);
+    const latest = {
+      ...previous,
+      batchId: "batch-2",
+      status: "queued" as const,
+    };
+    const old = {
+      ...previous,
+      batchId: "batch-1",
+      resultId: "old-result",
+      credits: { charged: 10, refunded: 0 },
+    };
+    expect(mergeTaskPages([old, latest], "history")).toEqual([latest]);
+    const oldBatch: StudioTask = {
+      ...old,
+      id: "batch-1",
+      backendKind: "generation_batch",
+    };
+    expect(mergeTaskPages([old, oldBatch, latest], "history")).toEqual([
+      oldBatch,
+      latest,
+    ]);
+    expect(latest.id).toBe(pipeline.id);
+  });
+
+  it("服务端收回项目访问后，列表和轮询都清除失效来源与首帧", async () => {
+    const page = await api.listReplicaPipelines();
+    const pipeline = page.items[0];
+    const [previous] = await reloadTaskRows(user);
+    api.listReplicaPipelines.mockResolvedValue({
+      ...page,
+      items: [{ ...pipeline, projectId: null, firstFrame: undefined }],
+    });
+    const next = await reloadTaskRows(user);
+    const merged = poll(
+      [{ ...previous, sourceAssetId: "source", sourceFrameAssetId: "frame" }],
+      next,
+    );
+    expect(merged[0].projectId).toBeNull();
+    expect(merged[0].sourceAssetId).toBeUndefined();
+    expect(merged[0].sourceFrameAssetId).toBeUndefined();
+    expect(merged[0].firstFrame).toBeUndefined();
+  });
+
   beforeEach(() => {
     vi.resetAllMocks();
     api.listGenerationBatches.mockResolvedValue({ ...batchPage, items: [] });
@@ -214,8 +283,241 @@ describe("一键复刻任务进入统一任务列表", () => {
     });
   });
 
+  it.each(["批次页缺项", "批次页失败"])(
+    "复刻重做后%s，主任务新绑定不能沿用旧成片和费用",
+    async (mode) => {
+      const page = await api.listReplicaPipelines();
+      const pipeline = page.items[0];
+      const batch = batchPage.items[0];
+      if (!pipeline || !batch) throw new Error("历史任务样本缺失");
+      api.listReplicaPipelines.mockResolvedValue({
+        ...page,
+        items: [{ ...pipeline, batchId: "batch-2" }],
+      });
+      if (mode === "批次页失败")
+        api.listGenerationBatches.mockRejectedValue(new Error("批次暂不可用"));
+      const previous: StudioTask = {
+        id: pipeline.id,
+        backendKind: "replica_pipeline",
+        backendId: pipeline.id,
+        title: pipeline.title,
+        type: "视频复刻",
+        submitted: pipeline.createdAt,
+        status: "completed",
+        progressTotal: 5,
+        batchId: batch.id,
+        resultId: "result-1",
+        credits: { charged: 6, refunded: 2 },
+        feeSummary: { settledCredits: 6, reservedCredits: 0, newCredits: 0 },
+        deliverableCount: 1,
+        quantity: 1,
+      };
+      const [current] = poll([previous], await reloadTaskRows(user));
+      expect(current?.batchId).toBe("batch-2");
+      expect(current?.resultId).toBeUndefined();
+      expect(current?.credits).toBeUndefined();
+      expect(current?.feeSummary).toBeUndefined();
+      expect(current?.deliverableCount).toBeUndefined();
+      expect(current?.quantity).toBeUndefined();
+    },
+  );
+
+  it.each(["batch-2", undefined])(
+    "复刻重做的翻页补刷切换批次至 %s 时不带回原批次的成片和费用",
+    async (batchId) => {
+      const pipeline = (await api.listReplicaPipelines()).items[0];
+      if (!pipeline) throw new Error("历史任务样本缺失");
+      const previous: StudioTask = {
+        id: pipeline.id,
+        backendKind: "replica_pipeline",
+        backendId: pipeline.id,
+        title: pipeline.title,
+        type: "视频复刻",
+        submitted: pipeline.createdAt,
+        status: "running",
+        progressTotal: 5,
+        batchId: "batch-1",
+        resultId: "result-1",
+        credits: { charged: 6, refunded: 2 },
+        feeSummary: { settledCredits: 6, reservedCredits: 0, newCredits: 0 },
+        deliverableCount: 1,
+        quantity: 1,
+      };
+      api.fetchReplicaPipeline.mockResolvedValue({
+        ...pipeline,
+        batchId,
+        awaitingSince: null,
+      });
+      api.getGenerationBatch.mockResolvedValue(
+        generationBatch([], { id: "batch-2" }),
+      );
+      const refreshed = await refreshStaleTasks([previous], []);
+      const [detail] = refreshed.map(live.detailTask);
+      expect(detail).toBeDefined();
+      expect(detail?.batchId).toBe(batchId);
+      expect(detail?.resultId).toBeUndefined();
+      expect(detail?.credits).toBeUndefined();
+      expect(detail?.feeSummary).toBeUndefined();
+      expect(
+        refreshDetails([previous], refreshed)[0]?.resultId,
+      ).toBeUndefined();
+    },
+  );
+
+  it("复刻重做后主任务页失败，异批成片不能写入已确认的绑定", async () => {
+    const page = await api.listReplicaPipelines();
+    const pipeline = page.items[0];
+    const batch = batchPage.items[0];
+    if (!pipeline || !batch) throw new Error("历史任务样本缺失");
+    const linked = {
+      ...batch,
+      id: "batch-2",
+      replica_pipeline_id: pipeline.id,
+      tasks: [generationTask({ result_asset_id: "result-2" })],
+      credits: { charged_credits: 20, refunded_credits: 0 },
+    };
+    api.listGenerationBatches.mockResolvedValue({
+      ...batchPage,
+      items: [linked],
+    });
+    api.listReplicaPipelines.mockRejectedValue(new Error("主任务暂不可用"));
+    const previous: StudioTask = {
+      id: pipeline.id,
+      backendKind: "replica_pipeline",
+      backendId: pipeline.id,
+      title: pipeline.title,
+      type: "视频复刻",
+      submitted: pipeline.createdAt,
+      status: "completed",
+      progressTotal: 5,
+      batchId: batch.id,
+      resultId: "result-1",
+      credits: { charged: 6, refunded: 2 },
+      feeSummary: { settledCredits: 6, reservedCredits: 0, newCredits: 0 },
+      deliverableCount: 1,
+      quantity: 1,
+    };
+    const [stub] = await reloadTaskRows(user);
+    if (!stub) throw new Error("关联批次缺失");
+    expect(stub).toMatchObject({
+      batchId: "batch-2",
+      resultId: "result-2",
+      credits: { charged: 20, refunded: 0 },
+    });
+    expect(poll([previous], [stub])).toEqual([
+      expect.objectContaining({ ...previous, syncUnavailable: true }),
+    ]);
+    const confirmed = {
+      ...previous,
+      batchId: "batch-2",
+      resultId: "result-2",
+      credits: { charged: 20, refunded: 0 },
+    };
+    const older = {
+      ...stub,
+      batchId: batch.id,
+      resultId: "result-1",
+      credits: previous.credits,
+    };
+    expect(poll([confirmed], [older])).toEqual([
+      expect.objectContaining({ ...confirmed, syncUnavailable: true }),
+    ]);
+  });
+
+  it("历史回放：复刻状态待核对、取数中断、退款落账、恢复后过期", async () => {
+    const page = await api.listReplicaPipelines();
+    const pipeline = page.items[0];
+    const batch = batchPage.items[0];
+    if (!pipeline || !batch) throw new Error("历史任务样本缺失");
+    const old = {
+      ...pipeline,
+      batchId: batch.id,
+      status: "GENERATING",
+      reviewState: "submission_uncertain",
+    };
+    const linked = { ...batch, replica_pipeline_id: pipeline.id };
+    api.listReplicaPipelines
+      .mockResolvedValueOnce({ ...page, items: [old] })
+      .mockRejectedValueOnce(new Error("暂未同步"))
+      .mockResolvedValueOnce({
+        ...page,
+        items: [{ ...old, status: "EXPIRED" }],
+      });
+    api.listGenerationBatches
+      .mockResolvedValueOnce({ ...batchPage, items: [linked] })
+      .mockResolvedValue({
+        ...batchPage,
+        items: [
+          {
+            ...linked,
+            status: "COMPLETED_WITH_FAILURES",
+            credits: { charged_credits: 6, refunded_credits: 2 },
+            progress: { ...batch.progress, counts: { succeeded: 1 } },
+          },
+        ],
+      });
+    const start = {
+      taskFacts: (await live.reloadTasks(user)).taskFacts,
+    } as StudioStore;
+    const initial = selectTasks(start.taskFacts);
+    expect(initial).toHaveLength(1);
+    expect(initial[0]).toMatchObject({
+      status: "uncertain",
+      submissionUncertain: true,
+      progressLabel: "成片结果待核对",
+      deliverableCount: 0,
+    });
+    const stopped = live.mergeTaskPoll(
+      start,
+      start,
+      await live.reloadTasks(user),
+    );
+    const interrupted = selectTasks(stopped.taskFacts);
+    expect(interrupted).toEqual([
+      {
+        ...initial[0],
+        syncUnavailable: true,
+        deliverableCount: 1,
+        credits: { charged: 6, refunded: 2 },
+      },
+    ]);
+    const expired = selectTasks(
+      live.mergeTaskPoll(stopped, stopped, await live.reloadTasks(user))
+        .taskFacts,
+    );
+    expect(expired).toHaveLength(1);
+    expect(expired[0]).toMatchObject({
+      status: "failed",
+      backendStatus: "EXPIRED",
+      submissionUncertain: false,
+      progressLabel: pipeline.progress.label,
+      deliverableCount: 1,
+      credits: { charged: 6, refunded: 2 },
+    });
+    // 首屏列表未返回同步标记时沿用历史值，过期终态不再补刷。
+    expect(expired[0].syncUnavailable).toBe(true);
+    expect(await refreshStaleTasks(expired, [])).toEqual([]);
+    expect(api.fetchReplicaPipeline).not.toHaveBeenCalled();
+  });
+
+  it("轮询三路失败原样抛出批次错误，口播失败时保留成功批次", async () => {
+    const failure = new Error("批次不可用");
+    api.listGenerationBatches
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValue(batchPage);
+    api.listReplicaPipelines.mockRejectedValue(new Error("复刻不可用"));
+    api.listOralTasksPage.mockRejectedValue(new Error("口播不可用"));
+    await expect(reloadTaskRows(user)).rejects.toBe(failure);
+    const tasks = await reloadTaskRows(user);
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toMatchObject({ id: "batch-1", status: "running" });
+    expect(api.listGenerationBatches).toHaveBeenCalledTimes(2);
+    expect(api.listReplicaPipelines).toHaveBeenCalledTimes(2);
+    expect(api.listOralTasksPage).toHaveBeenCalledTimes(2);
+  });
+
   it("尚未创建成片批次也立即显示原视频标题和首帧进度", async () => {
-    const [task] = await reloadTasks(user);
+    const [task] = await reloadTaskRows(user);
 
     expect(task).toEqual(
       expect.objectContaining({
@@ -234,6 +536,67 @@ describe("一键复刻任务进入统一任务列表", () => {
         }),
       }),
     );
+  });
+
+  it.each([
+    ["FIRST_FRAMING", "首帧结果待核对"],
+    ["GENERATING", "成片结果待核对"],
+    ["NEEDS_REVIEW", "成片结果待核对"],
+  ])("%s 提交回执不明时进入待处理并保留真实进度", async (status, label) => {
+    const page = await api.listReplicaPipelines();
+    const pipeline = page.items[0];
+    if (!pipeline?.firstFrame) throw new Error("测试首帧缺失");
+    api.listReplicaPipelines.mockResolvedValue({
+      ...page,
+      items: [
+        {
+          ...pipeline,
+          status,
+          ...(status === "FIRST_FRAMING"
+            ? {
+                firstFrame: {
+                  ...pipeline.firstFrame,
+                  reviewState: "submission_uncertain",
+                },
+              }
+            : { reviewState: "submission_uncertain" }),
+        },
+      ],
+    });
+
+    const [task] = await reloadTaskRows(user);
+    expect(task).toMatchObject({
+      status: "uncertain",
+      progressLabel: label,
+      firstFrame: { checkedCount: 2, generatedCount: 3 },
+    });
+    expect(task?.retryAction).toBeUndefined();
+  });
+
+  it("旧详情的成片回执只在生成期间标为待核对，终态不回退", async () => {
+    const pipeline = (await api.listReplicaPipelines()).items[0];
+    api.fetchReplicaPipeline
+      .mockResolvedValueOnce({
+        ...pipeline,
+        status: "GENERATING",
+        stageDetail: { uncertain: true },
+      })
+      .mockResolvedValueOnce({
+        ...pipeline,
+        status: "DELIVERED",
+        stageDetail: { uncertain: true },
+      });
+    await expect(
+      loadDetail("replica_pipeline", "pipe-1"),
+    ).resolves.toMatchObject({
+      status: "uncertain",
+      progressLabel: "成片结果待核对",
+    });
+    await expect(
+      loadDetail("replica_pipeline", "pipe-1"),
+    ).resolves.toMatchObject({
+      status: "completed",
+    });
   });
 
   it("关联成片批次后合并为同一行并沿用原视频标题", async () => {
@@ -256,7 +619,7 @@ describe("一键复刻任务进入统一任务列表", () => {
       total: 1,
     });
 
-    const tasks = await reloadTasks(user);
+    const tasks = await reloadTaskRows(user);
 
     expect(tasks).toHaveLength(1);
     expect(tasks[0]).toEqual(
@@ -267,6 +630,128 @@ describe("一键复刻任务进入统一任务列表", () => {
         progressLabel: "生成视频",
       }),
     );
+  });
+
+  it("历史复刻按批次数量回填，首屏排序保留同一时刻的原始顺序", async () => {
+    const page = await api.listReplicaPipelines();
+    const original = page.items[0];
+    const batch = batchPage.items[0];
+    if (!original || !batch) throw new Error("历史任务样本缺失");
+    const pipeline = { ...original, batchId: batch.id, quantity: undefined };
+    const linked = { ...batch, replica_pipeline_id: pipeline.id };
+    const other = {
+      ...batch,
+      id: "a-ordinary",
+      creation_kind: "independent",
+      created_at: pipeline.createdAt,
+    };
+    api.listReplicaPipelines.mockResolvedValue({ ...page, items: [pipeline] });
+    api.listGenerationBatches.mockResolvedValue({
+      ...batchPage,
+      items: [other, linked],
+    });
+    api.fetchReplicaPipeline.mockResolvedValue({
+      ...pipeline,
+      awaitingSince: null,
+    });
+    api.getGenerationBatch.mockResolvedValue(
+      generationBatch([], { quantity: 2 }),
+    );
+
+    const tasks = await reloadTaskRows(user);
+    expect(tasks.map((task) => task.id)).toEqual([pipeline.id, other.id]);
+    expect(tasks[0]).toMatchObject({
+      createdByUserId: batch.created_by_user_id,
+      quantity: 2,
+      progressTotal: pipeline.progress.total,
+    });
+    const detail = await loadDetail("replica_pipeline", pipeline.id);
+    expect(detail.quantity).toBe(2);
+    const [stub, canonical] = await Promise.all([
+      loadMoreGenerationTasks("batch-next"),
+      loadMoreReplicaTasks("replica-next"),
+    ]);
+    expect(selectTasks({ batches: stub.batches })[1]).toMatchObject({
+      id: pipeline.id,
+      batchId: batch.id,
+    });
+    expect(canonical.items[0]).toMatchObject({
+      id: pipeline.id,
+      quantity: undefined,
+    });
+  });
+
+  it("列表和详情都保留复刻重做许可与恢复数量，批次快照不会覆盖主任务", async () => {
+    const page = await api.listReplicaPipelines();
+    const original = page.items[0];
+    if (!original) throw new Error("测试复刻任务缺失");
+    const pipeline = {
+      ...original,
+      batchId: "batch-1",
+      status: "NEEDS_REVIEW_SETTLED",
+      deliverableCount: 1,
+      quantity: 1,
+      canRegenerate: false,
+    };
+    api.listReplicaPipelines.mockResolvedValue({ ...page, items: [pipeline] });
+    api.listGenerationBatches.mockResolvedValue(batchPage);
+    api.fetchReplicaPipeline.mockResolvedValue({
+      ...pipeline,
+      awaitingSince: null,
+    });
+    api.getGenerationBatch.mockResolvedValue(
+      generationBatch([], { quantity: 2 }),
+    );
+    const [listed] = await reloadTaskRows(user);
+    const detail = await loadDetail("replica_pipeline", pipeline.id);
+    for (const task of [listed, detail])
+      expect(task).toMatchObject({
+        canRegenerate: false,
+        deliverableCount: 1,
+        quantity: 1,
+      });
+  });
+
+  it("详情只采纳同批交付快照，旧服务或批次错配时仍取原批次", async () => {
+    const pipeline = (await api.listReplicaPipelines()).items[0];
+    if (!pipeline) throw new Error("测试复刻任务缺失");
+    const batch = generationBatch([], { quantity: 2 });
+    const delivery = {
+      id: batch.id,
+      quantity: 2,
+      progress: batch.progress,
+      credits: { charged_credits: 8, refunded_credits: 3 },
+      tasks: ["old", "current"].map((id) => ({
+        status: "SUCCEEDED",
+        result_asset_id: id,
+        direct_result_available: false,
+        superseded_by_task_id: id === "old" ? "current" : null,
+      })),
+    };
+    const detail = {
+      ...pipeline,
+      batchId: batch.id,
+      awaitingSince: null,
+      quantity: 1,
+      delivery,
+    };
+    api.fetchReplicaPipeline.mockResolvedValue(detail);
+    api.getGenerationBatch.mockClear().mockResolvedValue(batch);
+    const load = () => loadDetail("replica_pipeline", pipeline.id);
+    expect(await load()).toMatchObject({
+      quantity: 1,
+      resultId: "current",
+      credits: { charged: 8, refunded: 3 },
+    });
+    expect(api.getGenerationBatch).not.toHaveBeenCalled();
+    for (const fallback of [undefined, { ...delivery, id: "other" }]) {
+      api.fetchReplicaPipeline.mockResolvedValue({
+        ...detail,
+        delivery: fallback,
+      });
+      expect((await load()).resultId).toBeUndefined();
+    }
+    expect(api.getGenerationBatch.mock.calls).toEqual([[batch.id], [batch.id]]);
   });
 
   it("复刻列表暂不可用时仍用批次关联号保持同一主任务", async () => {
@@ -286,7 +771,7 @@ describe("一键复刻任务进入统一任务列表", () => {
     });
     api.listReplicaPipelines.mockRejectedValue(new Error("暂未同步"));
 
-    const tasks = await reloadTasks(user);
+    const tasks = await reloadTaskRows(user);
 
     expect(tasks).toHaveLength(1);
     expect(tasks[0]).toEqual(
@@ -316,8 +801,15 @@ describe("一键复刻任务进入统一任务列表", () => {
       updatedAt: "2026-12-03T15:10:56Z",
     };
 
-    await expect(reloadTasks(user, [previous])).resolves.toEqual([
-      { ...previous, syncUnavailable: true },
+    const store = {
+      taskFacts: { replicas: [replicaFixture(previous)] },
+    } as StudioStore;
+    expect(
+      selectTasks(
+        live.mergeTaskPoll(store, store, await reloadTasks(user)).taskFacts,
+      ),
+    ).toEqual([
+      expect.objectContaining({ ...previous, syncUnavailable: true }),
     ]);
   });
 
@@ -453,6 +945,37 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
     createdByUserId: "user-1",
   };
 
+  it("历史按实际时刻排序，同刻按 ID 排序，未冻结的行变更时间后重新排序", () => {
+    const fixed = Object.freeze({ ...base, id: "b" });
+    const edit = { ...base, id: "a", submitted: "2026-09-01T18:00:00+08:00" };
+    const unknown = Object.freeze({ ...base, id: "c", submitted: "—" });
+    const rows = [fixed, unknown, edit];
+    expect(mergeTaskPages(rows, "initial")).toEqual([fixed, edit, unknown]);
+    expect(mergeTaskPages(rows, "history")).toEqual([edit, fixed, unknown]);
+    edit.submitted = "2026-09-01T09:00:00Z";
+    expect(mergeTaskPages(rows, "history")).toEqual([fixed, edit, unknown]);
+  });
+
+  it("同一批冻结的历史行再次排序时不再解析提交时间", () => {
+    const rows = [
+      Object.freeze({ ...base }),
+      Object.freeze({
+        ...base,
+        id: "later",
+        submitted: "2026-09-02T10:00:00Z",
+      }),
+    ];
+    const first = mergeTaskPages(rows, "history");
+    const parse = vi.spyOn(Date, "parse");
+    try {
+      const second = mergeTaskPages(rows, "history");
+      expect(parse).not.toHaveBeenCalled();
+      expect(second).toEqual(first);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   it("只补刷第一页之外仍在进行中的任务，终态任务不再请求", async () => {
     const oralRunning: StudioTask = {
       ...base,
@@ -487,20 +1010,180 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
     } satisfies OralTaskRecord);
     const refreshed = await refreshStaleTasks([oralRunning, finished], []);
     expect(api.getOralTask).toHaveBeenCalledExactlyOnceWith("deep-2");
-    expect(refreshed).toEqual([
+    expect(refreshDetails([oralRunning, finished], refreshed)).toEqual([
       expect.objectContaining({
         id: "oral-deep-2",
         status: "completed",
         submitted: base.submitted,
-        createdByUserId: "user-1",
       }),
     ]);
+  });
+
+  it("工作台基准：补刷十条，忽略已刷新、无来源、终态及单条读取失败", async () => {
+    const history: StudioTask[] = Array.from({ length: 2000 }, (_, i) => ({
+      ...base,
+      id: `batch-${i}`,
+      backendId: `batch-${i}`,
+      batchId: `batch-${i}`,
+      status: i === 3 ? "uncertain" : "running",
+    }));
+    history[1].backendKind = undefined;
+    history[2].status = "failed";
+    api.getGenerationBatch
+      .mockReset()
+      .mockImplementation(async (id: string) => {
+        if (id === "batch-4") throw new Error("详情暂不可用");
+        return generationBatch([], { id, status: "FAILED" });
+      });
+    let details: TaskDetail[] = [];
+    await measureStudio(
+      "stale-2000",
+      async () => {
+        details = await refreshStaleTasks(history, [history[0]]);
+      },
+      () => ({ details: api.getGenerationBatch.mock.calls.length }),
+    );
+    expect(
+      api.getGenerationBatch.mock.calls.slice(-10).map(([id]) => id),
+    ).toEqual(history.slice(3, 13).map((task) => task.id));
+    const refreshed = refreshDetails(history, details);
+    expect(refreshed.map((task) => task?.id)).toEqual(
+      history
+        .slice(3, 13)
+        .filter((task) => task.id !== "batch-4")
+        .map((task) => task.id),
+    );
+    for (const task of refreshed)
+      expect(task).toMatchObject({
+        status: "failed",
+        submitted: base.submitted,
+        createdByUserId: base.createdByUserId,
+      });
+    api.getGenerationBatch.mockReset();
+  });
+
+  it.each([40, 2000])(
+    "工作台基准：%i 条历史任务刷新保持顺序和退款变化",
+    async (size) => {
+      const previous = Array.from({ length: size }, (_, i) => ({
+        ...base,
+        id: `b${i}`,
+        batchId: `b${i}`,
+        backendId: `b${i}`,
+      }));
+      const refreshed = previous.slice(0, 20).map((task) => ({ ...task }));
+      const store = { taskFacts: taskFactsFixture(previous) } as StudioStore;
+      const page = {
+        taskFacts: taskFactsFixture(refreshed),
+        errors: [],
+        pagination: {
+          generationTasks: { nextCursor: null, total: 20 },
+          replicaTasks: { nextCursor: null, total: 0 },
+          oralTasks: { loaded: 0, total: 0 },
+        },
+      };
+      const initial = selectTasks(store.taskFacts);
+      let merged = store;
+      await measureStudio(
+        `poll-${size}`,
+        () => {
+          for (let i = 0; i < 50; i++)
+            merged = live.mergeTaskPoll(store, store, page);
+        },
+        () => ({}),
+      );
+      expect(merged).toBe(store);
+      expect(selectTasks(merged.taskFacts)).toEqual(initial);
+      const refund = { ...refreshed[0], credits: { charged: 8, refunded: 8 } };
+      const changed = selectTasks(
+        live.mergeTaskPoll(store, store, {
+          ...page,
+          taskFacts: { batches: [batchFixture(refund)] },
+        }).taskFacts,
+      );
+      expect(changed[0]).toMatchObject(refund);
+      expect(changed).not.toEqual(initial);
+      expect(previous[0].credits).toBeUndefined();
+    },
+  );
+
+  it("首屏单项变化时保留历史行，退款和任务归属按最新事实展示", () => {
+    const batches = Array.from({ length: 2000 }, (_, i) =>
+      batchFixture({
+        ...base,
+        id: `b${i}`,
+        credits: { charged: 8, refunded: 0 },
+      }),
+    );
+    const store = taskStore({ batches });
+    const before = selectTasks(store.taskFacts);
+    const firstPage = structuredClone(batches.slice(0, 20));
+    firstPage[0].display_name = "新名称";
+    firstPage[0].credits = { charged_credits: 8, refunded_credits: 2 };
+    const changed = live.mergeTaskPoll({ ...store, tasks: before }, store, {
+      taskFacts: { batches: firstPage },
+      pagination: undefined,
+    });
+    const after = selectTasks(changed.taskFacts);
+    expect(after.map((row) => row.id)).toEqual(before.map((row) => row.id));
+    expect(after[0]).toMatchObject({
+      title: "新名称",
+      credits: { charged: 8, refunded: 2 },
+    });
+    expect(before[0].credits?.refunded).toBe(0);
+    const reassigned = selectTasks({
+      batches: [{ ...batches[0], created_by_user_id: "user-2" }],
+    });
+    expect(reassigned[0].createdByUserId).toBe("user-2");
+    expect(reassigned[0].title).toBe(base.title);
+    expect(changed.taskFacts?.batches?.[1]).toBe(firstPage[1]);
+    expect(
+      after.slice(20).every((row, index) => row === before[index + 20]),
+    ).toBe(true);
+    expect(Object.isFrozen(after[20])).toBe(true);
+    expect(Object.isFrozen(after[20].credits)).toBe(true);
+    const edited = live.applyTaskEdit(changed, after[0], { title: "手动改名" });
+    const renamed = selectTasks(edited.taskFacts);
+    expect(renamed[0].title).toBe("手动改名");
+    expect(renamed[20]).toBe(after[20]);
+    expect(after[0].title).toBe("新名称");
+  });
+
+  it("复刻断联只影响当前投影，恢复后不残留上轮标记", () => {
+    const batch = { ...batchFixture(base), replica_pipeline_id: "replica-1" };
+    const facts = { batches: [batch] };
+    const connected = selectTasks(facts);
+    const offline = selectTasks({ ...facts, replicaUnavailable: true });
+    expect(offline[0].syncUnavailable).toBe(true);
+    expect(connected[0].syncUnavailable).toBeUndefined();
+    expect(selectTasks(facts)[0].syncUnavailable).toBeUndefined();
+  });
+
+  it("同一批次的预览覆盖受当前生成任务约束，替换成片后撤销旧覆盖", () => {
+    const batch = batchFixture({ ...base, resultId: "original" });
+    const previews = {
+      [batch.id]: {
+        batchId: batch.id,
+        previous: "original",
+        resultId: "preview",
+        generationTaskId: "task-1",
+      },
+    };
+    const facts = {
+      batches: [{ ...batch, tasks: [{ ...batch.tasks[0], id: "task-1" }] }],
+    };
+    expect(selectTasks({ ...facts, previews })[0].resultId).toBe("preview");
+    expect(selectTasks(facts)[0].resultId).toBe("original");
+    const updated = { ...batch, tasks: [{ ...batch.tasks[0], id: "task-2" }] };
+    expect(selectTasks({ batches: [updated], previews })[0].resultId).toBe(
+      "original",
+    );
   });
 
   it("合并时原位更新并保持排序，新任务放最前", () => {
     const second: StudioTask = { ...base, id: "batch-2", title: "第二条" };
     const fresh: StudioTask = { ...base, id: "batch-new", title: "新任务" };
-    const merged = mergePolledTasks(
+    const merged = poll(
       [base, second],
       [{ ...second, status: "completed" }, fresh],
     );
@@ -537,7 +1220,7 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
       syncUnavailable: true,
     };
 
-    expect(mergePolledTasks([previous], [linkedBatchStub])).toEqual([
+    expect(poll([previous], [linkedBatchStub])).toEqual([
       expect.objectContaining({
         title: "原视频标题",
         progressStep: 3,
@@ -545,6 +1228,34 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
         deliverableCount: 1,
         resultId: "result-sync",
         syncUnavailable: true,
+      }),
+    ]);
+  });
+
+  it("历史任务跨页重复时都能更新，旧任务保留来源和首帧", () => {
+    const old: StudioTask = {
+      ...base,
+      backendKind: "replica_pipeline",
+      progressTotal: 5,
+      sourceAssetId: "source",
+      sourceFrameAssetId: "frame",
+    };
+    const fresh: StudioTask = {
+      ...base,
+      backendKind: "replica_pipeline",
+      progressTotal: 5,
+      status: "completed",
+      resultId: "result",
+    };
+    const incoming = { ...base, id: "new", batchId: "new" };
+    expect(poll([old, old], [fresh, incoming])).toEqual([
+      expect.objectContaining({ id: incoming.id }),
+      expect.objectContaining({
+        id: old.id,
+        sourceAssetId: "source",
+        sourceFrameAssetId: "frame",
+        resultId: "result",
+        status: "completed",
       }),
     ]);
   });
@@ -566,43 +1277,383 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
       batchId: "batch-replica",
       type: "视频复刻",
       title: "原视频标题",
+      progressTotal: 5,
     };
 
-    expect(mergePolledTasks([batch], [pipeline])).toEqual([pipeline]);
+    expect(poll([batch], [pipeline])).toEqual([
+      expect.objectContaining({
+        id: pipeline.id,
+        title: pipeline.title,
+        batchId: batch.id,
+      }),
+    ]);
   });
 });
 
-it("sameTasks 判定任务清单是否无实质变化（P1-3）", () => {
-  const task = {
-    id: "task-1",
-    type: "视频生成" as const,
-    title: "任务",
-    status: "running" as const,
-    progress: 40,
-    submitted: "2026-09-17 10:00:00",
-  };
-  expect(sameTasks([task], [{ ...task }])).toBe(true);
-  expect(sameTasks([task], [{ ...task, status: "completed" as const }])).toBe(
-    false,
-  );
-  expect(sameTasks([task], [{ ...task, progress: 60 }])).toBe(false);
-  expect(sameTasks([task], [{ ...task, deliverableCount: 1 }])).toBe(false);
-  expect(sameTasks([task], [{ ...task, title: "已重命名视频" }])).toBe(false);
-  expect(sameTasks([task], [])).toBe(false);
-  // 退回金额可能比状态晚一拍落账：它变了就不能沿用旧引用，否则失败卡片永远停在「还没退」。
-  const failed = {
-    ...task,
-    status: "failed" as const,
-    credits: { charged: 0, refunded: 0 },
-  };
-  expect(
-    sameTasks([failed], [{ ...failed, credits: { charged: 0, refunded: 0 } }]),
-  ).toBe(true);
-  expect(
-    sameTasks([failed], [{ ...failed, credits: { charged: 0, refunded: 8 } }]),
-  ).toBe(false);
-  expect(sameTasks([failed], [{ ...failed, credits: undefined }])).toBe(false);
+it("轮询比较原始首屏，保持无变化引用并识别项目、交付、退款与重做变化", () => {
+  const batch = batchPage.items[0];
+  const replica = replicaFixture({
+    id: "replica",
+    title: "复刻",
+    type: "视频复刻",
+    status: "running",
+    submitted: batch.created_at,
+    batchId: batch.id,
+  });
+  const store = taskStore({ batches: [batch], replicas: [replica] });
+  const poll = (nextBatch = batch, nextReplica = replica) =>
+    live.mergeTaskPoll(store, store, {
+      taskFacts: { batches: [nextBatch], replicas: [nextReplica] },
+      pagination: undefined,
+    });
+  expect(poll({ ...batch }, { ...replica })).toBe(store);
+  for (const patch of [
+    { display_name: "重命名" },
+    { status: "FAILED" },
+    { progress: { ...batch.progress, progress_percent: 60 } },
+    { tasks: [generationTask({ result_asset_id: "new-asset" })] },
+    { credits: { charged_credits: 8, refunded_credits: 8 } },
+  ])
+    expect(poll({ ...batch, ...patch })).not.toBe(store);
+  for (const patch of [
+    { projectId: null },
+    { canRegenerate: true },
+    { quantity: 2 },
+    { batchId: "new-batch" },
+    { deliverableCount: 1 },
+  ])
+    expect(poll(batch, { ...replica, ...patch })).not.toBe(store);
 });
+
+it("首屏先展示批次，历史按时间混排，下一轮只前插新任务", () => {
+  const batch = batchPage.items[0];
+  const oral = oralFixture({
+    id: "oral-one",
+    title: "口播",
+    type: "数字人口播",
+    status: "running",
+    submitted: "2027-01-01",
+  });
+  const store = taskStore({ batches: [batch], oral: [oral] });
+  expect(selectTasks(store.taskFacts).map((row) => row.id)).toEqual([
+    batch.id,
+    "oral-one",
+  ]);
+  const history = live.mergeTaskHistory(store, {
+    oral: { items: [], loaded: 1, total: 1 },
+  });
+  expect(selectTasks(history.taskFacts).map((row) => row.id)).toEqual([
+    "oral-one",
+    batch.id,
+  ]);
+  const page = {
+    taskFacts: { batches: [{ ...batch, id: "new" }, batch], oral: [oral] },
+    pagination: undefined,
+  };
+  const merged = live.mergeTaskPoll(history, history, page);
+  const displayed = { ...history, tasks: selectTasks(history.taskFacts) };
+  expect(live.mergeTaskPoll(displayed, history, page)).toEqual(merged);
+  // 等待列表响应时加载了历史页，沿用最新混排顺序。
+  const beforeHistory = { ...store, tasks: selectTasks(store.taskFacts) };
+  expect(live.mergeTaskPoll(beforeHistory, history, page)).toEqual(
+    live.mergeTaskPoll(store, history, page),
+  );
+  expect(selectTasks(merged.taskFacts).map((row) => row.id)).toEqual([
+    "new",
+    "oral-one",
+    batch.id,
+  ]);
+  const next = live.mergeTaskPoll(merged, merged, {
+    ...page,
+    taskFacts: {
+      batches: [{ ...batch, id: "newer" }, ...page.taskFacts.batches],
+    },
+  });
+  expect(selectTasks(next.taskFacts).map((row) => row.id)).toEqual([
+    "newer",
+    "new",
+    "oral-one",
+    batch.id,
+  ]);
+});
+
+it("同批详情覆盖旧交付，主任务单边刷新不回退，新批次列表接管交付", () => {
+  const batch = batchPage.items[0];
+  const replica = replicaFixture({
+    id: "replica",
+    title: "复刻",
+    type: "视频复刻",
+    status: "running",
+    submitted: batch.created_at,
+    batchId: batch.id,
+  });
+  const store = { taskFacts: { replicas: [replica] } } as StudioStore;
+  const detail = generationBatch(
+    [generationTask({ result_asset_id: "detail" })],
+    { id: batch.id },
+  );
+  const updated = live.updateGenerationBatch(store, batch.id, detail);
+  const next = live.mergeTaskPoll(updated, updated, {
+    taskFacts: { replicas: [{ ...replica, status: "DELIVERED" }] },
+    pagination: undefined,
+  });
+  expect(selectTasks(next.taskFacts)[0].resultId).toBe("detail");
+  const listed = live.mergeTaskPoll(next, next, {
+    taskFacts: {
+      batches: [
+        { ...batch, tasks: [generationTask({ result_asset_id: "listed" })] },
+      ],
+      replicas: [replica],
+    },
+    pagination: undefined,
+  });
+  expect(selectTasks(listed.taskFacts)[0].resultId).toBe("listed");
+  expect(listed.taskFacts?.replicas?.[0].delivery).toBeUndefined();
+});
+
+it("同批详情只保存一次，面板刷新和替换后采用新的交付与退款", () => {
+  const batch = batchPage.items[0];
+  const replica = replicaFixture({
+    id: "r",
+    title: "复刻",
+    type: "视频复刻",
+    status: "running",
+    submitted: batch.created_at,
+    batchId: batch.id,
+  });
+  const detail = generationBatch([generationTask({ result_asset_id: "old" })], {
+    id: batch.id,
+  });
+  const store = { taskFacts: { replicas: [replica] } } as StudioStore;
+  const next = live.updateTaskDetail(store, {
+    kind: "generation_batch",
+    row: detail,
+  });
+  expect(next.taskFacts?.details).toHaveLength(1);
+  expect(next.taskFacts?.replicas?.[0].delivery).toBeUndefined();
+  const fresh = {
+    ...batch,
+    replica_pipeline_id: "r",
+    credits: { charged_credits: 4, refunded_credits: 2 },
+    tasks: [generationTask({ result_asset_id: "new" })],
+  };
+  for (const mode of ["refresh", "replace"] as const) {
+    const latest = live.mergeGenerationPage(
+      next,
+      { batches: [fresh], nextCursor: null, total: 1 },
+      mode,
+    );
+    expect(latest.taskFacts?.details).toEqual([]);
+    expect(selectTasks(latest.taskFacts)[0]).toMatchObject({
+      resultId: "new",
+      credits: { refunded: 2 },
+    });
+  }
+});
+
+it("详情来源和首帧留在复刻主行，连续相同轮询复用原引用", () => {
+  const row = replicaFixture({
+    id: "r",
+    title: "复刻",
+    type: "视频复刻",
+    status: "running",
+    submitted: "2026-01-01",
+  });
+  const replicas = [{ ...row, id: "r1" }, row];
+  const store = { taskFacts: { replicas } } as StudioStore;
+  const detail = live.updateTaskDetail(store, {
+    kind: "replica_pipeline",
+    row: {
+      ...row,
+      sourceFrameAssetId: "frame",
+      stageDetail: { sourceAssetId: "source" },
+    },
+  });
+  const page = { taskFacts: { replicas }, pagination: undefined };
+  const merged = live.mergeTaskPoll(detail, detail, page);
+  expect(live.mergeTaskPoll(merged, merged, page)).toBe(merged);
+  expect(selectTasks(merged.taskFacts)[1]).toMatchObject({
+    sourceFrameAssetId: "frame",
+    sourceAssetId: "source",
+  });
+});
+
+it("正在读取的旧复刻详情不能覆盖新名称，精简交付归入已有批次", () => {
+  const batch = batchPage.items[0];
+  const row = replicaFixture({
+    id: "r",
+    title: "旧名",
+    type: "视频复刻",
+    status: "running",
+    submitted: batch.created_at,
+    batchId: batch.id,
+  });
+  const before = taskStore({ batches: [batch], replicas: [row] });
+  const current = {
+    ...before,
+    taskFacts: { ...before.taskFacts, replicas: [{ ...row, title: "新名" }] },
+  };
+  const delivery = {
+    id: batch.id,
+    progress: batch.progress,
+    quantity: 1,
+    tasks: [generationTask({ result_asset_id: "new" })],
+  };
+  const next = live.updateTaskDetail(
+    current,
+    { kind: "replica_pipeline", row: { ...row, delivery } },
+    before.taskFacts,
+  );
+  expect(selectTasks(next.taskFacts)[0]).toMatchObject({
+    title: "新名",
+    resultId: "new",
+  });
+  expect(next.taskFacts?.replicas?.[0].delivery).toBeUndefined();
+  expect(next.taskFacts?.batches?.[0].tasks).toBe(batch.tasks);
+});
+
+it("非首屏详情删除后，迟到的列表和补刷都不能恢复它", () => {
+  const row = generationBatch([generationTask()]);
+  const detail = { kind: "generation_batch" as const, row };
+  const start = live.updateTaskDetail({} as StudioStore, detail);
+  const removed = live.updateGenerationBatch(start, row.id, null);
+  for (const page of [
+    { batches: [{ ...batchPage.items[0], id: row.id }] },
+    {},
+  ]) {
+    const next = live.mergeTaskPoll(
+      start,
+      removed,
+      { taskFacts: page, pagination: undefined },
+      [detail],
+    );
+    expect(selectTasks(next.taskFacts)).toEqual([]);
+  }
+});
+
+it("复刻详情补刷成功后清除失联标志，保留同批交付", () => {
+  const replica = replicaFixture({
+    id: "replica",
+    title: "复刻",
+    type: "视频复刻",
+    status: "running",
+    submitted: "2026-01-01",
+  });
+  const store = {
+    taskFacts: { replicas: [{ ...replica, syncUnavailable: true }] },
+  } as StudioStore;
+  const next = live.updateTaskDetail(store, {
+    kind: "replica_pipeline",
+    row: replica,
+  });
+  expect(selectTasks(next.taskFacts)[0].syncUnavailable).toBeFalsy();
+});
+
+it("复刻翻页换批次时清除旧交付，口播重复沿用先到的记录", () => {
+  const replica = replicaFixture({
+    id: "r",
+    title: "复刻",
+    type: "视频复刻",
+    status: "completed",
+    submitted: "2026-01-01",
+    batchId: "left",
+  });
+  const oral = oralFixture({
+    id: "oral-o",
+    title: "口播",
+    type: "数字人口播",
+    status: "running",
+    submitted: "2026-01-01",
+  });
+  const store = {
+    taskFacts: {
+      replicas: [
+        {
+          ...replica,
+          delivery: generationBatch([generationTask()], { id: "left" }),
+        },
+      ],
+      oral: [oral],
+    },
+  } as unknown as StudioStore;
+  const next = live.mergeTaskHistory(store, {
+    replica: {
+      items: [{ ...replica, batchId: "right", status: "ENQUEUED" }],
+      total: 2,
+      nextCursor: null,
+    },
+  });
+  const history = live.mergeTaskHistory(next, {
+    oral: { items: [{ ...oral, title: "重复" }], total: 2, loaded: 2 },
+  });
+  const tasks = selectTasks(history.taskFacts);
+  const updated = tasks.find((row) => row.id === "r");
+  expect(updated).toMatchObject({ batchId: "right", status: "queued" });
+  expect(updated?.credits).toBeUndefined();
+  expect(updated?.resultId).toBeUndefined();
+  expect(tasks.find((row) => row.id === "oral-o")?.title).toBe("口播");
+});
+
+it("复刻列表失败时跳过复刻补刷，其他类型仍按原规则处理", async () => {
+  api.fetchReplicaPipeline.mockClear();
+  const task: StudioTask = {
+    id: "r",
+    title: "复刻",
+    type: "视频复刻",
+    status: "running",
+    backendKind: "replica_pipeline",
+    submitted: "2026-01-01",
+  };
+  await refreshStaleTasks([task], [], true);
+  expect(api.fetchReplicaPipeline).not.toHaveBeenCalled();
+});
+
+function view(store: StudioStore) {
+  return {
+    ...store,
+    tasks: selectTasks(store.taskFacts),
+    generationBatches: store.taskFacts?.batches,
+  };
+}
+
+async function loadData(...args: Parameters<typeof loadStudioData>) {
+  return view(await loadStudioData(...args));
+}
+
+async function loadDetail(...args: Parameters<typeof loadStudioTaskDetail>) {
+  return live.detailTask(await loadStudioTaskDetail(...args));
+}
+
+async function reloadTaskRows(current: CurrentUser) {
+  return selectTasks((await reloadTasks(current)).taskFacts);
+}
+
+function poll(previous: StudioTask[], incoming: StudioTask[]) {
+  const store = { taskFacts: taskFactsFixture(previous) } as StudioStore;
+  return selectTasks(
+    live.mergeTaskPoll(store, store, {
+      taskFacts: taskFactsFixture(incoming),
+      pagination: {
+        generationTasks: { nextCursor: null, total: 0 },
+        replicaTasks: { nextCursor: null, total: 0 },
+        oralTasks: { loaded: 0, total: 0 },
+      },
+    }).taskFacts,
+  );
+}
+
+function refreshDetails(previous: StudioTask[], details: TaskDetail[]) {
+  const store = { taskFacts: taskFactsFixture(previous) } as StudioStore;
+  const tasks = selectTasks(
+    details.reduce(
+      (current, detail) => live.updateTaskDetail(current, detail),
+      store,
+    ).taskFacts,
+  );
+  return details.map((detail) =>
+    tasks.find((task) => task.backendId === detail.row.id),
+  );
+}
 
 const user: CurrentUser = {
   id: "user-1",
@@ -634,6 +1685,7 @@ const person: SimpleLibraryEntry = {
   status: "PUBLISHED",
   contact_sheet_asset_id: "sheet-1",
   generation_source: "image_provider",
+  model: "gpt-image-2",
   scene_look_count: 0,
   views: [
     { view_type: "FRONT_FACE", asset_id: "face-1" },
@@ -733,7 +1785,7 @@ describe("任务详情按稳定对象类型读取", () => {
     });
 
     await expect(
-      loadStudioTaskDetail("generation_batch", "batch-deep"),
+      loadDetail("generation_batch", "batch-deep"),
     ).resolves.toMatchObject({
       id: "batch-deep",
       backendKind: "generation_batch",
@@ -741,16 +1793,14 @@ describe("任务详情按稳定对象类型读取", () => {
       title: "联调项目名称",
       type: "视频生成",
     });
-    await expect(
-      loadStudioTaskDetail("oral_task", "oral-deep"),
-    ).resolves.toMatchObject({
+    await expect(loadDetail("oral_task", "oral-deep")).resolves.toMatchObject({
       id: "oral-oral-deep",
       backendKind: "oral_task",
       backendId: "oral-deep",
       type: "数字人口播",
     });
     await expect(
-      loadStudioTaskDetail("replica_pipeline", "pipeline-deep"),
+      loadDetail("replica_pipeline", "pipeline-deep"),
     ).resolves.toMatchObject({
       id: "pipeline-deep",
       backendKind: "replica_pipeline",
@@ -1197,6 +2247,33 @@ describe("真实 Studio 只读适配器", () => {
     expect(result.unavailableIds).toEqual(["missing-audio"]);
   });
 
+  it("详情取已替换后的新成片，不取旧片或同批另一条", async () => {
+    api.getGenerationBatch.mockResolvedValue(
+      generationBatch([
+        generationTask({
+          id: "old",
+          result_asset_id: "archived-old",
+          superseded_by_task_id: "new",
+        }),
+        generationTask({
+          id: "direct",
+          result_asset_id: null,
+          direct_result_available: true,
+        }),
+        generationTask({
+          id: "new",
+          result_asset_id: "archived-new",
+        }),
+      ]),
+    );
+    expect(await loadDetail("generation_batch", "batch-1")).toMatchObject({
+      resultId: "archived-new",
+    });
+    expect(await loadTaskPreview(studioTask)).toMatchObject({
+      id: "archived-new",
+    });
+  });
+
   it("详情优先归档资产以保持轮询后的预览和素材引用一致", async () => {
     api.getGenerationBatch.mockResolvedValue(
       generationBatch([
@@ -1491,11 +2568,146 @@ describe("真实 Studio 只读适配器", () => {
     });
   });
 
+  it("首屏批次与复刻同时失败才重试这组，口播单独恢复并保留各自游标", async () => {
+    api.listGenerationBatches
+      .mockRejectedValueOnce(new Error("批次超时"))
+      .mockResolvedValue({
+        ...batchPage,
+        next_cursor: "batch-next",
+        total: 21,
+      });
+    api.listReplicaPipelines
+      .mockRejectedValueOnce(new Error("复刻超时"))
+      .mockRejectedValueOnce(new Error("复刻仍不可用"));
+    api.listOralTasksPage
+      .mockRejectedValueOnce(new Error("口播超时"))
+      .mockResolvedValue({ items: [], total: 23 });
+    const data = await loadData(user, { includeViral: false });
+    expect(data.tasks.map((task) => task.id)).toEqual(["batch-1"]);
+    expect(data.generationBatches).toEqual(batchPage.items);
+    expect(data.errors).toEqual(["读取复刻任务失败：复刻仍不可用"]);
+    expect(data.pagination).toMatchObject({
+      generationTasks: { nextCursor: "batch-next", total: 21 },
+      replicaTasks: { nextCursor: null, total: 0 },
+      oralTasks: { loaded: 0, total: 23 },
+    });
+    expect(api.listGenerationBatches).toHaveBeenCalledTimes(2);
+    expect(api.listReplicaPipelines).toHaveBeenCalledTimes(2);
+    expect(api.listOralTasksPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("迟到轮询保留已改名和隐藏的批次，同时接收其他批次的部分交付和退款", async () => {
+    const first = batchPage.items[0];
+    const other = { ...first, id: "other" };
+    const removed = { ...first, id: "removed" };
+    api.listGenerationBatches.mockResolvedValue({
+      items: [first, removed, other],
+      next_cursor: "next",
+      total: 24,
+    });
+    const start = await loadData(user, { includeViral: false });
+    const renamed = live.updateGenerationBatch(start, first.id, {
+      display_name: "本地改名",
+    });
+    const current = live.updateGenerationBatch(renamed, removed.id, null);
+    const partial = generationBatch([generationTask()], {
+      status: "COMPLETED_WITH_FAILURES",
+      credits: { charged_credits: 6, refunded_credits: 2 },
+    });
+    api.listGenerationBatches.mockResolvedValue({
+      items: [first, removed, { ...other, ...partial, id: other.id }],
+      next_cursor: null,
+    });
+    const fresh = await reloadTasks(user);
+    const merged = view(live.mergeTaskPoll(start, current, fresh));
+    expect(merged.generationBatches?.map((row) => row.id)).toEqual([
+      first.id,
+      other.id,
+    ]);
+    expect(merged.tasks.map((row) => row.id)).toEqual([first.id, other.id]);
+    expect(merged.tasks[0].title).toBe("本地改名");
+    expect(merged.tasks[1]).toMatchObject({
+      status: "partial",
+      deliverableCount: 1,
+      resultId: "result-1",
+      credits: { charged: 6, refunded: 2 },
+    });
+    expect(merged.pagination?.generationTasks).toEqual({
+      nextCursor: "next",
+      total: 24,
+    });
+    expect(api.listGenerationBatches).toHaveBeenCalledTimes(2);
+    expect(api.listReplicaPipelines).toHaveBeenCalledTimes(2);
+    expect(api.listOralTasksPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("复刻换绑后仍可查旧批次，旧批详情回写不能污染新批次", async () => {
+    const pipeline = {
+      id: "pipe-1",
+      projectId: project.id,
+      platform: "douyin",
+      videoId: "video-1",
+      title: "原视频",
+      sourceTitle: "原视频",
+      status: "GENERATING",
+      stage: "generating",
+      createdAt: "2026-09-05T09:30:00+08:00",
+      updatedAt: "2026-09-05T09:31:00+08:00",
+      batchId: "batch-1",
+      progress: { step: 4, total: 5, label: "成片生成中" },
+    };
+    const linked = {
+      ...batchPage.items[0],
+      replica_pipeline_id: pipeline.id,
+      credits: { charged_credits: 6, refunded_credits: 2 },
+      tasks: [generationTask()],
+    };
+    api.listReplicaPipelines.mockResolvedValue({
+      items: [pipeline],
+      nextCursor: null,
+      total: 1,
+    });
+    api.listGenerationBatches.mockResolvedValueOnce({ items: [linked] });
+    const start = await loadData(user, { includeViral: false });
+    expect(start.tasks[0]).toMatchObject({
+      id: pipeline.id,
+      resultId: "result-1",
+      credits: { charged: 6, refunded: 2 },
+    });
+    api.listReplicaPipelines.mockResolvedValue({
+      items: [{ ...pipeline, batchId: "batch-2" }],
+      nextCursor: null,
+      total: 1,
+    });
+    api.listGenerationBatches.mockResolvedValue({ items: [] });
+    const fresh = await reloadTasks(user);
+    const merged = live.mergeTaskPoll(start, start, fresh);
+    const updated = view(
+      live.updateGenerationBatch(
+        merged,
+        linked.id,
+        generationBatch([generationTask({ result_asset_id: "late-result" })]),
+      ),
+    );
+    expect(updated.generationBatches?.[0].tasks[0].result_asset_id).toBe(
+      "late-result",
+    );
+    expect(updated.tasks).toHaveLength(1);
+    expect(updated.tasks[0]).toMatchObject({
+      id: pipeline.id,
+      batchId: "batch-2",
+      status: "running",
+    });
+    expect(updated.tasks[0].credits).toBeUndefined();
+    expect(updated.tasks[0].resultId).toBeUndefined();
+    expect(api.getGenerationBatch).not.toHaveBeenCalled();
+  });
+
   it("启动切片瞬时失败自动重试一次（P0-6）", async () => {
     api.getStudioStats
       .mockRejectedValueOnce(new Error("瞬时超时"))
       .mockResolvedValue(null);
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
     expect(api.getStudioStats).toHaveBeenCalledTimes(2);
     expect(data.errors).toEqual([]);
   });
@@ -1510,7 +2722,7 @@ describe("真实 Studio 只读适配器", () => {
     };
     api.getStudioStats.mockResolvedValue(stats);
 
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
 
     expect(api.getStudioStats).toHaveBeenCalledOnce();
     expect(data.stats).toEqual(stats);
@@ -1520,7 +2732,7 @@ describe("真实 Studio 只读适配器", () => {
   });
 
   it("映射项目、单张五视图合成图和真实批次进度", async () => {
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
 
     expect(api.listGenerationBatches).toHaveBeenCalledWith({
       limit: 20,
@@ -1649,7 +2861,7 @@ describe("真实 Studio 只读适配器", () => {
         offset: 12,
       });
 
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
     expect(data.pagination).toEqual({
       people: { nextCursor: "people-next", total: 9 },
       scenes: {},
@@ -1676,13 +2888,13 @@ describe("真实 Studio 只读适配器", () => {
       offset: 12,
     });
     const lastGeneration = await loadMoreGenerationTasks("batch-next");
-    expect(lastGeneration.items).toHaveLength(1);
+    expect(lastGeneration.batches).toHaveLength(1);
     expect(api.listGenerationBatches).toHaveBeenLastCalledWith({
       limit: 20,
       cursor: "batch-next",
     });
     await expect(loadMoreOralTasks(20)).resolves.toMatchObject({
-      items: [expect.objectContaining({ id: "oral-oral-21" })],
+      items: [expect.objectContaining({ id: "oral-21" })],
       loaded: 21,
       total: 21,
     });
@@ -1727,7 +2939,7 @@ describe("真实 Studio 只读适配器", () => {
       });
     });
 
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
 
     expect(data.videos).toEqual([]);
     expect(data.homepageVideos?.map((video) => video.nativeId)).toEqual([
@@ -1745,7 +2957,7 @@ describe("真实 Studio 只读适配器", () => {
   it("核心工作台数据可不等待慢爆款请求", async () => {
     api.listViralVideos.mockReturnValue(new Promise(() => {}));
 
-    const data = await loadStudioData(user, { includeViral: false });
+    const data = await loadData(user, { includeViral: false });
 
     expect(data.projects).toEqual([project]);
     expect(data.videos).toEqual([]);
@@ -1784,7 +2996,7 @@ describe("真实 Studio 只读适配器", () => {
       },
     ] as OralVoiceRecord[]);
 
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
 
     expect(api.listOralAvatars).toHaveBeenCalledWith("person-1");
     expect(api.listOralVoices).toHaveBeenCalledWith("person-1");
@@ -1871,7 +3083,7 @@ describe("真实 Studio 只读适配器", () => {
       ],
     } satisfies GenerationBatchListPage);
 
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
 
     expect(data.tasks).toEqual([
       expect.objectContaining({
@@ -1888,7 +3100,7 @@ describe("真实 Studio 只读适配器", () => {
     api.listProjects.mockRejectedValue(new Error("project timeout"));
     api.listGenerationBatches.mockRejectedValue(new Error("batch timeout"));
 
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
 
     expect(data.projects).toEqual([]);
     expect(data.people).toHaveLength(1);
@@ -1906,7 +3118,7 @@ describe("真实 Studio 只读适配器", () => {
     );
     api.listGenerationBatches.mockRejectedValue(new Error("tasks unavailable"));
 
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
 
     expect(data).toMatchObject({
       projects: [],
@@ -1938,7 +3150,7 @@ describe("真实 Studio 只读适配器", () => {
       })),
     );
 
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
 
     expect(data.projects).toHaveLength(24);
     expect(data.people).toHaveLength(8);
@@ -1981,7 +3193,7 @@ describe("真实 Studio 只读适配器", () => {
       total: 60,
     });
 
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
 
     expect(data.materials).toHaveLength(60);
     // R2V 参考支持图片/视频/音频混合，启动不再限定 mediaType，一次拉全部类型。
@@ -2116,7 +3328,7 @@ describe("批次类型映射与取消", () => {
       ],
     });
 
-    const data = await loadStudioData(user);
+    const data = await loadData(user);
 
     expect(data.tasks.map((task) => task.type)).toEqual([
       "视频复刻",
@@ -2157,7 +3369,7 @@ describe("批次类型映射与取消", () => {
       },
     ] satisfies OralTaskRecord[]);
 
-    const tasks = await reloadTasks(user);
+    const tasks = await reloadTaskRows(user);
 
     expect(tasks).toEqual(
       expect.arrayContaining([
@@ -2188,7 +3400,7 @@ describe("批次类型映射与取消", () => {
     });
     api.listOralTasks.mockResolvedValue([]);
 
-    const tasks = await reloadTasks(user);
+    const tasks = await reloadTaskRows(user);
 
     expect(
       tasks.find((task) => task.id === "batch-with-credits")?.credits,
@@ -2222,7 +3434,7 @@ describe("批次类型映射与取消", () => {
       },
     ] satisfies OralTaskRecord[]);
 
-    await expect(reloadTasks(user)).resolves.toEqual([
+    await expect(reloadTaskRows(user)).resolves.toEqual([
       expect.objectContaining({
         backendKind: "oral_task",
         backendId: "oral-keep",
@@ -2259,7 +3471,7 @@ describe("批次类型映射与取消", () => {
         },
       ] as OralTaskRecord[]);
 
-      const [task] = await reloadTasks(user);
+      const [task] = await reloadTaskRows(user);
 
       expect(task).toEqual(
         expect.objectContaining({ status, backendStatus, retryAction }),
@@ -2289,7 +3501,7 @@ describe("批次类型映射与取消", () => {
       },
     ] as OralTaskRecord[]);
 
-    const [task] = await reloadTasks(user);
+    const [task] = await reloadTaskRows(user);
 
     expect(task.retryAction).toBe("archive-retry");
   });
@@ -2690,6 +3902,34 @@ describe("studioAssetFromMaterial（素材映射数值时长）", () => {
     expect(asset.duration).toBe("00:12");
   });
 
+  it("恢复草稿按原回执顺序保留签名失败项、任务预览与无地址项", async () => {
+    const draft = createDraft();
+    draft.referenceIds = ["asset:video-1", "task", "unavailable"];
+    api.resolveMaterials.mockResolvedValueOnce({
+      items: [
+        baseMaterial,
+        {
+          ...baseMaterial,
+          id: "asset:task",
+          asset_id: null,
+          generation_task_id: "task",
+        },
+        { ...baseMaterial, id: "asset:empty", asset_id: null },
+      ],
+      unavailable_ids: ["asset:unavailable"],
+    });
+    api.getAssetDownloadUrl.mockRejectedValueOnce(new Error("签名失败"));
+    api.createGenerationTaskPreviewUrl.mockResolvedValueOnce("/preview/task");
+    const restored = await loadDraftMaterials(draft);
+    expect(restored.assets.map(({ id, url }) => [id, url])).toEqual([
+      ["video-1", undefined],
+      ["asset:task", "/preview/task"],
+      ["asset:empty", undefined],
+    ]);
+    expect(restored.unavailableIds).toEqual(["unavailable"]);
+    api.getAssetDownloadUrl.mockClear();
+  });
+
   it("时长缺失时 durationSeconds 为 undefined（未知时长按放行处理）", () => {
     const asset = live.studioAssetFromMaterial({
       ...baseMaterial,
@@ -2865,13 +4105,17 @@ describe("素材按内容哈希去重命中时的复用", () => {
     api.getAssetDownloadUrl.mockResolvedValue({ url: "/signed/reused.mp4" });
   });
 
-  it("uploadVideoMaterial 不发起字节传输，直接返回已登记素材", async () => {
+  it("视频上传不发起字节传输，直接返回已登记素材", async () => {
     const file = new File(["same-bytes"], "reference.mp4", {
       type: "video/mp4",
     });
     const onProgress = vi.fn();
 
-    const asset = await live.uploadVideoMaterial(file, "参考素材", onProgress);
+    const asset = await live.uploadStudioMaterial(
+      file,
+      { group: "参考素材" },
+      onProgress,
+    );
 
     expect(api.uploadMaterial).not.toHaveBeenCalled();
     expect(api.completeMaterialUpload).not.toHaveBeenCalled();
@@ -2889,13 +4133,17 @@ describe("素材按内容哈希去重命中时的复用", () => {
     expect(asset.url).toBe("/signed/reused.mp4");
   });
 
-  it("uploadReferenceAudioMaterial 不发起字节传输，直接返回已登记素材", async () => {
+  it("参考音频上传不发起字节传输，直接返回已登记素材", async () => {
     const file = new File(["same-bytes"], "reference.mp3", {
       type: "audio/mpeg",
     });
     const onProgress = vi.fn();
 
-    const asset = await live.uploadReferenceAudioMaterial(file, 12, onProgress);
+    const asset = await live.uploadStudioMaterial(
+      file,
+      { group: "参考素材", audioPurpose: "reference", durationSeconds: 12 },
+      onProgress,
+    );
 
     expect(api.uploadMaterial).not.toHaveBeenCalled();
     expect(api.completeMaterialUpload).not.toHaveBeenCalled();
@@ -2911,6 +4159,42 @@ describe("素材按内容哈希去重命中时的复用", () => {
     });
     expect(asset.url).toBe("/signed/reused.mp4");
   });
+
+  it.each([
+    ["oral_audio", "完整口播音频"],
+    ["voice_clone", "声音克隆样本"],
+  ] as const)(
+    "上传 %s 保留用途、时长与取消信号，签名失败仍返回素材",
+    async (purpose, group) => {
+      const file = new File(["sample"], "sample.mp3");
+      const signal = new AbortController().signal;
+      const progress = vi.fn();
+      api.getAssetDownloadUrl.mockRejectedValueOnce(new Error("签名失败"));
+      const asset = await live.uploadStudioMaterial(
+        file,
+        { group, audioPurpose: purpose, durationSeconds: 12 },
+        progress,
+        signal,
+      );
+      expect(api.createMaterialUploadIntent).toHaveBeenCalledExactlyOnceWith(
+        file,
+        {
+          title: file.name,
+          audioPurpose: purpose,
+          durationSeconds: 12,
+          group,
+        },
+      );
+      expect(api.putMaterial).toHaveBeenCalledExactlyOnceWith(
+        reusedIntent,
+        file,
+        progress,
+        signal,
+      );
+      expect(asset.id).toBe("reused-video");
+      expect(asset.url).toBeUndefined();
+    },
+  );
 });
 
 describe("爆款视频封面地址", () => {

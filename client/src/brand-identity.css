@@ -31,3 +31,26 @@
   line-height: 1.35;
   color: #c8c8c1;
 }
+
+/* 标志尺寸沿用各入口，客户上传图保留原色和比例。 */
+img.brand-logo.brand-logo {
+  max-height: 68px;
+  object-fit: contain;
+  filter: none;
+  mix-blend-mode: normal;
+}
+img.brand-logo.brand-logo--default {
+  filter: invert(1);
+}
+.brand-identity[title] {
+  max-width: 100%;
+  color: var(--brand-accent, #e9b63d);
+}
+.brand-identity[title] .brand-identity__text {
+  min-width: 0;
+}
+.brand-identity[title] strong {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

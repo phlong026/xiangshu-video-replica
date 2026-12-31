@@ -27,6 +27,108 @@ from test_customer_pricing import (  # noqa: F401
 _COPY_TEXT = "任务接口里必须被门禁住的一段共享文案"
 
 
+@pytest.mark.parametrize(
+    ("service", "foreign_round"), [("rewrite", 1), ("rewrite", 2), ("asr", 2), ("asr_evidence", 2)]
+)
+def test_script_billing_uses_task_owner(gate_client, route_state, service, foreign_round):
+    from decimal import Decimal
+
+    from fastapi import HTTPException
+
+    from app.asr import TranscriptResult
+    from app.billing_evidence import record_evidence
+    from app.db_portable import BusinessConnection
+    from app.script_from_audio import (
+        acquire_script_from_audio_task,
+        complete_script_from_audio_task,
+        mark_script_from_audio_submission_started,
+    )
+    from app.script_rewrite import (
+        ScriptRewriteResult,
+        acquire_script_rewrite_task,
+        complete_script_rewrite_task,
+        mark_script_rewrite_submission_started,
+    )
+    from app.usage_billing import accept_operation
+
+    _, owner = account(gate_client, "scope_owner")
+    _, other = account(gate_client, "scope_other")
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        _seed_task(raw, owner, task_id="audio", project_id="project")
+        raw.execute(
+            "INSERT INTO script_rewrite_tasks "
+            "(id,project_id,created_by_user_id,idempotency_key,request_hash,request_json) "
+            "VALUES ('rewrite','project',%s,'key','hash','{}')",
+            (owner,),
+        )
+        raw.execute(
+            "UPDATE wallets SET available_credits=100 WHERE user_id IN (%s,%s)", (owner, other)
+        )
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES ('asr',true,2,1),('rewrite',true,2,1) "
+            "ON CONFLICT(service) DO UPDATE SET enabled=true,unit_credits=2"
+        )
+        source = "rewrite" if service == "rewrite" else "audio"
+        kind = "rewrite" if source == "rewrite" else "asr"
+        own = accept_operation(conn, user_id=owner, service=kind, source_id=source, units=3)
+        foreign = accept_operation(
+            conn,
+            user_id=other,
+            service=kind,
+            source_id=source,
+            units=9,
+            billing_round=foreign_round,
+        )
+        if service == "asr_evidence":
+            raw.execute("UPDATE script_from_audio_tasks SET result_json='{}' WHERE id='audio'")
+            evidence = dict(actor_id=owner, reference="probe", reason="duration", units=Decimal(2))
+            with pytest.raises(HTTPException) as rejected:
+                record_evidence(conn, operation_id=foreign, **evidence)
+            assert rejected.value.status_code == 409
+            record_evidence(conn, operation_id=own, **evidence)
+        elif service == "rewrite":
+            lease = acquire_script_rewrite_task(conn, worker_id="worker")
+            assert lease is not None
+            if foreign_round == 2:
+                # 跨人重试无法仅凭创建人判定归属。核实当前轮绑定后才可提交。
+                with pytest.raises(RuntimeError, match="Ambiguous rewrite"), raw.transaction():
+                    mark_script_rewrite_submission_started(conn, lease=lease)
+                assert raw.execute("SELECT count(*) FROM billing_attempts").fetchone()[0] == 0
+                raw.execute(
+                    "UPDATE script_rewrite_tasks SET billing_operation_id=%s WHERE id='rewrite'",
+                    (own,),
+                )
+            mark_script_rewrite_submission_started(conn, lease=lease)
+            complete_script_rewrite_task(
+                conn,
+                lease=lease,
+                result=ScriptRewriteResult(rewritten_text="稿", provider="p", model="m"),
+            )
+        else:
+            raw.execute("UPDATE script_from_audio_tasks SET status='PENDING' WHERE id='audio'")
+            audio_lease = acquire_script_from_audio_task(conn, worker_id="worker")
+            assert audio_lease is not None
+            mark_script_from_audio_submission_started(conn, lease=audio_lease)
+            complete_script_from_audio_task(
+                conn, lease=audio_lease, result=TranscriptResult("稿", None, "zh")
+            )
+        rows = raw.execute(
+            "SELECT id,state,charged_credits FROM billing_operations WHERE source_id=%s",
+            (source,),
+        ).fetchall()
+        assert len(rows) == 2
+        assert {row[0]: (row[1], row[2]) for row in rows} == {
+            own: ("SUCCEEDED", {"asr": 6, "rewrite": 2, "asr_evidence": 4}[service]),
+            foreign: ("PENDING", 0),
+        }
+        if service != "asr_evidence":
+            assert [row[0] for row in raw.execute("SELECT operation_id FROM billing_attempts")] == [
+                own
+            ]
+
+
 @pytest.fixture()
 def gate_client(client):
     """任务路由与爆款列表路由都不在精简 app 的默认路由表里，显式挂上."""
@@ -245,3 +347,254 @@ def test_legacy_task_http_entitlement_and_project_isolation(gate_client, route_s
         assert denied.status_code == 404, denied.text
         assert denied.json()["detail"]["code"] == "PROJECT_NOT_FOUND"
         assert _COPY_TEXT not in denied.text
+
+
+@pytest.mark.parametrize(
+    "retry_role",
+    [
+        "customer",
+        "admin",
+        "reconcile",
+        "reopen",
+        "bound_reopen",
+        "legacy_admin",
+        "legacy_reconcile",
+        "legacy_reopen",
+        "legacy_ambiguous",
+        "chain_admin",
+        "chain_reconcile",
+        "chain_reopen",
+        "chain_handoff",
+        "chain_duplicate",
+        "chain_gap",
+        "chain_customer",
+        "chain_demoted",
+        "race_admin",
+        "race_same",
+        "race_conflict",
+    ],
+)
+def test_rewrite_retry_binds_current_operation(gate_client, route_state, monkeypatch, retry_role):
+    from app import script_rewrite as rewrite
+    from app.auth import CurrentUser
+    from app.db_portable import BusinessConnection
+    from app.usage_billing import accept_operation, finish_operation
+
+    monkeypatch.setattr(rewrite, "load_script_text_route", lambda *a, **kw: (None, ("", "", "")))
+    _, owner_id = account(gate_client, "retry_owner")
+    owner = CurrentUser(id=owner_id, username="retry_owner", display_name="Owner", role="customer")
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        raw.execute(
+            "INSERT INTO users(id,username,display_name,role) "
+            "VALUES ('admin','admin','Admin','admin')"
+        )
+        raw.execute("INSERT INTO wallets(user_id,available_credits) VALUES ('admin',100)")
+        raw.execute("UPDATE wallets SET available_credits=100 WHERE user_id=%s", (owner_id,))
+        raw.execute(
+            "INSERT INTO projects(id,owner_user_id,name) VALUES('project',%s,'项目')", (owner_id,)
+        )
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES ('rewrite',true,2,1) ON CONFLICT(service) DO UPDATE SET "
+            "enabled=true,unit_credits=2"
+        )
+        retry_actor = (
+            owner
+            if retry_role == "customer"
+            else CurrentUser(id="admin", username="admin", display_name="Admin", role="admin")
+        )
+        args = dict(project_id="project", source_text="同一篇口播文案", idempotency_key="retry-key")
+        if retry_role.startswith("race_"):
+            from fastapi import HTTPException
+
+            raw.commit()
+            execute = BusinessConnection.execute
+            winner_actor = retry_actor if retry_role == "race_same" else owner
+
+            def insert_winner(connection, sql, params=()):
+                # 让第二条连接在首个请求查完空项目、执行 INSERT 之前提交。
+                if connection is conn and "INSERT INTO script_rewrite_tasks" in sql:
+                    with psycopg.connect(route_state, options="-c lock_timeout=3000") as winner:
+                        rewrite.enqueue_script_rewrite_task(
+                            BusinessConnection.postgres(winner), actor=winner_actor, **args
+                        )
+                return execute(connection, sql, params)
+
+            monkeypatch.setattr(BusinessConnection, "execute", insert_winner)
+            if retry_role == "race_conflict":
+                with pytest.raises(HTTPException) as rejected:
+                    rewrite.enqueue_script_rewrite_task(
+                        conn, actor=retry_actor, **{**args, "source_text": "另一篇文案"}
+                    )
+                assert rejected.value.status_code == 409
+            else:
+                row = rewrite.enqueue_script_rewrite_task(conn, actor=retry_actor, **args)
+                assert row["created_by_user_id"] == winner_actor.id
+            bills = raw.execute("SELECT user_id,state FROM billing_operations")
+            assert [tuple(bill) for bill in bills] == [(winner_actor.id, "PENDING")]
+            return
+        initial = rewrite.enqueue_script_rewrite_task(conn, actor=owner, **args)
+        lease = rewrite.acquire_script_rewrite_task(conn, worker_id="first")
+        assert lease is not None
+        rewrite.mark_script_rewrite_submission_started(conn, lease=lease)
+        rewrite.fail_script_rewrite_task(
+            conn, lease=lease, cause=RuntimeError("retry"), submission_started=True
+        )
+        chain = retry_role.startswith("chain_")
+        legacy = chain or retry_role.startswith("legacy_")
+        retry_role = retry_role.removeprefix("legacy_").removeprefix("chain_")
+        if legacy:
+            # 旧版仅重置任务并按全源最大轮+1受理，升级时没有账单外键。
+            retry = raw.execute(
+                "UPDATE script_rewrite_tasks SET status='PENDING',retryable=0,"
+                "provider_started_at=NULL,completed_at=NULL,error_code=NULL,"
+                "error_message_redacted=NULL WHERE id=%s AND status='FAILED' AND retryable=1 "
+                "RETURNING *",
+                (initial["id"],),
+            ).fetchone()
+            assert retry["billing_operation_id"] is None
+            operation = accept_operation(
+                conn,
+                user_id="admin",
+                service="rewrite",
+                source_id=initial["id"],
+                units=1,
+                billing_round=2,
+            )
+            if chain:
+                finish_operation(conn, operation_id=operation, units=0, succeeded=False)
+                raw.execute(
+                    "UPDATE script_rewrite_tasks SET attempt=2 WHERE id=%s", (initial["id"],)
+                )
+                if retry_role in {"handoff", "demoted"}:
+                    raw.execute(
+                        "INSERT INTO users(id,username,display_name,role) "
+                        "VALUES ('next','next','Next','admin')"
+                    )
+                    raw.execute(
+                        "INSERT INTO wallets(user_id,available_credits) VALUES ('next',100)"
+                    )
+                    retry_actor = CurrentUser(
+                        id="next", username="next", display_name="Next", role="admin"
+                    )
+                if retry_role == "duplicate":
+                    duplicate = accept_operation(
+                        conn,
+                        user_id=owner_id,
+                        service="rewrite",
+                        source_id=initial["id"],
+                        units=1,
+                        billing_round=2,
+                    )
+                    finish_operation(conn, operation_id=duplicate, units=0, succeeded=False)
+                accept_operation(
+                    conn,
+                    user_id=retry_actor.id,
+                    service="rewrite",
+                    source_id=initial["id"],
+                    units=1,
+                    billing_round=4 if retry_role == "gap" else 3,
+                )
+                if retry_role in {"customer", "demoted"}:
+                    raw.execute("UPDATE users SET role='customer' WHERE id='admin'")
+            raw.commit()
+        else:
+            retry = rewrite.enqueue_script_rewrite_task(conn, actor=retry_actor, **args)
+        assert retry["id"] == initial["id"] and retry["request_hash"] == initial["request_hash"]
+        if retry_role in {"ambiguous", "bound_reopen"}:
+            accept_operation(
+                conn,
+                user_id="admin",
+                service="rewrite",
+                source_id=initial["id"],
+                units=1,
+                billing_round=3,
+            )
+        invalid_chain = chain and retry_role in {"duplicate", "gap", "customer", "demoted"}
+        if invalid_chain or retry_role in {"reconcile", "reopen", "bound_reopen", "ambiguous"}:
+            from app.uncertain_auto_reopen import reopen_uncertain_script_rewrite_tasks
+            from app.usage_billing import reconcile_operations
+
+            raw.execute(
+                "UPDATE script_rewrite_tasks SET status='SUBMISSION_UNCERTAIN',"
+                "completed_at=now()-interval '2 hours'"
+            )
+            if invalid_chain or retry_role == "ambiguous":
+                assert reconcile_operations(conn) == 0
+                assert (
+                    reopen_uncertain_script_rewrite_tasks(
+                        conn, threshold_minutes=10, max_reopens=2
+                    )["deferred"]
+                    == 1
+                )
+                bills = raw.execute(
+                    "SELECT billing_round,state FROM billing_operations ORDER BY billing_round"
+                )
+                if invalid_chain:
+                    assert [tuple(bill) for bill in bills if bill["state"] == "PENDING"] == [
+                        (4 if retry_role == "gap" else 3, "PENDING")
+                    ]
+                    return
+                assert [tuple(bill) for bill in bills] == [
+                    (1, "FAILED"),
+                    (2, "PENDING"),
+                    (3, "PENDING"),
+                ]
+                return
+            if retry_role == "reconcile":
+                assert reconcile_operations(conn) == 1
+                assert reconcile_operations(conn) == 0
+                assert raw.execute(
+                    "SELECT count(*) FROM billing_operations WHERE state='FAILED'"
+                ).fetchone()[0] == (3 if chain else 2)
+                assert (
+                    raw.execute(
+                        "SELECT count(*) FROM wallets WHERE reserved_credits<>0"
+                    ).fetchone()[0]
+                    == 0
+                )
+                return
+            assert (
+                reopen_uncertain_script_rewrite_tasks(conn, threshold_minutes=10, max_reopens=2)[
+                    "reopened"
+                ]
+                == 1
+            )
+        lease = rewrite.acquire_script_rewrite_task(conn, worker_id="retry")
+        assert lease is not None
+        rewrite.mark_script_rewrite_submission_started(conn, lease=lease)
+        rewrite.complete_script_rewrite_task(
+            conn,
+            lease=lease,
+            result=rewrite.ScriptRewriteResult(
+                rewritten_text="新文案", provider="test", model="test"
+            ),
+        )
+        assert lease.created_by_user_id == owner_id
+        operations = [
+            tuple(r)
+            for r in raw.execute(
+                "SELECT user_id,billing_round,state,charged_credits FROM billing_operations "
+                "ORDER BY billing_round"
+            )
+        ]
+        expected = [(owner.id, 1, "FAILED", 0)]
+        if chain:
+            expected.append(("admin", 2, "FAILED", 0))
+        if retry_role in {"reopen", "bound_reopen"}:
+            expected.append((retry_actor.id, len(expected) + 1, "FAILED", 0))
+            if retry_role == "bound_reopen":
+                expected.append((retry_actor.id, 3, "PENDING", 0))
+            retry_actor = owner
+        expected.append((retry_actor.id, len(expected) + 1, "SUCCEEDED", 2))
+        assert operations == expected
+        assert (
+            raw.execute(
+                "SELECT count(*) FROM billing_attempts a JOIN billing_operations o "
+                "ON o.id=a.operation_id "
+                "WHERE o.state='SUCCEEDED' AND o.user_id=%s",
+                (retry_actor.id,),
+            ).fetchone()[0]
+            == 1
+        )

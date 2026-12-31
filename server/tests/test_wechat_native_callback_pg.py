@@ -43,6 +43,7 @@ acceptance evidence. The ZPay byte-identical regression stays in ``test_payments
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -1585,3 +1586,31 @@ def test_sweep_long_tail_flag_runs_the_tail_segment(wechat_db: str) -> None:
     )
     assert tail_outcome.tail_zpay.queried == 1
     assert _status(wechat_db, "tailflag_z") == "CLOSED", "未付应答原样保留"
+
+
+def test_closed_zpay_long_tail_silences_gateway_order_not_found(
+    wechat_db: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """网关明确回"订单编号不存在"的历史 CLOSED 单：仍不结算，但不再刷 WARNING."""
+    _seed_order(
+        wechat_db,
+        order_id="tail_missing",
+        merchant_order_no="tail_missing_no",
+        wechat=False,
+        created_at=_LAPSED_CREATED_AT,
+        status="CLOSED",
+    )
+    _mark_closed(wechat_db, "tail_missing", closed_at_sql="now() - interval '8 days'")
+
+    def missing_order(order_no: str) -> ZPayOrderQueryResult:
+        del order_no
+        raise OrderQueryError("ZPay rejected the order query", reason_code="order_not_found")
+
+    with caplog.at_level(logging.WARNING), pg_transaction() as raw:
+        outcome = reconcile_closed_zpay_long_tail(
+            BusinessConnection.postgres(raw), query_order=missing_order, limit=20
+        )
+    assert outcome.queried == 0 and outcome.settled == 0
+    assert outcome.skipped == 1 and outcome.not_found == 1
+    assert "stays CLOSED" not in caplog.text
+    assert _status(wechat_db, "tail_missing") == "CLOSED"

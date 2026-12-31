@@ -7,6 +7,7 @@
 每次被领取执行一个 handler：
 - ``StageResult(kind="advanced")``：已按转换表迁移到下一状态（含子任务引用回填）；
 - ``StageResult(kind="waiting")``：子任务未完成/需下轮再观察（调用方 set_next_poll）；
+- ``StageResult(kind="review")``：成片收据或提交结果待核对，保留在途资格；
 - ``StageResult(kind="failed")``：失败出口（调用方 settle_failure，DRAINING 由
   ``_failure_exit_status`` 裁决）。
 """
@@ -14,11 +15,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
+
+from fastapi import HTTPException
 
 from app import replica_pipeline as rp
 from app.analysis import enqueue_analysis_task, insert_version
@@ -28,25 +32,48 @@ from app.character_reference_matching import (
     current_character_reference_selection_for_generation,
 )
 from app.db_portable import BusinessConnection, BusinessRow, IntegrityConstraintError
-from app.first_frames import SOURCE_OPENING_RECONSTRUCTION_MODE, confirm_first_frame
+from app.first_frames import (
+    SOURCE_OPENING_RECONSTRUCTION_MODE,
+    confirm_first_frame,
+    current_first_frame_candidates,
+)
 from app.generation import (
     PromptCompileRequest,
     ScriptRequest,
     compile_prompt_version,
+    confirmed_first_frame_sources,
     create_script_version,
     shot_timeline_duration,
 )
-from app.h3_prompts import opening_frame_requires_alignment
+from app.h3_prompts import OPENING_FRAME_TOLERANCE_SECONDS, opening_frame_requires_alignment
 from app.image_tasks import enqueue_first_frame_task
 from app.project_character_selection import choose_project_character_version
 from app.replica_pipeline_authorization import has_total_authorization, load_total_authorization
-from app.source_frames import confirm_source_frame, enqueue_source_frame_task, latest_version
+from app.source_frames import (
+    REPLICA_OPENING_FALLBACK_TIMESTAMPS,
+    REPLICA_OPENING_TIMESTAMPS,
+    confirm_source_frame,
+    enqueue_source_frame_task,
+    latest_version,
+)
 from app.storyboard_consistency import storyboard_consistency_issues
 from app.viral_import import ViralImportError, ViralImportRequest, enqueue_viral_import_task
 from app.viral_store import apply_customer_resolution, get_viral_video
 
-# 首帧候选数量：与前端 GenerateFirstFramesRequest 默认一致（1–3 上界）。
+logger = logging.getLogger(__name__)
+
+# 首帧付费预算：与前端 GenerateFirstFramesRequest 默认一致（1–3 上界），也是总价
+# 授权里首帧报价的张数。全自动链路按这个预算逐张生成，按实际张数结算。
 FIRST_FRAME_QUANTITY = 3
+# 付费预算内全部未通过质检后，平台承担再生成一轮的上限（不向客户预占）。
+FIRST_FRAME_FREE_REGENERATION_QUANTITY = 3
+# 首帧任务停在「提交结果待核对」时的观察上限：留给管理员核对回执，核对通过后
+# 任务自行续跑、流水线照常推进；超时就不再让一条停住的任务拖住整条复刻。
+FIRST_FRAME_UNCERTAIN_GRACE_SECONDS = 2 * 3600
+# 授权链路等客户确认分镜的上限：老流程等多久都不算机器超时，会长期占着在途
+# 名额；授权链路同样等客户在原项目改好分镜自动继续，但超过这个窗口就按原
+# 错误码转手动。
+STORYBOARD_REVIEW_WAIT_SECONDS = 2 * 3600
 # 首帧模型：与前端默认一致（first_frame_routes.GenerateFirstFramesRequest）。
 _FIRST_FRAME_MODEL = "gpt-image-2"
 _GENERIC_OPENING_SUBJECTS = frozenset(
@@ -66,6 +93,36 @@ _GENERIC_OPENING_SUBJECTS = frozenset(
 )
 
 
+_OPENING_POSITIONS = (
+    ("左侧", "左边", "最左", "画面偏左"),
+    ("右侧", "右边", "最右", "画面偏右"),
+    ("正中", "中间", "中央", "居中"),
+    ("前排", "前景"),
+    ("后排",),
+)
+_OPENING_OUTFIT = re.compile(
+    r"穿着?[深浅]?([黑白红黄蓝橙紫灰粉绿棕褐青])色?"
+    r"(?:衬衫|上衣|外套|西装|夹克|短袖|长袖|衣|裙|裤|背心|马甲|T恤)"
+)
+# 「身穿/戴着/手持…的」这类修饰语：其中的「和 / 与 / 以及」连接的是衣着、配饰
+# 或道具（「身穿黄色反光背心与黑色短袖的男子」），不是并列的两个人。
+_OPENING_ATTRIBUTE_MODIFIER = re.compile(
+    r"(?:身穿|身着|穿着|披着|背着|提着|抱着|手持|手拿|拿着|撑着|围着|系着|穿|戴)([^的，,；;。]*)的"
+)
+
+
+def _joiner_joins_people(subject: str, joiner: str) -> bool:
+    """并列词是否把人并列在一起：只要有一处不在衣着/配饰修饰语内部，就按多人并列处理。"""
+    spans = [match.span(1) for match in _OPENING_ATTRIBUTE_MODIFIER.finditer(subject)]
+    start = subject.find(joiner)
+    while start != -1:
+        end = start + len(joiner)
+        if not any(begin <= start and end <= finish for begin, finish in spans):
+            return True
+        start = subject.find(joiner, end)
+    return False
+
+
 def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
     subject = shot.get("subject")
     count = shot.get("person_count")
@@ -74,25 +131,26 @@ def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
     subject = subject.strip()
     if not subject or subject in _GENERIC_OPENING_SUBJECTS:
         return False
-    if re.search(r"[两二三四五六七八九十2-9]([个位名]?(人|男|女)|口)", subject):
+    if re.search(r"(?:[两二三四五六七八九十几2-9]|[1-9][0-9]{1,2})\s*[个位名口人男女]", subject):
         return False
     if count == 1:
         return True
 
     facts = shot.get("facts")
+    other_labels: list[str] = []
     if isinstance(facts, dict):
         people = facts.get("subjects")
         if not isinstance(people, list):
             return False
-        # 主体 ID 能区分同名记录，但视觉检查收到的是标签，标签也必须可区分。
-        matches = [
+        # 内部 ID 在图像中不可见；主角标签必须在画面可见人物里唯一。
+        visible = [
             person
             for person in people
             if isinstance(person, dict)
             and person.get("kind") == "PERSON"
             and person.get("visibility") != "OFFSCREEN"
-            and person.get("label") == subject
         ]
+        matches = [person for person in visible if person.get("label") == subject]
         if not (
             len(matches) == 1
             and bool(facts.get("primary_subject_id"))
@@ -100,33 +158,74 @@ def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
             and matches[0].get("visibility") in {"VISIBLE", "PARTIAL"}
         ):
             return False
+        other_labels = [
+            str(person.get("label") or "") for person in visible if person is not matches[0]
+        ]
 
-    # 内部主体 ID 不在图像中，给生图与质检的同一段描述还必须能在画面中定位。
-    if any(joiner in subject for joiner in ("以及", "、", "和", "与")):
+    structured = isinstance(facts, dict)
+    # 顿号常用来并列同一个人的穿着（「西装套装、系领巾」），结构化事实已确认是
+    # 单个主体时不算多人并列；没有事实背书时它是这条路径上唯一的并列守卫。
+    if not structured and "、" in subject:
         return False
-    return any(
-        cue in subject
-        for cue in (
-            "左侧",
-            "右侧",
-            "左边",
-            "右边",
-            "最左",
-            "最右",
-            "正中",
-            "中间",
-            "中央",
-            "前排",
-            "后排",
-            "前景",
-            "身穿",
-            "身着",
-            "穿着",
-            "戴着",
-            "手持",
-            "手拿",
+    # 「和 / 与 / 以及」连接衣着、配饰或道具时不是多人并列（2026-12-23 生产：
+    # 「画面前景身穿黄色反光背心与黑色短袖的男子」被误杀）；只有并列了两个人
+    # （「穿红色外套的男子和同事」）才判为不具体。
+    if any(
+        joiner in subject and _joiner_joins_people(subject, joiner)
+        for joiner in ("以及", "和", "与")
+    ):
+        return False
+    if any(word in subject for word in ("一群", "一对", "们")):
+        return False
+    shared_position = False
+    for position in _OPENING_POSITIONS:
+        if any(cue in subject for cue in position):
+            if not any(cue in label for label in other_labels for cue in position):
+                return True
+            shared_position = True
+    # “穿白衬衫”与“身穿白衬衫”含义相同。只有衣着可以定位时，排除同色或同款。
+    # 同色同款只认「穿 + 颜色紧接款式」这一种形态：中间夹字（「黄色反光背心」）、
+    # 换了动词（「戴白色安全帽」）或省略「穿」字（「白衣男子」）都认不出，这类
+    # 同色描述不会被否决。边界由 _OPENING_OUTFIT 决定，用对称用例钉住。
+    outfit = _OPENING_OUTFIT.search(subject)
+    if outfit and structured:
+        color = outfit.group(1)
+        return (
+            len(other_labels) == count - 1
+            and all(other_labels)
+            and not any(
+                color in label or "同色" in label or "同款" in label for label in other_labels
+            )
         )
-    )
+    # 词表里的视觉线索仍然算数：与他人共用位置词，不能把它一票否决。
+    if any(cue in subject for cue in ("身穿", "身着", "穿着", "戴着", "手持", "手拿")):
+        return True
+    if shared_position:
+        # 与他人共用同一个位置词，描述里又没有任何可核对的区分点。区分点不在词表
+        # 里时（「中间偏左的主持人」对「中间的游客」）也会落在这里，属保守拒绝。
+        return False
+    # 结构化事实已确认主角标签唯一、可见且就是本人，描述不必再命中固定词表：
+    # 2026-12 生产 15 条多人开场全部败在词表（「戴白色安全帽」「骑车男子」「左前方」）。
+    # 没有结构化事实就没有背书，只认上面的词表线索。
+    return structured
+
+
+def _opening_frame_rank(candidate: dict[str, Any]) -> tuple[float, float]:
+    """在已对齐的源帧中优先选看得清的人，分数相同时取较早一帧。"""
+    assessment = candidate.get("semantic_assessment")
+    score = 0.0
+    if isinstance(assessment, dict):
+        # 通用源帧分数对多人恒为零，这里按原始逐项评价比较；人数门槛由上方的选帧过滤保证。
+        for key in (
+            "face_clarity_score",
+            "unobstructed_score",
+            "person_visibility_score",
+            "pose_suitability_score",
+        ):
+            value = assessment.get(key)
+            if isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value <= 1:
+                score += value
+    return (score, -float(candidate["timestamp_seconds"]))
 
 
 def auto_confirm_authorized_pipeline(conn: BusinessConnection, **kwargs: Any) -> dict[str, object]:
@@ -138,10 +237,11 @@ def auto_confirm_authorized_pipeline(conn: BusinessConnection, **kwargs: Any) ->
 
 @dataclass(frozen=True)
 class StageResult:
-    kind: str  # "advanced" | "waiting" | "failed"
+    kind: str  # "advanced" | "waiting" | "balance" | "review" | "failed"
     failure_code: str = ""
     failure_message: str = ""
     retryable: bool = False
+    required_credits: int = 0
 
 
 ADVANCED = StageResult(kind="advanced")
@@ -239,9 +339,13 @@ def _version_payload(conn: BusinessConnection, version_id: str) -> dict[str, obj
 
 
 def _shot_output_duration(conn: BusinessConnection, detail: dict[str, object]) -> int:
-    """和编译器使用同一分镜时间轴，避免目录估算时长覆盖实际媒体时长。"""
-    from fastapi import HTTPException
+    """和编译器使用同一分镜时间轴，避免目录估算时长覆盖实际媒体时长。
 
+    总价授权链路以授权时长为唯一口径：分镜时长向上取整后不超过授权秒数
+    （授权按目录元数据取整、分镜按实测取整，边界秒可能差 1 秒）时按授权
+    时长编译与生成——价格与授权一致，分镜原始时长在授权秒数内不会触发
+    时间轴冲突；分镜比授权更长才说明素材与授权时不一致，按授权不符失败。
+    """
     version_id = detail.get("shotCardVersionId")
     payload = _version_payload(conn, version_id) if isinstance(version_id, str) else None
     if payload is None:
@@ -252,7 +356,21 @@ def _shot_output_duration(conn: BusinessConnection, detail: dict[str, object]) -
         raise rp.ReplicaPipelineError(
             422, "SHOT_CARD_TIMELINE_INVALID", "缺少有效分镜时长。"
         ) from exc
-    return rp.require_output_duration(duration_seconds * 1000)
+    storyboard_seconds = rp.require_output_duration(duration_seconds * 1000)
+    if not has_total_authorization(detail):
+        return storyboard_seconds
+    raw = detail.get("totalAuthorization")
+    authorized = raw.get("durationSeconds") if isinstance(raw, dict) else None
+    if type(authorized) is not int or authorized <= 0:
+        # 授权记录损坏交给 load_total_authorization 报 INVALID/MISMATCH。
+        return storyboard_seconds
+    if storyboard_seconds <= authorized:
+        return authorized
+    raise rp.ReplicaPipelineError(
+        409,
+        "REPLICA_AUTHORIZATION_MISMATCH",
+        "素材实际时长与授权时长不一致，请重新发起复刻。",
+    )
 
 
 def _sub_task_status(
@@ -264,6 +382,26 @@ def _sub_task_status(
     return str(row["status"]), cast(BusinessRow, row)
 
 
+def _draining_over_limit(
+    conn: BusinessConnection, lease: rp.ReplicaPipelineLease, detail: dict[str, object]
+) -> bool:
+    """排空是否超过上限。没有起点的旧任务先补记起点，从这一轮开始计时。"""
+    since = detail.get("drainingSince")
+    if not isinstance(since, str) or not since:
+        detail["drainingSince"] = datetime.now(UTC).isoformat()
+        _save_stage_detail(conn, lease.id, detail)
+        return False
+    try:
+        started = datetime.fromisoformat(since)
+    except ValueError:
+        detail["drainingSince"] = datetime.now(UTC).isoformat()
+        _save_stage_detail(conn, lease.id, detail)
+        return False
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - started).total_seconds() > rp.DRAINING_MAX_SECONDS
+
+
 def run_pipeline_stage(conn: BusinessConnection, lease: rp.ReplicaPipelineLease) -> StageResult:
     """按当前状态分派阶段执行（调用方负责 set_next_poll / settle_failure）."""
     row = _load_row(conn, lease)
@@ -271,6 +409,21 @@ def run_pipeline_stage(conn: BusinessConnection, lease: rp.ReplicaPipelineLease)
     if status == rp.STATUS_DRAINING:
         # 只观察已经创建的子任务；未收口时不能重复失败迁移或再入队。
         if rp._failure_exit_status(conn, lease.id) == rp.STATUS_DRAINING:
+            detail = _stage_detail(row)
+            if _draining_over_limit(conn, lease, detail):
+                logger.warning(
+                    "replica pipeline draining exceeded limit, settling anyway: %s",
+                    lease.id,
+                )
+                rp.settle_failure(
+                    conn,
+                    lease,
+                    code=str(detail.get("failureCode") or "REPLICA_PIPELINE_FAILED"),
+                    message=str(detail.get("failureMessage") or "任务失败。"),
+                    retryable=bool(detail.get("retryable", False)),
+                    force=True,
+                )
+                return ADVANCED
             return WAITING
         detail = _stage_detail(row)
         rp.settle_failure(
@@ -296,10 +449,8 @@ def run_pipeline_stage(conn: BusinessConnection, lease: rp.ReplicaPipelineLease)
     # 生成域与观察态（M5）。
     from app import replica_pipeline_generation as generation
 
-    if status == rp.STATUS_GENERATING:
+    if status in {rp.STATUS_GENERATING, rp.STATUS_NEEDS_REVIEW}:
         return generation.observe_generation(conn, lease, row)
-    if status == rp.STATUS_NEEDS_REVIEW:
-        return generation.observe_needs_review(conn, lease, row)
     if status == rp.STATUS_NEEDS_REVIEW_SETTLED:
         return generation.observe_settled_recovery(conn, lease, row)
     return _failed("STAGE_UNSUPPORTED", f"状态 {status} 无执行器。")
@@ -311,16 +462,10 @@ def run_pipeline_stage(conn: BusinessConnection, lease: rp.ReplicaPipelineLease)
 def _stage_enqueue_import(
     conn: BusinessConnection, lease: rp.ReplicaPipelineLease, row: BusinessRow
 ) -> StageResult:
-    """ENQUEUED → 入队 purpose=replica 导入（挂既有 project）→ IMPORTING."""
+    """首次入队和恢复引用都使用当前重试轮次的操作键。"""
     if lease.platform == "upload":
         # 上传受理已验证原项目和素材，保留相同状态机但跳过平台下载。
-        rp.advance_status(
-            conn,
-            lease,
-            decision=rp.AdvanceDecision(
-                kind="completed", next_status=rp.STATUS_IMPORTING, next_stage=rp.STAGE_IMPORT
-            ),
-        )
+        rp.advance_status(conn, lease, rp.STATUS_IMPORTING)
         return ADVANCED
     actor = _pipeline_actor(conn, lease.owner_user_id)
     key = rp.stage_operation_key(lease.id, rp.STAGE_IMPORT, lease.stage_retry_no)
@@ -346,17 +491,13 @@ def _stage_enqueue_import(
         if existing is None:
             raise
         task = existing
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_IMPORTING,
-            next_stage=rp.STAGE_IMPORT,
-            sub_task_id=str(task["id"]),
-            sub_task_column="import_task_id",
-        ),
-    )
+    if row["status"] == rp.STATUS_IMPORTING:
+        conn.execute(
+            "UPDATE replica_pipeline_tasks SET import_task_id = %s WHERE id = %s",
+            (str(task["id"]), lease.id),
+        )
+        return WAITING
+    rp.advance_status(conn, lease, rp.STATUS_IMPORTING, sub_task_id=str(task["id"]))
     return ADVANCED
 
 
@@ -370,7 +511,7 @@ def _stage_poll_import(
     if not import_task_id:
         # 引用未回填（崩溃窗口/重试清引用后）：同状态重新入队，不迁移
         # （IMPORTING→IMPORTING 是非法自迁移，评审 A-r1#8）。
-        return _enqueue_import_again(conn, lease)
+        return _stage_enqueue_import(conn, lease, row)
     observed = _sub_task_status(conn, "viral_import_tasks", str(import_task_id))
     if observed is None:
         return _failed("IMPORT_TASK_MISSING", "导入任务不存在，请重试。")
@@ -397,8 +538,6 @@ def _enqueue_source_analysis(
     *,
     advance: bool = True,
 ) -> StageResult:
-    from fastapi import HTTPException
-
     if lease.platform == "upload" and asset_id != lease.video_id:
         return _failed("REPLICA_SOURCE_INVALID", "上传来源与受理记录不一致。")
     detail = _stage_detail(row)
@@ -460,7 +599,7 @@ def _enqueue_source_analysis(
                     quantity=1,
                     user_id=lease.owner_user_id,
                 )
-            analysis_task, _created = enqueue_analysis_task(
+            analysis_task, created = enqueue_analysis_task(
                 conn,
                 project_id=lease.project_id,
                 asset_id=asset_id,
@@ -471,6 +610,17 @@ def _enqueue_source_analysis(
                     None if authorization is None else authorization["analysisSnapshot"]
                 ),
             )
+            # 拆解域按项目和素材复用在途任务。不能把手动拆解挂到编排上，
+            # 否则停机挂起、取消和费用汇总都会错误地作用到别的请求。
+            if not created and (
+                analysis_task["request_id"] != analyze_key
+                or analysis_task["created_by_user_id"] != lease.owner_user_id
+            ):
+                raise rp.ReplicaPipelineError(
+                    409,
+                    "ANALYSIS_CONTEXT_CONFLICT",
+                    "该素材已有其他拆解任务，请等待原任务完成后再发起复刻。",
+                )
         except rp.ReplicaPipelineError as exc:
             conn.execute("ROLLBACK TO SAVEPOINT replica_analysis_enqueue")
             conn.execute("RELEASE SAVEPOINT replica_analysis_enqueue")
@@ -481,6 +631,15 @@ def _enqueue_source_analysis(
             code = "ANALYSIS_PRECHECK_FAILED"
             if isinstance(exc.detail, dict) and isinstance(exc.detail.get("code"), str):
                 code = exc.detail["code"]
+            if code == "INSUFFICIENT_CREDITS":
+                if has_total_authorization(detail) and exc.status_code == 402:
+                    return StageResult(
+                        kind="balance",
+                        required_credits=exc.detail.get("requiredCredits", 1)
+                        if isinstance(exc.detail, dict)
+                        else 1,
+                    )
+                return _failed(code, "可用积分不足，拆解未开始。请核对账户余额。")
             return _failed(code, "素材或生成档位当前不可用，请检查后重试。")
         conn.execute("RELEASE SAVEPOINT replica_analysis_enqueue")
     _save_stage_detail(conn, lease.id, detail)
@@ -490,21 +649,27 @@ def _enqueue_source_analysis(
             (str(analysis_task["id"]), lease.id),
         )
         return WAITING
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_ANALYZING,
-            next_stage=rp.STAGE_ANALYZE,
-            sub_task_id=str(analysis_task["id"]),
-            sub_task_column="analysis_task_id",
-        ),
-    )
+    rp.advance_status(conn, lease, rp.STATUS_ANALYZING, sub_task_id=str(analysis_task["id"]))
     return ADVANCED
 
 
 # ---------------------------------------------------------------- ANALYZING
+
+
+def _storyboard_review_started(review: object) -> datetime | None:
+    """读分镜复核等待的起算点（仅授权链路写）；读不出来按首次等待重新起算。"""
+    if not isinstance(review, dict):
+        return None
+    since = review.get("storyboardReviewSince")
+    if not isinstance(since, str) or not since:
+        return None
+    try:
+        started = datetime.fromisoformat(since)
+    except ValueError:
+        return None
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    return started
 
 
 def _stage_poll_analysis(
@@ -562,23 +727,33 @@ def _stage_poll_analysis(
     review = detail.get("storyboardReview")
     now = datetime.now(UTC)
     if issues:
+        review_started: datetime | None = None
         if has_total_authorization(detail):
-            return _failed(
-                "STORYBOARD_REVIEW_REQUIRED",
-                "分镜一致性校验未通过，已停止自动执行，请转手动复核。",
-                retryable=False,
-            )
+            # 授权链路也等客户在原项目改好分镜自动继续（复用老流程的入口与唤醒），
+            # 但有期限：超时后仍按 STORYBOARD_REVIEW_REQUIRED 转手动，不无限占名额。
+            review_started = _storyboard_review_started(review)
+            if review_started is None:
+                review_started = now
+            if (now - review_started).total_seconds() > STORYBOARD_REVIEW_WAIT_SECONDS:
+                return _failed(
+                    "STORYBOARD_REVIEW_REQUIRED",
+                    "分镜一致性校验未通过，等待人工复核超时，请转手动复核。",
+                    retryable=False,
+                )
         started = (
             review.get("startedElapsedSeconds")
             if isinstance(review, dict)
             else rp.effective_elapsed_seconds(row, now=now)
         )
-        detail["storyboardReview"] = {
+        next_review: dict[str, object] = {
             "issues": issues,
             "analysisVersionId": str(analysis_version_id),
             "shotCardVersionId": str(shot_card["id"]),
             "startedElapsedSeconds": started,
         }
+        if review_started is not None:
+            next_review["storyboardReviewSince"] = review_started.isoformat()
+        detail["storyboardReview"] = next_review
         _save_stage_detail(conn, lease.id, detail)
         return WAITING
     if isinstance(review, dict):
@@ -590,15 +765,7 @@ def _stage_poll_analysis(
         ) + max(0.0, elapsed - started)
         detail.pop("storyboardReview", None)
     _save_stage_detail(conn, lease.id, detail)
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_SCRIPT_VERSIONING,
-            next_stage=rp.STAGE_SCRIPT,
-        ),
-    )
+    rp.advance_status(conn, lease, rp.STATUS_SCRIPT_VERSIONING)
     return ADVANCED
 
 
@@ -638,22 +805,22 @@ def _stage_bridge_script(
         text=text,
         shot_card_version_id=shot_card_version_id,
     )
-    script_version = create_script_version(
-        conn, project_id=lease.project_id, actor=actor, request=request
-    )
+    try:
+        script_version = create_script_version(
+            conn, project_id=lease.project_id, actor=actor, request=request
+        )
+    except HTTPException as exc:
+        # 人工修改分镜后，反复用旧版本保存只会等到执行超时。保留原项目供复核。
+        if exc.status_code not in {400, 403, 404, 409, 422}:
+            raise
+        code = exc.detail.get("code") if isinstance(exc.detail, dict) else None
+        return _failed(
+            code if isinstance(code, str) and code else "SCRIPT_SAVE_FAILED",
+            "文案保存失败，请在原项目核对最新分镜和文案。",
+        )
     detail["scriptSource"] = request.source
     _save_stage_detail(conn, lease.id, detail)
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_FIRST_FRAMING,
-            next_stage=rp.STAGE_FIRST_FRAME,
-            sub_task_id=str(script_version["id"]),
-            sub_task_column="script_version_id",
-        ),
-    )
+    rp.advance_status(conn, lease, rp.STATUS_FIRST_FRAMING, sub_task_id=str(script_version["id"]))
     return ADVANCED
 
 
@@ -671,11 +838,21 @@ def _stage_first_framing(
     detail = _stage_detail(row)
     first_frame = cast(dict[str, object], detail.setdefault("firstFrame", {}))
     substage = str(first_frame.get("substage") or "source_frames")
-    if substage == "source_frames":
-        return _first_frame_source_frames(conn, lease, row, detail, first_frame)
-    if substage == "candidates":
-        return _first_frame_candidates(conn, lease, row, detail, first_frame)
-    return _failed("FIRST_FRAME_SUBSTAGE_INVALID", "首帧子步骤异常。")
+    try:
+        if substage == "source_frames":
+            return _first_frame_source_frames(conn, lease, row, detail, first_frame)
+        if substage == "candidates":
+            return _first_frame_candidates(conn, lease, row, detail, first_frame)
+        return _failed("FIRST_FRAME_SUBSTAGE_INVALID", "首帧子步骤异常。")
+    except HTTPException as exc:
+        # 原项目重新抽帧或更换素材后，旧候选不再有效。不能持旧版本反复确认。
+        if exc.status_code not in {400, 403, 404, 409, 422}:
+            raise
+        code = exc.detail.get("code") if isinstance(exc.detail, dict) else None
+        return _failed(
+            code if isinstance(code, str) and code else "FIRST_FRAME_INPUT_INVALID",
+            "开场画面或首帧候选已不可用，请在原项目核对素材和选图。",
+        )
 
 
 def _first_frame_source_frames(
@@ -685,7 +862,7 @@ def _first_frame_source_frames(
     detail: dict[str, object],
     first_frame: dict[str, object],
 ) -> StageResult:
-    """只在已确认的第一段分镜内选取可衔接的开场帧。"""
+    """只在已确认的第一段分镜内选取可衔接的开场帧；开场 0.25 秒内没有可用画面时往后补抽一次。"""
 
     actor = _pipeline_actor(conn, lease.owner_user_id)
     source_asset_id = detail.get("sourceAssetId")
@@ -701,13 +878,19 @@ def _first_frame_source_frames(
             actor=actor,
             project_id=lease.project_id,
             asset_id=source_asset_id,
-            timestamps_seconds=None,
+            timestamps_seconds=REPLICA_OPENING_TIMESTAMPS,
             idempotency_key=key,
         )
         first_frame["sourceFrameTaskId"] = str(task["id"])
         _save_stage_detail(conn, lease.id, detail)
         return WAITING
-    observed = _sub_task_status(conn, "source_frame_tasks", task_id)
+    # 补抽过一次之后以补抽任务为准：它产出新的候选版本，确认选帧只认最新那一版。
+    fallback_task_id = first_frame.get("sourceFrameFallbackTaskId")
+    observed = _sub_task_status(
+        conn,
+        "source_frame_tasks",
+        fallback_task_id if isinstance(fallback_task_id, str) else task_id,
+    )
     if observed is None:
         return _failed("SOURCE_FRAME_TASK_MISSING", "源帧任务不存在。")
     status, task = observed
@@ -745,6 +928,16 @@ def _first_frame_source_frames(
             "FIRST_FRAME_OPENING_UNVERIFIED",
             "请在原项目的第一镜头中标明要替换的人物，例如位置或穿着，再继续准备首帧。",
         )
+    semantic_status = payload.get("semantic_quality_status", "VERIFIED")
+    if not source_only and semantic_status != "VERIFIED":
+        # 逐帧检查没做成（视觉模型没返回结果，UNAVAILABLE）是瞬时故障：按阶段重试
+        # 重新抽帧并重新检查，最多 MAX_STAGE_RETRIES 次；检查器没配置
+        # （NOT_REQUESTED）是配置问题，重试也不会变好，直接转手动。
+        return _failed(
+            "FIRST_FRAME_ALIGNMENT_REQUIRED",
+            "开场画面未完成逐帧检查，请在原项目核对人数和清晰度。",
+            retryable=semantic_status == "UNAVAILABLE",
+        )
     start, end = opening.get("start_time"), opening.get("end_time")
     candidates = payload.get("candidates")
     valid = []
@@ -768,16 +961,63 @@ def _first_frame_source_frames(
             assessment = candidate.get("semantic_assessment")
             if not isinstance(assessment, dict) and not source_only:
                 continue
+            # 分镜人数是整段镜头的统计，开场这一帧常有人还没入镜或已经离场（2026-12
+            # 生产的对齐失败样本里，开场帧人数比分镜少、比分镜多的都有）。要换人的视频
+            # 只要求画面清晰且确实有人，生成首帧时再按选中这一帧的实测人数核对。
+            # 全片确认无人的视频沿用原开场、不付费换人，不在此列：画面里检出人说明
+            # 分镜漏了人，仍按分镜人数拦下供核对。
             if isinstance(assessment, dict) and (
-                assessment.get("person_count") != count or assessment.get("motion_blur_detected")
+                type(assessment.get("person_count")) is not int
+                or assessment.get("motion_blur_detected") is not False
+                or (
+                    assessment["person_count"] != count
+                    if source_only
+                    else assessment["person_count"] < 1
+                )
             ):
                 continue
             valid.append(candidate)
+    if not valid and not source_only and not isinstance(fallback_task_id, str):
+        # 开场 0.25 秒内没有清晰且有人的画面（有时是开头镜头晃动、人物稍晚入镜）：
+        # 往后到 0.9 秒补抽一次再判。第一镜头在补抽的最早一帧（0.3 秒）之前就
+        # 结束时没有可补抽的区间，不白抽一次、白检一次。
+        # 补抽这一轮仍按清晰度优先而不是取最早：能过首帧质检比少零点几秒的偏移
+        # 更要紧，不过质检的代价是白付一次出图。
+        if (
+            isinstance(end, int | float)
+            and not isinstance(end, bool)
+            and end > REPLICA_OPENING_FALLBACK_TIMESTAMPS[0]
+        ):
+            task = enqueue_source_frame_task(
+                conn,
+                actor=actor,
+                project_id=lease.project_id,
+                asset_id=source_asset_id,
+                timestamps_seconds=REPLICA_OPENING_FALLBACK_TIMESTAMPS,
+                # 与首次抽取分开记键：崩溃后重放找回同一次补抽，阶段级重试换新键重抽。
+                idempotency_key=rp.stage_operation_key(
+                    lease.id, f"{rp.STAGE_FIRST_FRAME}:source:fallback", lease.stage_retry_no
+                ),
+            )
+            first_frame["sourceFrameFallbackTaskId"] = str(task["id"])
+            _save_stage_detail(conn, lease.id, detail)
+            return WAITING
     if not valid:
+        if source_only:
+            return _failed(
+                "FIRST_FRAME_ALIGNMENT_REQUIRED",
+                "没有与第一镜头一致的开场帧，请在原项目重选源画面。",
+            )
         return _failed(
-            "FIRST_FRAME_ALIGNMENT_REQUIRED", "没有与第一镜头一致的开场帧，请在原项目重选源画面。"
+            "FIRST_FRAME_ALIGNMENT_REQUIRED",
+            f"开场 {OPENING_FRAME_TOLERANCE_SECONDS:g} 秒内没有画面清晰且有人的源画面，"
+            "请在原项目重选。",
         )
-    selected = min(valid, key=lambda candidate: candidate["timestamp_seconds"])
+    selected = (
+        min(valid, key=lambda candidate: candidate["timestamp_seconds"])
+        if source_only
+        else max(valid, key=_opening_frame_rank)
+    )
     opening_asset_id = str(selected["asset_id"])
     selection = confirm_source_frame(
         conn,
@@ -791,7 +1031,10 @@ def _first_frame_source_frames(
     first_frame["openingShot"] = {
         key: opening[key] for key in ("scene", "subject", "action") if key in opening
     }
-    first_frame["expectedPersonCount"] = count
+    selected_assessment = selected.get("semantic_assessment")
+    first_frame["expectedPersonCount"] = (
+        selected_assessment["person_count"] if isinstance(selected_assessment, dict) else count
+    )
     if source_only:
         candidates_version = insert_version(
             conn,
@@ -829,13 +1072,7 @@ def _first_frame_source_frames(
             }
         )
         _save_stage_detail(conn, lease.id, detail)
-        rp.advance_status(
-            conn,
-            lease,
-            decision=rp.AdvanceDecision(
-                kind="completed", next_status=rp.STATUS_COMPOSING, next_stage=rp.STAGE_COMPOSE
-            ),
-        )
+        rp.advance_status(conn, lease, rp.STATUS_COMPOSING)
         return ADVANCED
     first_frame["substage"] = "candidates"
     _save_stage_detail(conn, lease.id, detail)
@@ -857,93 +1094,27 @@ def _first_frame_candidates(
         return _failed("FIRST_FRAME_NO_SELECTION", "缺少源帧选定。")
     task_id = first_frame.get("candidateTaskId")
     if not isinstance(task_id, str) or not task_id:
-        from fastapi import HTTPException
-
-        try:
-            shot_version = detail.get("shotCardVersionId")
-            if not isinstance(shot_version, str):
-                return _failed("FIRST_FRAME_OPENING_UNVERIFIED", "缺少已确认分镜，请在原项目继续。")
-            # 拆解会用实际媒体时长校正目录估算；新付费首帧前复查，
-            # 已有在途候选只观察，不因价目变化重复提交或丢弃产物。
-            duration_seconds = _shot_output_duration(conn, detail)
-            authorization = load_total_authorization(
-                conn,
-                detail=detail,
-                pipeline_id=lease.id,
-                actor_user_id=lease.owner_user_id,
-                expected_duration_seconds=duration_seconds,
-            )
-            if authorization is None and duration_seconds > 15:
-                from app.generation import generation_price_quote
-
-                generation_price_quote(
-                    conn,
-                    resolution="768P",
-                    duration_seconds=duration_seconds,
-                    quantity=1,
-                    user_id=lease.owner_user_id,
-                )
-            if "sourceFrameTimeSeconds" not in first_frame:
-                return _failed(
-                    "FIRST_FRAME_ALIGNMENT_REQUIRED", "原开场帧未通过对齐检查，请在原项目继续。"
-                )
-            character_version_id, reference_selection_id = _resolve_character_binding(
-                conn, lease, selection_id, actor=actor
-            )
-            key = rp.stage_operation_key(
-                lease.id, f"{rp.STAGE_FIRST_FRAME}:candidates", lease.stage_retry_no
-            )
-            task = enqueue_first_frame_task(
-                conn,
-                actor=actor,
-                project_id=lease.project_id,
-                model=_FIRST_FRAME_MODEL,
-                prompt=None,
-                quantity=FIRST_FRAME_QUANTITY,
-                character_version_id=character_version_id,
-                character_reference_selection_id=reference_selection_id,
-                idempotency_key=key,
-                shot_card_version_id=shot_version,
-                pricing_snapshot=(
-                    None if authorization is None else authorization["firstFrameSnapshot"]
-                ),
-                pipeline_id=lease.id if authorization is not None else None,
-            )
-        except rp.ReplicaPipelineError as exc:
-            # 确定性业务失败转失败出口（不重试、转手动），而不是让异常穿透
-            # driver（评审 A-r2#7：穿透就不会 settle_failure，「转手动」不落库）。
-            return _failed(exc.code, exc.message, retryable=False)
-        except HTTPException as exc:
-            # 档位不可用或参考选择过期等域异常不能穿透 driver，
-            # 否则失败状态不落库。
-            detail_code = exc.detail
-            code = "REPLICA_PIPELINE_CHARACTER_STALE"
-            message = "生成前置检查未通过，请转手动处理。"
-            if isinstance(detail_code, dict) and isinstance(detail_code.get("code"), str):
-                code = detail_code["code"]
-            if code == "LONG_DURATION_TIER_DISABLED":
-                message = "当前未开放 16–30 秒生成，请转手动处理。"
-            return _failed(code, message, retryable=False)
-        first_frame["candidateTaskId"] = str(task["id"])
-        first_frame["characterVersionId"] = character_version_id
-        first_frame["characterReferenceSelectionId"] = reference_selection_id
-        _save_stage_detail(conn, lease.id, detail)
-        # 引用回填（评审 A-r1#9）：失败出口（_failure_exit_status）靠该列
-        # 判断未收口候选任务——只存 stage_detail 会让期限失败直接落 FAILED。
-        conn.execute(
-            "UPDATE replica_pipeline_tasks SET first_frame_task_id = %s WHERE id = %s",
-            (str(task["id"]), lease.id),
-        )
-        return WAITING
+        return _enqueue_first_frame_candidate(conn, lease, detail, first_frame, actor=actor)
     observed = _sub_task_status(conn, "first_frame_tasks", task_id)
     if observed is None:
         return _failed("FIRST_FRAME_TASK_MISSING", "首帧任务不存在。")
     status, task = observed
-    if status == "SUBMISSION_UNCERTAIN" and has_total_authorization(detail):
+    authorized = has_total_authorization(detail)
+    if status == "SUBMISSION_UNCERTAIN" and authorized:
         # 只观察原任务；核对已有回执后仍沿用这一次总价授权，不新建候选。
-        return WAITING
+        return _observe_uncertain_first_frame(
+            conn, lease, detail, first_frame, task_id=str(task_id)
+        )
     if status in {"PENDING", "RUNNING"}:
         return WAITING
+    if authorized and first_frame.get("reviewRequired") is True:
+        # 首帧曾因输入变化失效：旧候选不能再被自动选中，只认客户用当前输入
+        # 做出的有效确认。
+        return _request_authorized_first_frame_choice(conn, lease, detail, first_frame)
+    if authorized:
+        return _decide_authorized_first_frame(
+            conn, lease, detail, first_frame, status=status, task=task, actor=actor
+        )
     if status != "SUCCEEDED":
         return _failed(
             str(task["error_code"] or "FIRST_FRAME_FAILED"),
@@ -956,65 +1127,13 @@ def _first_frame_candidates(
     payload = _version_payload(conn, str(candidates_version_id))
     if payload is None:
         return _failed("FIRST_FRAME_NO_RESULT", "首帧候选版本不存在。")
-    candidates = payload.get("candidates")
-    chosen_asset_id: str | None = None
-    quality_available = False
-    authorized = has_total_authorization(detail)
-    raw_expected_person_count = first_frame.get("expectedPersonCount")
-    expected_person_count = (
-        raw_expected_person_count if type(raw_expected_person_count) is int else None
+    expected_person_count = _expected_first_frame_person_count(conn, detail, first_frame)
+    chosen_asset_id, quality_available = _choose_first_frame_candidate(
+        payload.get("candidates"), expected_person_count, require_multi_person_evidence=False
     )
-    if expected_person_count is None:
-        shot_version = detail.get("shotCardVersionId")
-        shot_payload = (
-            _version_payload(conn, shot_version) if isinstance(shot_version, str) else None
-        )
-        shots = shot_payload.get("shots") if shot_payload else None
-        opening = (
-            shots[0] if isinstance(shots, list) and shots and isinstance(shots[0], dict) else {}
-        )
-        raw_expected_person_count = opening.get("person_count")
-        expected_person_count = (
-            raw_expected_person_count if type(raw_expected_person_count) is int else None
-        )
-    if authorized and (expected_person_count is None or expected_person_count < 1):
-        return _failed(
-            "FIRST_FRAME_QUALITY_UNAVAILABLE",
-            "缺少第一镜头的已确认人数，已安全停止自动推进。",
-        )
-    if isinstance(candidates, list):
-        ordered = [value for value in candidates if isinstance(value, dict)]
-        for value in ordered:
-            quality = value.get("quality")
-            if quality is not None:
-                quality_available = True
-                passed = (isinstance(quality, dict) and quality.get("passed") is True) or (
-                    quality is True
-                )
-                if (
-                    passed
-                    and authorized
-                    and expected_person_count is not None
-                    and expected_person_count > 1
-                ):
-                    inspection = quality.get("inspection") if isinstance(quality, dict) else None
-                    passed = (
-                        isinstance(inspection, dict)
-                        and inspection.get("person_count") == expected_person_count
-                        and inspection.get("other_people_preserved") is True
-                    )
-                if passed and isinstance(value.get("asset_id"), str):
-                    chosen_asset_id = cast(str, value["asset_id"])
-                    break
     first_frame["qualityAvailable"] = quality_available
     if quality_available and chosen_asset_id is None:
         return _failed("FIRST_FRAME_QUALITY_REJECTED", "首帧候选未通过质检，请在原项目查看。")
-    if not quality_available and authorized:
-        return _failed(
-            "FIRST_FRAME_QUALITY_UNAVAILABLE",
-            "首帧候选缺少可核验的质检证据，已安全停止自动推进。",
-        )
-    selection: BusinessRow | None
     if chosen_asset_id is not None:
         selection = confirm_first_frame(
             conn,
@@ -1024,51 +1143,601 @@ def _first_frame_candidates(
             first_frame_candidates_version_id=str(candidates_version_id),
             review_mode="AUTO_PIPELINE",
         )
-    else:
-        asset_ids = (
-            [
-                candidate["asset_id"]
-                for candidate in candidates
-                if isinstance(candidate, dict) and isinstance(candidate.get("asset_id"), str)
-            ]
-            if isinstance(candidates, list)
-            else []
+        return _advance_with_first_frame_selection(
+            conn, lease, detail, first_frame, selection=selection, asset_id=chosen_asset_id
         )
-        if not asset_ids:
-            return _failed("FIRST_FRAME_NO_RESULT", "首帧候选为空，请在原项目查看。")
-        user_selection = latest_version(conn, lease.project_id, "first_frame_selection")
-        selected = (
-            json.loads(str(user_selection["payload_json"])) if user_selection is not None else {}
-        )
-        if (
-            user_selection is None
-            or not isinstance(selected, dict)
-            or selected.get("review_mode") != "HUMAN_CONFIRMATION"
-            or selected.get("first_frame_candidates_version_id") != str(candidates_version_id)
-            or selected.get("first_frame_asset_id") not in asset_ids
-        ):
-            review = {"candidatesVersionId": str(candidates_version_id), "assetIds": asset_ids}
-            if first_frame.get("review") != review:
-                first_frame["review"] = review
-                first_frame.setdefault("sourceFrameAssetId", payload.get("source_frame_asset_id"))
-                _save_stage_detail(conn, lease.id, detail)
-            return WAITING
-        selection = user_selection
-        chosen_asset_id = str(selected["first_frame_asset_id"])
-    first_frame.pop("review", None)
-    first_frame["firstFrameSelectionVersionId"] = str(selection["id"])
-    first_frame["firstFrameAssetId"] = chosen_asset_id
-    _save_stage_detail(conn, lease.id, detail)
-    rp.advance_status(
+    return _request_human_first_frame(
         conn,
         lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_COMPOSING,
-            next_stage=rp.STAGE_COMPOSE,
-        ),
+        detail,
+        first_frame,
+        candidates_version_id=str(candidates_version_id),
+        payload=payload,
     )
+
+
+def _observe_uncertain_first_frame(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    first_frame: dict[str, object],
+    *,
+    task_id: str,
+) -> StageResult:
+    """首帧任务停在待核对：限期观察，超时后转人工选图或明确失败。
+
+    待核对的任务只能由管理员核对收口，流水线等不到它就会一直空转，还占着
+    客户的在途名额（2026-12 生产上两条复刻任务各空转了一到三天）。
+    """
+    since = first_frame.get("uncertainSince")
+    started: datetime | None = None
+    # 观察窗口只对同一条任务计时：任务号换了（重试后入队了新的一张）重新起算。
+    if isinstance(since, str) and since and first_frame.get("uncertainTaskId") == task_id:
+        try:
+            started = datetime.fromisoformat(since)
+        except ValueError:
+            started = None
+    if started is None:
+        first_frame["uncertainSince"] = datetime.now(UTC).isoformat()
+        first_frame["uncertainTaskId"] = task_id
+        _save_stage_detail(conn, lease.id, detail)
+        return WAITING
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    if (datetime.now(UTC) - started).total_seconds() < FIRST_FRAME_UNCERTAIN_GRACE_SECONDS:
+        return WAITING
+    first_frame.pop("uncertainSince", None)
+    first_frame.pop("uncertainTaskId", None)
+    _save_stage_detail(conn, lease.id, detail)
+    # 等待期满：之前已有候选就让客户从现有候选里选，一张都没有只能明确失败。
+    if isinstance(first_frame.get("candidatesVersionId"), str):
+        return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
+    return _failed(
+        "FIRST_FRAME_SUBMISSION_UNCERTAIN",
+        "首帧生成中断且结果待核对，已停止自动推进。可以重新发起；"
+        "中断的这一张由平台核对后按实际结果结算。",
+        retryable=False,
+    )
+
+
+def _enqueue_first_frame_candidate(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    first_frame: dict[str, object],
+    *,
+    actor: CurrentUser,
+) -> StageResult:
+    """入队下一张首帧候选。
+
+    总价授权链路逐张入队（首张通过即停）；付费预算内全部未通过后，平台承担
+    再生成一轮（不向客户预占）。存量二次确认链路沿用一次三张。
+    """
+    shot_version = detail.get("shotCardVersionId")
+    if not isinstance(shot_version, str):
+        return _failed("FIRST_FRAME_OPENING_UNVERIFIED", "缺少已确认分镜，请在原项目继续。")
+    # 首帧域先插任务再预占。准入被拒时须撤销子任务，避免父任务记录失败后仍有
+    # 生图工作出队；逐张入队的每一张都走这条保护。
+    conn.execute("SAVEPOINT replica_first_frame_enqueue")
+    try:
+        # 拆解会用实际媒体时长校正目录估算；新付费首帧前复查，
+        # 已有在途候选只观察，不因价目变化重复提交或丢弃产物。
+        duration_seconds = _shot_output_duration(conn, detail)
+        authorization = load_total_authorization(
+            conn,
+            detail=detail,
+            pipeline_id=lease.id,
+            actor_user_id=lease.owner_user_id,
+            expected_duration_seconds=duration_seconds,
+        )
+        if authorization is None and duration_seconds > 15:
+            from app.generation import generation_price_quote
+
+            generation_price_quote(
+                conn,
+                resolution="768P",
+                duration_seconds=duration_seconds,
+                quantity=1,
+                user_id=lease.owner_user_id,
+            )
+        if "sourceFrameTimeSeconds" not in first_frame:
+            raise rp.ReplicaPipelineError(
+                409,
+                "FIRST_FRAME_ALIGNMENT_REQUIRED",
+                "原开场帧未通过对齐检查，请在原项目继续。",
+            )
+        character_version_id, reference_selection_id = _resolve_character_binding(
+            conn, lease, str(first_frame["sourceFrameSelectionVersionId"]), actor=actor
+        )
+        paid = _candidate_task_counter(first_frame, "paidCandidateTasks")
+        free = _candidate_task_counter(first_frame, "freeCandidateTasks")
+        authorized = authorization is not None
+        compensated = authorized and paid >= FIRST_FRAME_QUANTITY
+        # 操作键带尝试序号：逐张入队每张一个键，崩溃后重放找回同一张、不重复付费。
+        attempt = f"{rp.STAGE_FIRST_FRAME}:candidates"
+        if authorized:
+            attempt += f":{paid + free}"
+        task = enqueue_first_frame_task(
+            conn,
+            actor=actor,
+            project_id=lease.project_id,
+            model=_FIRST_FRAME_MODEL,
+            prompt=None,
+            quantity=1 if authorized else FIRST_FRAME_QUANTITY,
+            character_version_id=character_version_id,
+            character_reference_selection_id=reference_selection_id,
+            idempotency_key=rp.stage_operation_key(lease.id, attempt, lease.stage_retry_no),
+            shot_card_version_id=shot_version,
+            pricing_snapshot=(
+                None if authorization is None else authorization["firstFrameSnapshot"]
+            ),
+            pipeline_id=lease.id if authorized else None,
+            compensated=compensated,
+        )
+    except rp.ReplicaPipelineError as exc:
+        conn.execute("ROLLBACK TO SAVEPOINT replica_first_frame_enqueue")
+        conn.execute("RELEASE SAVEPOINT replica_first_frame_enqueue")
+        # 确定性业务失败转失败出口（不重试、转手动），而不是让异常穿透
+        # driver（评审 A-r2#7：穿透就不会 settle_failure，「转手动」不落库）。
+        return _failed(exc.code, exc.message, retryable=False)
+    except HTTPException as exc:
+        conn.execute("ROLLBACK TO SAVEPOINT replica_first_frame_enqueue")
+        conn.execute("RELEASE SAVEPOINT replica_first_frame_enqueue")
+        # 档位不可用或参考选择过期等域异常不能穿透 driver，
+        # 否则失败状态不落库。
+        detail_code = exc.detail
+        code = "REPLICA_PIPELINE_CHARACTER_STALE"
+        message = "生成前置检查未通过，请转手动处理。"
+        if isinstance(detail_code, dict) and isinstance(detail_code.get("code"), str):
+            code = detail_code["code"]
+        if code == "INSUFFICIENT_CREDITS":
+            if has_total_authorization(detail) and exc.status_code == 402:
+                return StageResult(
+                    kind="balance",
+                    required_credits=exc.detail.get("requiredCredits", 1)
+                    if isinstance(exc.detail, dict)
+                    else 1,
+                )
+            message = "可用积分不足，首帧未生成。请核对账户余额和已结算的拆解费用。"
+        elif code == "LONG_DURATION_TIER_DISABLED":
+            message = "当前未开放 16–30 秒生成，请转手动处理。"
+        return _failed(code, message, retryable=False)
+    conn.execute("RELEASE SAVEPOINT replica_first_frame_enqueue")
+    previous_task_id = first_frame.get("candidateTaskId")
+    if authorized and isinstance(previous_task_id, str) and previous_task_id != str(task["id"]):
+        # 被替换的上一张计入 history：确认卡的费用汇总按全部尝试的 source 聚合。
+        history = detail.get("history")
+        if not isinstance(history, list):
+            history = []
+            detail["history"] = history
+        history.append(previous_task_id)
+    first_frame["candidateTaskId"] = str(task["id"])
+    first_frame["characterVersionId"] = character_version_id
+    first_frame["characterReferenceSelectionId"] = reference_selection_id
+    if authorized:
+        first_frame["candidateTaskCompensated"] = compensated
+        first_frame["paidCandidateTasks"] = paid + (0 if compensated else 1)
+        first_frame["freeCandidateTasks"] = free + (1 if compensated else 0)
+    _save_stage_detail(conn, lease.id, detail)
+    # 引用回填（评审 A-r1#9）：失败出口（_failure_exit_status）靠该列
+    # 判断未收口候选任务——只存 stage_detail 会让期限失败直接落 FAILED。
+    conn.execute(
+        "UPDATE replica_pipeline_tasks SET first_frame_task_id = %s WHERE id = %s",
+        (str(task["id"]), lease.id),
+    )
+    return WAITING
+
+
+def _decide_authorized_first_frame(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    first_frame: dict[str, object],
+    *,
+    status: str,
+    task: BusinessRow,
+    actor: CurrentUser,
+) -> StageResult:
+    """总价授权链路的首帧裁决。
+
+    候选池里首张通过质检者直接确认；可重试的单张失败在付费预算内换下一张
+    （失败任务已释放该张预占，不会重复收费）；预算内全部未通过后由平台承担
+    再生成一轮；仍不过转人工从候选池选图——「候选未通过质检」不再直接判成
+    整条复刻失败（2026-12-04 生产上两位客户即因此全败且被照常扣费）。
+    """
+    paid = _candidate_task_counter(first_frame, "paidCandidateTasks")
+    free = _candidate_task_counter(first_frame, "freeCandidateTasks")
+    if status != "SUCCEEDED":
+        if first_frame.get("candidateTaskCompensated") is True:
+            # 平台承担的这一张没出图：不再追加投入，带着已有候选转人工。
+            return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
+        if bool(task["retryable"]) and paid < FIRST_FRAME_QUANTITY:
+            return _enqueue_first_frame_candidate(conn, lease, detail, first_frame, actor=actor)
+        return _failed(
+            str(task["error_code"] or "FIRST_FRAME_FAILED"),
+            str(task["error_message_redacted"] or "首帧生成失败。"),
+            retryable=False,
+        )
+    candidates_version_id = task["result_version_id"]
+    if not candidates_version_id:
+        return _failed("FIRST_FRAME_NO_RESULT", "首帧候选缺失。")
+    payload = _version_payload(conn, str(candidates_version_id))
+    if payload is None:
+        return _failed("FIRST_FRAME_NO_RESULT", "首帧候选版本不存在。")
+    expected_person_count = _expected_first_frame_person_count(conn, detail, first_frame)
+    if expected_person_count is None or expected_person_count < 1:
+        return _failed(
+            "FIRST_FRAME_QUALITY_UNAVAILABLE",
+            "缺少开场画面的已确认人数，已安全停止自动推进。",
+        )
+    chosen_asset_id, quality_available = _choose_first_frame_candidate(
+        payload.get("candidates"), expected_person_count, require_multi_person_evidence=True
+    )
+    first_frame["qualityAvailable"] = quality_available
+    first_frame["candidatesVersionId"] = str(candidates_version_id)
+    if not quality_available:
+        return _failed(
+            "FIRST_FRAME_QUALITY_UNAVAILABLE",
+            "首帧候选缺少可核验的质检证据，已安全停止自动推进。",
+        )
+    if chosen_asset_id is not None:
+        try:
+            selection = confirm_first_frame(
+                conn,
+                project_id=lease.project_id,
+                first_frame_asset_id=chosen_asset_id,
+                actor=actor,
+                first_frame_candidates_version_id=str(candidates_version_id),
+                review_mode="AUTO_PIPELINE",
+            )
+        except HTTPException as exc:
+            if not _is_stale_first_frame_error(exc):
+                raise
+            return _return_to_first_frame_choice(conn, lease, detail, first_frame)
+        if not _first_frame_still_confirmed(conn, lease, detail, chosen_asset_id):
+            # 候选生成之后输入又变了（客户同时在原项目重选了源画面或人物）：
+            # 不能带着已经过期的首帧去合成。
+            return _return_to_first_frame_choice(conn, lease, detail, first_frame)
+        return _advance_with_first_frame_selection(
+            conn, lease, detail, first_frame, selection=selection, asset_id=chosen_asset_id
+        )
+    compensated = paid >= FIRST_FRAME_QUANTITY
+    budget = FIRST_FRAME_FREE_REGENERATION_QUANTITY if compensated else FIRST_FRAME_QUANTITY
+    if (free if compensated else paid) >= budget:
+        return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
+    return _enqueue_first_frame_candidate(conn, lease, detail, first_frame, actor=actor)
+
+
+def _candidate_task_counter(first_frame: dict[str, object], key: str) -> int:
+    """首帧尝试计数：缺失或损坏一律按 0（宁可少出图，不多扣费）。"""
+    value = first_frame.get(key)
+    return value if type(value) is int else 0
+
+
+def _expected_first_frame_person_count(
+    conn: BusinessConnection, detail: dict[str, object], first_frame: dict[str, object]
+) -> int | None:
+    raw = first_frame.get("expectedPersonCount")
+    if type(raw) is int:
+        return raw
+    shot_version = detail.get("shotCardVersionId")
+    shot_payload = _version_payload(conn, shot_version) if isinstance(shot_version, str) else None
+    shots = shot_payload.get("shots") if shot_payload else None
+    opening = shots[0] if isinstance(shots, list) and shots and isinstance(shots[0], dict) else {}
+    raw = opening.get("person_count")
+    return raw if type(raw) is int else None
+
+
+def _choose_first_frame_candidate(
+    candidates: object, expected_person_count: int | None, *, require_multi_person_evidence: bool
+) -> tuple[str | None, bool]:
+    """候选池里首张通过质检者；返回 (asset_id, 池内是否有质检证据)。"""
+    chosen_asset_id: str | None = None
+    quality_available = False
+    if isinstance(candidates, list):
+        for value in candidates:
+            if not isinstance(value, dict):
+                continue
+            quality = value.get("quality")
+            if quality is None:
+                continue
+            quality_available = True
+            passed = (isinstance(quality, dict) and quality.get("passed") is True) or (
+                quality is True
+            )
+            if (
+                passed
+                and require_multi_person_evidence
+                and expected_person_count is not None
+                and expected_person_count > 1
+            ):
+                inspection = quality.get("inspection") if isinstance(quality, dict) else None
+                passed = (
+                    isinstance(inspection, dict)
+                    and inspection.get("person_count") == expected_person_count
+                    and inspection.get("other_people_preserved") is True
+                )
+            if passed and isinstance(value.get("asset_id"), str):
+                chosen_asset_id = cast(str, value["asset_id"])
+                break
+    return chosen_asset_id, quality_available
+
+
+def _advance_with_first_frame_selection(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    first_frame: dict[str, object],
+    *,
+    selection: BusinessRow,
+    asset_id: str,
+) -> StageResult:
+    first_frame.pop("review", None)
+    first_frame.pop("reviewRequired", None)
+    first_frame["firstFrameSelectionVersionId"] = str(selection["id"])
+    first_frame["firstFrameAssetId"] = asset_id
+    _save_stage_detail(conn, lease.id, detail)
+    rp.advance_status(conn, lease, rp.STATUS_COMPOSING)
     return ADVANCED
+
+
+def _ask_human_to_choose_first_frame(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    first_frame: dict[str, object],
+) -> StageResult:
+    if has_total_authorization(detail):
+        # 授权链路按「当前仍然有效的候选 + 客户最新的有效确认」判定，不依赖流水线
+        # 自己那一张任务的产物版本。
+        return _request_authorized_first_frame_choice(conn, lease, detail, first_frame)
+    candidates_version_id = first_frame.get("candidatesVersionId")
+    payload = (
+        _version_payload(conn, str(candidates_version_id))
+        if isinstance(candidates_version_id, str) and candidates_version_id
+        else None
+    )
+    if payload is None:
+        return _failed("FIRST_FRAME_NO_RESULT", "首帧候选缺失，请在原项目查看。")
+    return _request_human_first_frame(
+        conn,
+        lease,
+        detail,
+        first_frame,
+        candidates_version_id=str(candidates_version_id),
+        payload=payload,
+    )
+
+
+# 「已确认的首帧不再有效」的错误码：输入（源画面、人物、拆解）变了，确认记录还在，
+# 但不能再拿它去合成。其余首帧错误（越权、素材不存在等）是确定性失败，照旧走失败出口。
+_STALE_FIRST_FRAME_CODES = frozenset(
+    {
+        "FIRST_FRAME_CANDIDATES_STALE",
+        "FIRST_FRAME_CONFIRMATION_REQUIRED",
+        "FIRST_FRAME_PROJECT_APPEARANCE_STALE",
+    }
+)
+
+
+def _is_stale_first_frame_error(exc: HTTPException) -> bool:
+    return isinstance(exc.detail, dict) and exc.detail.get("code") in _STALE_FIRST_FRAME_CODES
+
+
+def _matches_pipeline_scene(
+    lease: rp.ReplicaPipelineLease, detail: dict[str, object], payload: object
+) -> bool:
+    if detail.get("sceneLookRequired") is not True:
+        return True
+    return (
+        isinstance(payload, dict)
+        and bool(lease.character_version_id)
+        and payload.get("character_version_id") == lease.character_version_id
+    )
+
+
+def _first_frame_still_confirmed(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    asset_id: str,
+) -> bool:
+    """与合成、生成用的是同一道校验：这里通过，合成阶段就不会再因首帧失效而失败。"""
+    try:
+        sources = confirmed_first_frame_sources(
+            conn, project_id=lease.project_id, first_frame_asset_id=asset_id
+        )
+    except HTTPException:
+        return False
+    return _matches_pipeline_scene(lease, detail, sources)
+
+
+def _return_to_first_frame_choice(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    first_frame: dict[str, object],
+) -> StageResult:
+    """首帧失效：回到首帧阶段等客户用当前输入重新选定，而不是把整条复刻判失败。
+
+    2026-12 生产上三条复刻都败在这里：客户在卡片上选了图，流水线要等到下一轮
+    退避轮询才处理；客户以为没反应，进原项目重选了人物或源画面，刚选的首帧随即
+    失效，下一轮轮询直接判「需要重新确认」。三位客户随后都在原项目里手动把首帧
+    做好并确认了，但一键流程已经失败。回到等待选择后，客户在卡片或原项目任一处
+    做出的有效确认都会被采纳。
+    """
+    first_frame["reviewRequired"] = True
+    first_frame.pop("firstFrameAssetId", None)
+    first_frame.pop("firstFrameSelectionVersionId", None)
+    first_frame["substage"] = "candidates"
+    _save_stage_detail(conn, lease.id, detail)
+    if lease.status != rp.STATUS_COMPOSING:
+        # 本来就在首帧阶段（自动选中的候选确认后才发现失效）：不用迁移，
+        # 同一轮直接进「等客户选择」。
+        return _request_authorized_first_frame_choice(conn, lease, detail, first_frame)
+    rp.advance_status(conn, lease, rp.STATUS_FIRST_FRAMING)
+    return ADVANCED
+
+
+def _current_human_first_frame_selection(
+    conn: BusinessConnection, lease: rp.ReplicaPipelineLease, detail: dict[str, object]
+) -> BusinessRow | None:
+    """客户最新的一条人工确认，且它对当前输入仍然有效；否则返回 None。
+
+    只认人工确认（AUTO_PIPELINE 的自动选定不算），且必须由确认人本人作出——
+    与生成门禁对「人工复核」的口径一致。是否仍然有效交给合成前同一道校验。
+    """
+    selection = latest_version(conn, lease.project_id, "first_frame_selection")
+    if selection is None:
+        return None
+    try:
+        payload = json.loads(str(selection["payload_json"]))
+    except (TypeError, ValueError):
+        return None
+    asset_id = str(selection["asset_id"]) if selection["asset_id"] else None
+    if not (
+        isinstance(payload, dict)
+        and payload.get("review_mode") == "HUMAN_CONFIRMATION"
+        and selection["created_by_user_id"]
+        and payload.get("reviewed_by_user_id") == selection["created_by_user_id"]
+        and asset_id
+        and payload.get("first_frame_asset_id") == asset_id
+    ):
+        return None
+    if not _first_frame_still_confirmed(conn, lease, detail, asset_id):
+        return None
+    return selection
+
+
+def _current_first_frame_pool(
+    conn: BusinessConnection, lease: rp.ReplicaPipelineLease, detail: dict[str, object]
+) -> tuple[str, list[str]] | None:
+    """当前输入下仍然有效的候选池（最新候选版本）；输入已变、暂无有效候选时返回 None。"""
+    try:
+        version = current_first_frame_candidates(conn, project_id=lease.project_id)
+    except HTTPException:
+        return None
+    try:
+        payload = json.loads(str(version["payload_json"]))
+    except (TypeError, ValueError):
+        return None
+    if not _matches_pipeline_scene(lease, detail, payload):
+        return None
+    candidates = payload.get("candidates") if isinstance(payload, dict) else None
+    asset_ids = (
+        [
+            str(candidate["asset_id"])
+            for candidate in candidates
+            if isinstance(candidate, dict) and isinstance(candidate.get("asset_id"), str)
+        ]
+        if isinstance(candidates, list)
+        else []
+    )
+    if not asset_ids:
+        return None
+    return str(version["id"]), asset_ids
+
+
+def _request_authorized_first_frame_choice(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    first_frame: dict[str, object],
+) -> StageResult:
+    """授权链路等客户选图：只认客户用当前输入做出、且仍然有效的确认。
+
+    客户可能在复刻卡片上选，也可能进原项目重做首帧后在那里确认——两处写入的是
+    同一条确认记录，所以不看确认落在哪个候选版本上，只看它是否仍然有效。上一批
+    候选随输入变化失效时，卡片自动换成客户最新的一批；暂时没有可用候选时提示去
+    原项目重新生成。
+    """
+    selection = _current_human_first_frame_selection(conn, lease, detail)
+    if selection is not None:
+        return _advance_with_first_frame_selection(
+            conn,
+            lease,
+            detail,
+            first_frame,
+            selection=selection,
+            asset_id=str(selection["asset_id"]),
+        )
+    previous = first_frame.get("review")
+    previous_assets = (
+        [str(value) for value in previous["assetIds"]]
+        if isinstance(previous, dict) and isinstance(previous.get("assetIds"), list)
+        else []
+    )
+    previous_version = (
+        str(previous.get("candidatesVersionId"))
+        if isinstance(previous, dict) and previous.get("candidatesVersionId")
+        else None
+    )
+    pool = _current_first_frame_pool(conn, lease, detail)
+    if pool is None:
+        # 上一批候选随输入变化整体失效，客户还没做出新的：卡片只保留去原项目的入口。
+        version_id = previous_version or str(first_frame.get("candidatesVersionId") or "")
+        asset_ids: list[str] = []
+        inputs_changed = True
+    else:
+        version_id, asset_ids = pool
+        # 同输入的候选池会逐张结转；新池里一张旧候选都没有，说明输入换过了。
+        inputs_changed = bool(previous_assets) and not set(previous_assets) & set(asset_ids)
+    if isinstance(previous, dict) and previous.get("inputsChanged") is True:
+        inputs_changed = True
+    review: dict[str, object] = {"candidatesVersionId": version_id, "assetIds": asset_ids}
+    if inputs_changed:
+        review["inputsChanged"] = True
+    if first_frame.get("review") != review:
+        first_frame["review"] = review
+        _save_stage_detail(conn, lease.id, detail)
+    return WAITING
+
+
+def _request_human_first_frame(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    first_frame: dict[str, object],
+    *,
+    candidates_version_id: str,
+    payload: dict[str, object],
+) -> StageResult:
+    """登记待人工选图并等待；用户已对这批候选完成选定则直接推进。"""
+    candidates = payload.get("candidates")
+    asset_ids = (
+        [
+            candidate["asset_id"]
+            for candidate in candidates
+            if isinstance(candidate, dict) and isinstance(candidate.get("asset_id"), str)
+        ]
+        if isinstance(candidates, list)
+        else []
+    )
+    if not asset_ids:
+        return _failed("FIRST_FRAME_NO_RESULT", "首帧候选为空，请在原项目查看。")
+    user_selection = latest_version(conn, lease.project_id, "first_frame_selection")
+    selected = json.loads(str(user_selection["payload_json"])) if user_selection is not None else {}
+    if (
+        user_selection is None
+        or not isinstance(selected, dict)
+        or selected.get("review_mode") != "HUMAN_CONFIRMATION"
+        or selected.get("first_frame_candidates_version_id") != candidates_version_id
+        or selected.get("first_frame_asset_id") not in asset_ids
+    ):
+        review = {"candidatesVersionId": candidates_version_id, "assetIds": asset_ids}
+        if first_frame.get("review") != review:
+            first_frame["review"] = review
+            first_frame.setdefault("sourceFrameAssetId", payload.get("source_frame_asset_id"))
+            _save_stage_detail(conn, lease.id, detail)
+        return WAITING
+    return _advance_with_first_frame_selection(
+        conn,
+        lease,
+        detail,
+        first_frame,
+        selection=user_selection,
+        asset_id=str(selected["first_frame_asset_id"]),
+    )
 
 
 def _resolve_character_binding(
@@ -1148,8 +1817,6 @@ def _stage_compose(
     （TIMELINE_CONFIRMATION_REQUIRED / FIRST_FRAME_ALIGNMENT_REQUIRED）
     不自动代答——落失败出口转手动（人工链路本就有对应交互分支）。
     """
-    from fastapi import HTTPException
-
     detail = _stage_detail(row)
     script_version_id = detail.get("scriptVersionId")
     shot_card_version_id = detail.get("shotCardVersionId")
@@ -1159,6 +1826,23 @@ def _stage_compose(
         script_version_id = str(row["script_version_id"] or "")
     if not isinstance(shot_card_version_id, str) or not isinstance(first_frame_asset_id, str):
         return _failed("COMPOSE_INPUT_MISSING", "编译输入缺失。")
+    authorized = has_total_authorization(detail)
+    check_scene = detail.get("sceneLookRequired") is True and not first_frame.get(
+        "preservedOpening"
+    )
+    if authorized:
+        # 客户可能在选定后进了原项目重选人物或源画面。合成前用与生成相同的校验
+        # 确认首帧仍然有效；失效就回到首帧阶段等客户重新选定，而不是判失败。
+        try:
+            sources = confirmed_first_frame_sources(
+                conn, project_id=lease.project_id, first_frame_asset_id=first_frame_asset_id
+            )
+            if check_scene and not _matches_pipeline_scene(lease, detail, sources):
+                return _return_to_first_frame_choice(conn, lease, detail, first_frame)
+        except HTTPException as exc:
+            if _is_stale_first_frame_error(exc):
+                return _return_to_first_frame_choice(conn, lease, detail, first_frame)
+            # 其余首帧错误是确定性失败，交给下面的编译统一转成失败出口。
     try:
         duration_seconds = _shot_output_duration(conn, detail)
     except rp.ReplicaPipelineError as exc:
@@ -1182,11 +1866,20 @@ def _stage_compose(
         detail_obj = exc.detail
         if isinstance(detail_obj, dict) and isinstance(detail_obj.get("code"), str):
             code = detail_obj["code"]
+        if code == "REPLICA_VOICE_CONFLICT":
+            return _failed(code, "分镜中混入语音指令，请手动核对动作描述后重新合成。")
         return _failed(code, "提示词编译冲突，请转手动处理。")
+    # 合成会重新读取确认记录，需比对实际编译出的版本，避免两次读取间改选了人物。
+    if check_scene and not _matches_pipeline_scene(
+        lease, detail, json.loads(str(prompt_version["payload_json"]))
+    ):
+        if authorized:
+            return _return_to_first_frame_choice(conn, lease, detail, first_frame)
+        return _failed("REPLICA_PIPELINE_CHARACTER_STALE", "首帧场景形象已变化，请转手动处理。")
     detail["scriptVersionId"] = script_version_id
     detail["promptVersionId"] = str(prompt_version["id"])
     detail["outputDurationSeconds"] = duration_seconds
-    if has_total_authorization(detail):
+    if authorized:
         try:
             auto_confirm_authorized_pipeline(
                 conn,
@@ -1205,6 +1898,11 @@ def _stage_compose(
             if isinstance(exc.detail, dict):
                 code = str(exc.detail.get("code") or code)
                 message = str(exc.detail.get("message") or message)
+            if code == "INSUFFICIENT_CREDITS" and exc.status_code == 402:
+                auth = cast(dict[str, Any], detail["totalAuthorization"])
+                return StageResult(
+                    kind="balance", required_credits=auth["generationSnapshot"]["credits"]
+                )
             return _failed(code, message)
         return ADVANCED
     _save_stage_detail(conn, lease.id, detail)
@@ -1228,50 +1926,8 @@ def _stage_compose(
         "awaiting_since = now() WHERE id = %s",
         (json.dumps(snapshot, ensure_ascii=False), lease.id),
     )
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_AWAIT_CONFIRM,
-            next_stage=rp.STAGE_CONFIRM,
-            sub_task_id=str(prompt_version["id"]),
-            sub_task_column="prompt_version_id",
-        ),
-    )
+    rp.advance_status(conn, lease, rp.STATUS_AWAIT_CONFIRM, sub_task_id=str(prompt_version["id"]))
     return ADVANCED
-
-
-def _enqueue_import_again(conn: BusinessConnection, lease: rp.ReplicaPipelineLease) -> StageResult:
-    """同状态（IMPORTING）重新入队导入：操作键复用同一 retry_no（崩溃找回）."""
-    actor = _pipeline_actor(conn, lease.owner_user_id)
-    key = rp.stage_operation_key(lease.id, rp.STAGE_IMPORT, lease.stage_retry_no)
-    request = ViralImportRequest.model_validate(
-        {
-            "platform": lease.platform,
-            "videoId": lease.video_id,
-            "purpose": "replica",
-            "projectId": lease.project_id,
-        }
-    )
-    try:
-        task = enqueue_viral_import_task(conn, actor=actor, request=request, idempotency_key=key)
-    except ViralImportError as exc:
-        detail = cast("dict[str, str]", exc.detail)
-        return _failed(detail["code"], detail["message"], retryable=exc.retryable)
-    except IntegrityConstraintError:
-        existing = conn.execute(
-            "SELECT * FROM viral_import_tasks WHERE owner_user_id = %s AND idempotency_key = %s",
-            (lease.owner_user_id, key),
-        ).fetchone()
-        if existing is None:
-            raise
-        task = existing
-    conn.execute(
-        "UPDATE replica_pipeline_tasks SET import_task_id = %s WHERE id = %s",
-        (str(task["id"]), lease.id),
-    )
-    return WAITING
 
 
 def _enqueue_analysis_again(
@@ -1286,9 +1942,11 @@ def _enqueue_analysis_again(
 
 
 def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease) -> str:
-    """worker 侧一次驱动：advanced/waiting/failed 的统一收尾（评审 A-r1#8）.
+    """worker 侧一次驱动：统一处理阶段结果与租约释放。
 
     - waiting → set_next_poll（退避，等待期不占执行槽）；
+    - balance → 未开工阶段等待余额，保留原授权和已完成产物；
+    - review → 待核对并退避，不得按失败结清或重新生成；
     - failed → 业务重试预算内：原子递增 stage_retry_no、清理本阶段子任务引用、
       下一轮同状态重新入队（操作键换新键，首帧域不会重放失败终态）；
       预算耗尽 → settle_failure（DRAINING/终态由 _failure_exit_status 裁决）。
@@ -1302,6 +1960,43 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
         rp.mark_suspended(conn, lease.id)
         rp.release_lease(conn, lease)
         return "suspended"
+    detail = _stage_detail(row)
+    if "balanceWait" in detail:
+        # 与放弃操作保持相同锁序；取消先落库时，已领取的轮询也不得再开工。
+        row = rp.lock_owned_pipeline(conn, lease.id, lease.owner_user_id)
+        detail = _stage_detail(row)
+        wait = detail.pop("balanceWait", None)
+        if not isinstance(wait, dict) or row["status"] != lease.status:
+            raise rp.ReplicaPipelineError(409, "REPLICA_PIPELINE_LEASE_LOST", "任务状态已改变。")
+        from app.tenant_guard import require_company_access
+
+        try:
+            require_company_access(conn, lease.owner_user_id)
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            rp.settle_failure(
+                conn,
+                lease,
+                code="COMPANY_ACCESS_DENIED",
+                message="企业授权已变更，待充值任务已停止。",
+            )
+            return "failed"
+        # 余额尚未补足时只读钱包，避免每轮重复编译或创建再回滚子任务。
+        auth = cast(dict[str, Any], detail["totalAuthorization"])
+        wallet = conn.execute(
+            "SELECT available_credits FROM wallets WHERE user_id=%s", (auth["walletOwnerId"],)
+        ).fetchone()
+        if wallet is not None and wallet[0] < wait["requiredCredits"]:
+            rp.set_next_poll(conn, lease)
+            return "waiting"
+        elapsed = rp.effective_elapsed_seconds(row, now=datetime.now(UTC))
+        # 沿用分镜等待的有效时长口径，避免和总开关挂起重复扣除。
+        detail["balanceWaitSeconds"] = float(
+            cast(float, detail.get("balanceWaitSeconds", 0))
+        ) + max(0.0, elapsed - float(wait["startedElapsedSeconds"]))
+        _save_stage_detail(conn, lease.id, detail)
+        row = _load_row(conn, lease)
     # 执行新阶段前检查有效运行时长，避免过期任务继续产生预处理费用。
     if rp.check_deadlines(conn, row, now=datetime.now(UTC)):
         rp.settle_failure(
@@ -1311,9 +2006,29 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
             message="任务执行已超时，请重新发起。",
         )
         return "failed"
+    # 拆解和首帧已有受理保存点。成片还要回滚受理前编译的提示词，避免重复产物。
+    protect_prompt = has_total_authorization(detail) and status == rp.STATUS_COMPOSING
+    if protect_prompt:
+        conn.execute("SAVEPOINT replica_compose")
     result = run_pipeline_stage(conn, lease)
+    if protect_prompt:
+        if result.kind == "balance":
+            conn.execute("ROLLBACK TO SAVEPOINT replica_compose")
+        conn.execute("RELEASE SAVEPOINT replica_compose")
+    if result.kind == "balance":
+        # 只有新子任务预占被拒才等待。已开工子任务报错不能触发自动续作。
+        detail["balanceWait"] = {
+            "startedElapsedSeconds": rp.effective_elapsed_seconds(row, now=datetime.now(UTC)),
+            "requiredCredits": result.required_credits,
+        }
+        _save_stage_detail(conn, lease.id, detail)
+        rp.set_next_poll(conn, lease)
+        return "waiting"
+    if result.kind == "review":
+        rp.defer_generation_review(conn, lease, code=result.failure_code)
+        return "waiting"
     if result.kind == "waiting":
-        rp.set_next_poll(conn, lease, wait_failures=1)
+        rp.set_next_poll(conn, lease, observed_poll_at=row["next_poll_at"])
         return "waiting"
     if result.kind == "advanced":
         return "advanced"
@@ -1325,9 +2040,12 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
         isinstance(first_frame_detail, dict)
         and isinstance(first_frame_detail.get("candidateTaskId"), str)
     )
+    # 总价授权后首帧已发起过付费尝试就不再走阶段级重试：那会再入队一批并重复
+    # 收费（单张替换由首帧阶段自己的预算逻辑处理）。拆解不在此列：失败的拆解
+    # 任务已释放预占，按同一份冻结授权重跑只会在成功时结算一次（生产上拆解服务
+    # 商瞬断曾让整条一键复刻直接失败）。
     authorized_paid_retry = has_total_authorization(current_detail) and (
-        status == rp.STATUS_ANALYZING
-        or (status == rp.STATUS_FIRST_FRAMING and has_paid_first_frame_attempt)
+        status == rp.STATUS_FIRST_FRAMING and has_paid_first_frame_attempt
     )
     if result.retryable and retry_no < rp.MAX_STAGE_RETRIES and not authorized_paid_retry:
         import json as _json
@@ -1359,7 +2077,8 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
             detail_expr = (
                 f"jsonb_set({inner}, '{{firstFrame}}', "
                 "(COALESCE(stage_detail, '{}'::jsonb) #> '{firstFrame}') "
-                "- 'candidateTaskId' - 'sourceFrameTaskId' - 'review', true)"
+                "- 'candidateTaskId' - 'sourceFrameTaskId' - 'sourceFrameFallbackTaskId' "
+                "- 'review', true)"
             )
         for column in clear_columns:
             sets.append(f"{column} = NULL")

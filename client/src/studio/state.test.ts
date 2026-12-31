@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { measureStudio } from "../test/measureStudio";
 import {
   buildOralInput,
   createDraft,
@@ -18,8 +19,106 @@ import {
   withImportedProject,
 } from "./state";
 import type { StudioAsset } from "./types";
+import { draftReferences } from "./useDraftReferences";
 
 describe("V1.4 交接合同", () => {
+  it("跨来源交接只继承显式输入，重新核对人物、终稿和首帧", async () => {
+    const prior = {
+      ...createDraft(),
+      sourceId: "old",
+      projectId: "previous",
+      ipId: "person-a",
+      voiceId: "previous-voice",
+      avatarId: "previous-avatar",
+      firstFrameId: "first",
+      frameConfirmed: true,
+      referenceIds: ["a", "b"],
+      analysisTaskId: "in-flight",
+      prompt: "看 @1",
+    };
+    const handoff = {
+      sourceId: "new",
+      projectId: "current",
+      ipId: "person-b",
+      voiceId: "previous-voice",
+      avatarId: "previous-avatar",
+      referenceIds: ["b", "a"],
+      script: { ...prior.script, confirmed: true, text: "新项目" },
+    };
+    let result = prior as ReturnType<typeof createDraft>;
+    await measureStudio(
+      "draft-handoff-1000",
+      () => {
+        for (let i = 0; i < 1000; i++)
+          result = patchStudioDraft(prior, handoff);
+      },
+      () => ({}),
+    );
+    expect(result).toMatchObject({
+      id: prior.id,
+      projectId: "current",
+      sourceId: "new",
+      ipId: "person-b",
+      voiceId: undefined,
+      avatarId: undefined,
+      firstFrameId: undefined,
+      frameConfirmed: false,
+      referenceIds: ["b", "a"],
+      promptBindingsStale: true,
+      prompt: "",
+      analysisTaskId: undefined,
+      script: { ...handoff.script, confirmed: false },
+      promptEdited: false,
+      scriptEdited: false,
+      quoteRevision: 1,
+    });
+    expect(prior.frameConfirmed).toBe(true);
+    const same = patchStudioDraft(prior, {
+      referenceIds: ["a", "b"],
+      projectId: prior.projectId,
+    });
+    expect(same.promptBindingsStale).toBeUndefined();
+    expect(same.analysisTaskId).toBe("in-flight");
+    expect(
+      patchStudioDraft(prior, { ...handoff, prompt: "使用 @2" })
+        .promptBindingsStale,
+    ).toBe(false);
+  });
+
+  it("引用校验以最后返回的素材权限为准，保留顺序并报告重复", async () => {
+    const image: StudioAsset = {
+      id: "one",
+      name: "甲",
+      kind: "image",
+      group: "参考图",
+      source: "素材库",
+      saved: true,
+    };
+    const data = {
+      assets: Array.from({ length: 4000 }, (_, i) => ({
+        ...image,
+        id: String(i),
+      })),
+      materials: [{ ...image, id: "2", allowedUses: [] }],
+    };
+    const ids = ["3999", "2", "1", "1"];
+    let result = draftReferences(ids, data);
+    await measureStudio(
+      "references-4000",
+      () => {
+        result = draftReferences(ids, data);
+      },
+      () => ({}),
+    );
+    expect(result.assets.map((asset) => asset.id)).toEqual(["3999", "1"]);
+    expect(result.issues.length).toBeGreaterThan(0);
+    expect(
+      draftReferences(ids, { ...data, materials: [] }).assets.map(
+        (asset) => asset.id,
+      ),
+    ).toEqual(["3999", "2", "1"]);
+  });
+
   it("新草稿默认使用竖屏生成比例", () => {
     expect(createDraft().ratio).toBe("9:16");
   });
@@ -268,6 +367,10 @@ describe("V1.4 交接合同", () => {
     const draft = {
       ...createDraft(),
       projectId: "project-a",
+      analysisTaskId: "task-project-a",
+      analysisTaskStatus: "RUNNING",
+      sourceFrameSelectionVersionId: "frame-project-a",
+      sourceFrameTimestampSeconds: 0.2,
       prompt: "A Prompt",
       promptEdited: true,
       script: {
@@ -285,6 +388,10 @@ describe("V1.4 交接合同", () => {
     expect(next.promptEdited).toBe(false);
     expect(next.script).toMatchObject({ title: "", original: "", text: "" });
     expect(next.scriptEdited).toBe(false);
+    expect(next.analysisTaskId).toBeUndefined();
+    expect(next.analysisTaskStatus).toBeUndefined();
+    expect(next.sourceFrameSelectionVersionId).toBeUndefined();
+    expect(next.sourceFrameTimestampSeconds).toBeUndefined();
   });
 
   it("项目、人物或目标图变化时使旧首帧确认与版本失效", () => {

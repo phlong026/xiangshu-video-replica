@@ -10,8 +10,6 @@ from typing import TypedDict
 
 import psycopg
 
-from app.db_pg import MissingDatabaseConfigError, pg_transaction
-
 DEFAULT_LOW_BALANCE_THRESHOLD = 100
 DEFAULT_HEALTH_ALERT_SCORE = 40
 LOW_BALANCE_THRESHOLD_MAX = 1_000_000
@@ -36,16 +34,8 @@ def read_customer_ops_params(conn: psycopg.Connection) -> CustomerOpsParams:
     return {"low_balance_threshold": int(row[0]), "health_alert_score": int(row[1])}
 
 
-def effective_low_balance_threshold(override: int | None) -> int:
-    """显式传入的阈值优先（临时试算），否则取持久化参数。
-
-    数据库不可用时回落默认值：调用方随后的主查询会按自己的口径报 503，
-    这里不重复抛错。
-    """
+def effective_low_balance_threshold(conn: psycopg.Connection, override: int | None) -> int:
+    """显式试算值优先，默认阈值复用清单或导出的数据库连接。"""
     if override is not None:
         return override
-    try:
-        with pg_transaction() as conn:
-            return read_customer_ops_params(conn)["low_balance_threshold"]
-    except (RuntimeError, MissingDatabaseConfigError):
-        return DEFAULT_LOW_BALANCE_THRESHOLD
+    return read_customer_ops_params(conn)["low_balance_threshold"]

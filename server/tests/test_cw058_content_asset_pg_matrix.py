@@ -587,6 +587,13 @@ def test_prelaunch_search_is_scoped_paginated_and_literal(bus: BusinessConnectio
     assert len(first.items) == 2 and len(second.items) == 1
     assert len({item.id for item in first.items + second.items}) == 3
     assert all(item.id.startswith("employee_1-") for item in first.items + second.items)
+    statements: list[str] = []
+    bus.set_trace_callback(statements.append)
+    beyond = search_studio(
+        bus, actor=actor("employee_1", "employee"), query="%", kind="script", page=3, page_size=2
+    )
+    assert len(statements) == 1
+    assert beyond.total == 3 and beyond.items == []
     assert (
         search_studio(
             bus,
@@ -1328,9 +1335,12 @@ def test_studio_task_stats_scope_and_hidden_batch_on_real_pg(
     ::timestamptz 聚合在真实 PG 上执行）。"""
     _seed_stats_scene(pg)
 
+    statements: list[str] = []
+    bus.set_trace_callback(statements.append)
     admin_stats = studio_task_stats(
         bus, actor=actor("admin_1", "admin"), now=datetime(2026, 9, 6, 12, 0, tzinfo=UTC)
     )
+    assert len(statements) == 1
     assert admin_stats == StudioStatsResponse(
         today_completed=4, running=1, queued=1, needs_attention=3, total_completed=5
     )
@@ -2264,7 +2274,7 @@ def test_archive_http_rechecks_before_commit_and_preserves_billing(
     from app.customer_fence import get_business_db
     from app.generation import H3ProviderFailed, H3ProviderSettingsUnavailable
     from app.main import app
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
     from app.media_tools import MediaValidationFailed
 
     seed_project(pg, "archive-http-project", "employee_1")
@@ -2406,7 +2416,7 @@ def test_archive_http_rechecks_before_commit_and_preserves_billing(
         return put_object(key, content, content_type=content_type)
 
     monkeypatch.setattr(storage, "put_object", record_upload)
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     try:
         client = TestClient(app, raise_server_exceptions=False)
         result = client.post("/api/generation-tasks/archive-http-task/archive")
@@ -2582,7 +2592,7 @@ def test_30_second_delivery_normalizes_once_and_preserves_source_and_billing(
     from app.customer_fence import get_business_db
     from app.generation import H3QueryResult, claim_generation_result_archive
     from app.main import app
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
     from app.media_tools import resolve_media_binary
 
     legacy_asset = source == "archived"
@@ -2711,7 +2721,7 @@ def test_30_second_delivery_normalizes_once_and_preserves_source_and_billing(
     monkeypatch.setattr("app.media_routes.storage_for_asset", lambda *_a: storage)
     app.dependency_overrides[get_business_db] = TestDb
     app.dependency_overrides[get_current_user] = lambda: owner
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     try:
         client = TestClient(app)
         # 任何未校验的 30 秒成片都不能泄露原始直链。
@@ -2834,7 +2844,7 @@ def test_strict30_refresh_rechecks_authorization_source_and_live_claim_before_de
     from app.customer_fence import get_business_db
     from app.generation import H3ProviderFailed, H3QueryResult
     from app.generation_routes import router
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
 
     old_url = "https://files.metaso.cn/strict.mp4?expires=1&signature=old"
     fresh_url = "https://files.metaso.cn/strict.mp4?expires=4102444800&signature=fresh"
@@ -2951,7 +2961,7 @@ def test_strict30_refresh_rechecks_authorization_source_and_live_claim_before_de
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_business_db] = TestDb
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     response = TestClient(app, raise_server_exceptions=outcome != "refresh-commit-failed").post(
         "/api/generation-tasks/strict-refresh-task/archive"
     )
@@ -3339,6 +3349,152 @@ def test_project_list_optional_pagination(lane_env: str, pg: psycopg.Connection)
         app.dependency_overrides.clear()
 
 
+@pytest.mark.parametrize(
+    ("time_a", "time_b", "expected"),
+    [
+        ("2026-12-30 00:00:00+08", "2026-12-29 16:00:01+00", "ref-b"),
+        ("2026-12-29 16:00:01+00", "2026-12-30 00:00:00+08", "ref-a"),
+        ("2026-12-30T00:00:00+08:00", "2026-12-29T16:00:00Z", "ref-b"),  # 同一时刻按 ID 倒序
+        ("2026-12-29 16:00:00+00", "2026-12-29 16:00:01", "ref-b"),  # 旧版无偏移时间按 UTC
+        ("invalid", "2026-12-29 11:00:01-05:00", "ref-b"),
+        ("invalid", "bad", "ref-b"),  # 均无法解析时仍按 ID 倒序
+    ],
+)
+def test_project_and_rewrite_agree_on_latest_reference_video(
+    lane_env: str,
+    pg: psycopg.Connection,
+    bus: BusinessConnection,
+    monkeypatch: pytest.MonkeyPatch,
+    time_a: str,
+    time_b: str,
+    expected: str,
+) -> None:
+    from app.main import app
+    from app.script_rewrite import require_current_script_rewrite_source
+
+    user = actor("employee_1", "employee")
+    monkeypatch.setitem(app.dependency_overrides, get_current_user_short_tx, lambda: user)
+    seed_project(pg, "mixed", user.id)
+    pg.execute("SET TIME ZONE 'Asia/Shanghai'")
+    pg.execute(
+        """INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, created_at)
+           VALUES ('ref-a', 'mixed', 'reference_video', 'fake://bucket/a.mp4', 'a', 10, %s),
+                  ('ref-b', 'mixed', 'video', 'fake://bucket/projects/mixed/uploads/b.mp4',
+                   'b', 10, %s)""",
+        (time_a, time_b),
+    )
+    client = TestClient(app)
+    assert client.get("/api/projects").json()[0]["reference_asset_id"] == expected
+    assert client.get("/api/projects/mixed").json()["reference_asset_id"] == expected
+    require_current_script_rewrite_source(
+        bus, actor=user, project_id="mixed", source_asset_id=expected
+    )
+    outdated = "ref-b" if expected == "ref-a" else "ref-a"
+    with pytest.raises(HTTPException) as stale:
+        require_current_script_rewrite_source(
+            bus, actor=user, project_id="mixed", source_asset_id=outdated
+        )
+    assert stale.value.detail["code"] == "SCRIPT_REWRITE_SOURCE_NOT_FOUND"
+    with pytest.raises(HTTPException) as foreign:
+        require_current_script_rewrite_source(
+            bus, actor=actor("employee_2", "employee"), project_id="mixed", source_asset_id=expected
+        )
+    assert foreign.value.detail["code"] == "SCRIPT_REWRITE_SOURCE_NOT_FOUND"
+
+
+def test_project_read_scope_and_projection_on_real_pg(
+    lane_env: str, pg: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同时间按 ID 倒序，先过滤属主再分页，列表和详情给出同一份状态。"""
+    from app.main import app
+
+    pg.execute(
+        """
+        INSERT INTO projects (id, owner_user_id, name, created_at)
+        VALUES ('a', 'employee_1', 'A', %(now)s), ('b', 'employee_2', 'B', %(now)s),
+               ('c', 'employee_1', 'C', %(now)s), ('z', 'employee_1', 'Z', %(older)s)
+        """,
+        {"now": _NOW, "older": _DAYS_AGO},
+    )
+    pg.execute(
+        """
+        INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes,
+                            content_type, created_by_user_id, created_at)
+        VALUES
+            ('ref-z', 'a', 'reference_video', 'fake://bucket/z-old.mp4', 'a', 10,
+             'video/mp4', 'employee_1', %(older)s),
+            ('ref-b', 'a', 'reference_video', 'fake://bucket/b.mp4', 'b', 10,
+             'video/mp4', 'employee_1', %(now)s),
+            ('legacy', 'c', 'video', 'fake://bucket/projects/c/uploads/c.mp4', 'c', 10,
+             'video/mp4', 'employee_1', %(now)s),
+            ('output', 'c', 'video', 'fake://bucket/projects/c/results/out.mp4', 'd', 10,
+             'video/mp4', 'employee_1', %(now)s),
+            ('audio-a', 'c', 'reference_audio', 'fake://bucket/a.m4a', 'e', 10,
+             'audio/mp4', 'employee_1', %(now)s),
+            ('audio-b', 'c', 'reference_audio', 'fake://bucket/b.m4a', 'f', 10,
+             'audio/mp4', 'employee_1', %(now)s),
+            ('audio-c', 'c', 'reference_audio', 'fake://bucket/c.m4a', '', 0,
+             'audio/mp4', 'employee_1', %(now)s),
+            ('upload', 'z', 'reference_video', 'fake://bucket/z.mp4', '', 0,
+             'video/mp4', 'employee_1', %(now)s)
+        """,
+        {"now": _NOW, "older": _DAYS_AGO},
+    )
+    pg.execute(
+        """
+        INSERT INTO analysis_tasks (id, project_id, asset_id, created_by_user_id,
+                                    duration_seconds, status, error_message_redacted,
+                                    retryable, created_at)
+        VALUES
+            ('task-a', 'c', 'legacy', 'employee_1', 8, 'RUNNING', NULL, 0, %(now)s),
+            ('task-b', 'c', 'legacy', 'employee_1', 8, 'FAILED', '拆解失败', 1, %(now)s),
+            ('task-c', 'a', 'ref-b', 'employee_1', 8, 'FAILED', '重试失败', 0, %(now)s)
+        """,
+        {"now": _NOW},
+    )
+    pg.execute(
+        "INSERT INTO versions (id, project_id, asset_id, kind, version_number, "
+        "payload_json, created_by_user_id) "
+        "VALUES ('analysis-a', 'a', 'ref-b', 'analysis', 1, '{}', 'employee_1')"
+    )
+
+    client = TestClient(app)
+    by_id: dict[str, dict[str, Any]] = {}
+    for role in ("employee", "admin", "auditor"):
+        user = actor(f"{role}_1", role)
+        monkeypatch.setitem(app.dependency_overrides, get_current_user_short_tx, lambda: user)
+        response = client.get("/api/projects")
+        assert response.status_code == 200
+        rows = response.json()
+        expected = ["c", "a", "z"] if role == "employee" else ["c", "b", "a", "z"]
+        assert [row["id"] for row in rows] == expected
+        page = client.get("/api/projects?limit=1&offset=1")
+        assert page.status_code == 200
+        assert page.json() == rows[1:2]
+        for row in rows:
+            assert by_id.setdefault(row["id"], row) == row
+            detail = client.get(f"/api/projects/{row['id']}")
+            assert detail.status_code == 200
+            assert detail.json() == row
+        if role == "employee":
+            denied = client.get("/api/projects/b")
+            assert denied.status_code == 404
+            assert denied.json()["detail"]["code"] == "PROJECT_NOT_FOUND"
+
+    assert by_id["c"]["reference_asset_id"] == "legacy"
+    assert by_id["c"]["reference_upload_status"] == "READY"
+    assert by_id["c"]["script_source_asset_id"] == "audio-b"
+    assert by_id["c"]["analysis_status"] == "FAILED"
+    assert by_id["c"]["analysis_task_id"] == "task-b"
+    assert by_id["c"]["analysis_error_message"] == "拆解失败"
+    assert by_id["c"]["analysis_retryable"] is True
+    assert by_id["a"]["reference_asset_id"] == "ref-b"
+    assert by_id["a"]["analysis_task_id"] == "task-c"
+    assert by_id["a"]["analysis_status"] == "READY"
+    assert by_id["z"]["reference_upload_status"] == "UPLOAD_PENDING"
+    assert by_id["z"]["analysis_status"] == "NOT_READY"
+
+
 def test_cancel_batch_visible_but_not_own_is_forbidden_not_missing(
     lane_env: str, pg: psycopg.Connection
 ) -> None:
@@ -3395,7 +3551,7 @@ def test_archive_retry_while_first_request_runs_deduplicates_expensive_work(
 
     from app.customer_fence import get_business_db
     from app.main import app
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
 
     seed_project(pg, "archive-overlap-project", "employee_1")
     pg.execute(
@@ -3473,7 +3629,7 @@ def test_archive_retry_while_first_request_runs_deduplicates_expensive_work(
     )
     monkeypatch.setattr(storage, "put_object", put)
     app.dependency_overrides[get_business_db] = TestDb
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
 
     def post_archive():
         return TestClient(app, raise_server_exceptions=False).post(
@@ -3636,6 +3792,8 @@ def test_materials_pagination_hide_rename_and_audit_on_pg(
             (f"asset-mat-{index}", f"local://materials/{index}.mp3", f"sha-{index}"),
         )
 
+    statements: list[str] = []
+    bus.set_trace_callback(statements.append)
     page_one = list_materials(
         bus,
         actor=actor("employee_1", "employee"),
@@ -3645,6 +3803,7 @@ def test_materials_pagination_hide_rename_and_audit_on_pg(
         page=1,
         page_size=2,
     )
+    assert len(statements) == 1
     assert page_one.total == 4
     assert page_one.page == 1
     page_two = list_materials(
@@ -4081,6 +4240,96 @@ def test_publish_freezes_hash_and_enforces_published_view_uniqueness_on_pg(
     assert raised.value.constraint_name == "uq_character_assets_published_view"
 
 
+def _reviewing_version_with_single_approved_candidate(
+    pg: psycopg.Connection, storage: FakeStorageAdapter, *, key: str
+) -> tuple[str, str]:
+    """播种一个 REVIEWING 版本，返回 (version_id, 已批准的 FRONT_FACE 候选 id)."""
+    version_id, selected_by_view = _seed_reviewing_version(pg, storage, key=key)
+    front_face = selected_by_view["FRONT_FACE"]
+    review_character_asset(
+        BusinessConnection.postgres(pg),
+        actor=actor("admin_1", "admin"),
+        character_asset_id=front_face,
+        decision="APPROVED",
+        issue_codes=[],
+        comment=None,
+    )
+    return version_id, front_face
+
+
+def test_review_cannot_write_after_concurrent_publish_commits_on_pg(
+    cw058_dsn: str, pg: psycopg.Connection
+) -> None:
+    """审核读到版本可改后，另一事务抢先发布；审核持锁重查后必须拒绝。
+
+    修复前审核路径无行锁：得到“版本已发布、视图已驳回”的矛盾终态。
+    """
+    storage = FakeStorageAdapter(provider="fake", bucket="cw058-tests")
+    version_id, front_face = _reviewing_version_with_single_approved_candidate(
+        pg, storage, key="concurrent-publish"
+    )
+
+    # 事务 A：发布方先锁住版本行，但不提交，模拟“复制对象期间”。
+    with psycopg.connect(cw058_dsn) as publisher:
+        publisher.execute(
+            "SELECT status FROM character_versions WHERE id = %s FOR UPDATE", (version_id,)
+        ).fetchone()
+        publisher.execute(
+            "UPDATE character_versions SET status = 'PUBLISHED' WHERE id = %s", (version_id,)
+        )
+        # 事务 B：审核方在另一连接上尝试驳回，应阻塞在行锁上。
+        reviewer = psycopg.connect(cw058_dsn)
+        try:
+            reviewer.execute("SET statement_timeout = '5s'")
+            outcome: dict[str, object] = {}
+
+            def run_review() -> None:
+                try:
+                    review_character_asset(
+                        BusinessConnection.postgres(reviewer),
+                        actor=actor("admin_1", "admin"),
+                        character_asset_id=front_face,
+                        decision="REJECTED",
+                        issue_codes=["COMPOSITION"],
+                        comment="并发复现",
+                    )
+                except HTTPException as exc:
+                    outcome["status"] = exc.status_code
+                    outcome["code"] = exc.detail["code"]
+                else:
+                    outcome["status"] = 200
+
+            import threading
+
+            thread = threading.Thread(target=run_review)
+            thread.start()
+            thread.join(timeout=1.5)
+            # 发布尚未提交，审核应仍在等待锁。
+            assert thread.is_alive()
+            publisher.commit()
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+        finally:
+            reviewer.close()
+
+    assert outcome == {"status": 409, "code": "CHARACTER_VERSION_IMMUTABLE"}
+    status_row = pg.execute(
+        "SELECT review_status FROM character_assets WHERE id = %s", (front_face,)
+    ).fetchone()
+    reviews = pg.execute(
+        "SELECT count(*) FROM character_asset_reviews WHERE character_asset_id = %s AND "
+        "decision = 'REJECTED'",
+        (front_face,),
+    ).fetchone()
+    version_status = pg.execute(
+        "SELECT status FROM character_versions WHERE id = %s", (version_id,)
+    ).fetchone()
+    # 版本保持已发布，候选仍是已批准，没有新增驳回记录。
+    assert status_row is not None and status_row[0] == "APPROVED"
+    assert reviews is not None and reviews[0] == 0
+    assert version_status is not None and version_status[0] == "PUBLISHED"
+
+
 # ===========================================================================
 # E 组 — 爆款（库去重/统计、keyset 分页、收藏、隐藏可见性、刷新任务 PG 通道）
 # ===========================================================================
@@ -4313,7 +4562,7 @@ def test_weekly_wechat_cached_media_refreshes_statistics_but_pause_prevents_deta
         assert pg.execute("SELECT collection_published FROM viral_videos").fetchone()[0] == 0
     else:
         assert detail_calls == ["test-export"]
-        # 显式入队要求先把 pg 包成 BusinessConnection，而 PostgresBackend
+        # 显式入队要求先把 pg 包成 BusinessConnection，而它
         # 会把该连接的 row_factory 永久换成 _NamedRow（db_portable.py:112）；
         # _NamedRow == tuple 设计上恒为 False（镜像 sqlite3.Row），故先显式转 tuple。
         assert tuple(
@@ -4572,12 +4821,16 @@ def test_viral_list_reads_only_and_weekly_worker_prepares_cloud_media_on_pg(
     # PG worker 消费：租约获取/完成走 pg_transaction 短事务。
     # A configured collection cannot occupy the generation worker pool.
     advanced: list[str] = []
+    monkeypatch.setattr("app.generation_worker._render_work", lambda: (True, True))
     monkeypatch.setattr("app.generation_worker.claim_oral_work", lambda *args, **kwargs: None)
-    # mock 需与真实 lease 同形：worker 把 lease 的 attempt 带进调用归属
-    # 上下文（P0-9），真实行由 load_worker_task 构造、始终含 attempt。
+    # 真实租约同时按操作人和尝试轮次定位调用。
     monkeypatch.setattr(
-        "app.generation_worker.acquire_generation_continuation_lease",
-        lambda *args, **kwargs: {"id": "queued-generation", "attempt": 1},
+        "app.generation_worker.acquire_generation_work",
+        lambda *args, **kwargs: {
+            "id": "queued-generation",
+            "attempt": 1,
+            "created_by_user_id": "employee_1",
+        },
     )
     monkeypatch.setattr(
         "app.generation_worker._run_pg_generation_step",
@@ -4645,11 +4898,20 @@ def test_material_video_completion_persists_probed_duration(
         )
 
     def normalize(
-        content_bytes: bytes, *, target_width: int, target_height: int, max_bytes: int
+        content_bytes: bytes,
+        *,
+        target_width: int,
+        target_height: int,
+        max_bytes: int,
+        cap_within_hd: bool,
+        preset: str,
     ) -> NormalizedGeneratedVideo:
         assert content_bytes == content
         assert (target_width, target_height) == (720, 1372)
         assert max_bytes == materials.MAX_UPLOAD_BYTES
+        # 兼容件收在 1080p 档并用快预设；画幅由转码函数按显示方向处理。
+        assert cap_within_hd is True
+        assert preset == "veryfast"
         return NormalizedGeneratedVideo(
             content=content,
             duration_seconds=12.066667,

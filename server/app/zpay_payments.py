@@ -311,6 +311,9 @@ class NativeReconciliationOutcome:
     skipped: int
     unpaid_order_nos: tuple[str, ...] = ()
     rate_limited: bool = False
+    # 网关明确答"订单编号不存在"的 CLOSED 历史单（已是 skipped 的子集）：
+    # 单列计数用于确认账不会重复告警，也不改变任何资金状态。
+    not_found: int = 0
 
 
 def settle_wechat_order_from_verified_query(
@@ -908,7 +911,7 @@ def _reconcile_closed_zpay_order_nos(
     query_order: Callable[[str], ZPayOrderQueryResult],
     allowed_channels: Collection[str] | None,
 ) -> NativeReconciliationOutcome:
-    queried = settled = unpaid = skipped = 0
+    queried = settled = unpaid = skipped = not_found = 0
     unpaid_order_nos: list[str] = []
     rate_limited = False
     for order_no in order_nos:
@@ -920,6 +923,11 @@ def _reconcile_closed_zpay_order_nos(
                 logger.warning("Recharge query rate limited; deferring remaining channel queries.")
                 rate_limited = True
                 break
+            if getattr(exc, "reason_code", None) == "order_not_found":
+                # 历史单已被网关清理（实测旧 CLOSED 单固定回此业务码）：仍保持
+                # CLOSED 与不结算，只计 skipped，不再每轮刷 WARNING 噪声。
+                not_found += 1
+                continue
             logger.warning(
                 "Recharge reconciliation query for order %s failed (%s); it stays CLOSED",
                 order_no,
@@ -973,6 +981,7 @@ def _reconcile_closed_zpay_order_nos(
         skipped=skipped,
         unpaid_order_nos=tuple(unpaid_order_nos),
         rate_limited=rate_limited,
+        not_found=not_found,
     )
 
 

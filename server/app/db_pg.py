@@ -356,6 +356,11 @@ def _as_datetime(value: object) -> datetime:
     return datetime.fromisoformat(str(value))
 
 
+class _PooledConnection(psycopg.Connection):
+    # FastAPI 的依赖、路由和退出回调可能运行在不同线程及上下文。
+    generation_queued: bool | None = None
+
+
 def get_pg_pool() -> ConnectionPool:
     """Return the process-wide PG connection pool (lazily created)."""
     global _pool
@@ -367,8 +372,9 @@ def get_pg_pool() -> ConnectionPool:
                     "PG pool requested but the resolved database mode is not PostgreSQL"
                 )
             pool_min, pool_max = _pool_bounds()
-            pool = ConnectionPool(
+            pool: ConnectionPool = ConnectionPool(
                 config.dsn,
+                connection_class=_PooledConnection,
                 min_size=pool_min,
                 max_size=pool_max,
                 open=True,
@@ -390,6 +396,36 @@ def close_pg_pool() -> None:
         if _pool is not None and not _pool.closed:
             _pool.close()
         _pool = None
+
+
+GENERATION_WORK_CHANNEL = "generation_work"
+
+
+def wake_generation_after_commit(conn: object) -> None:
+    """同一业务事务只发一次空通知，独立连接写入仍由定时扫描兜底。"""
+    raw = getattr(conn, "raw", conn)
+    if isinstance(raw, _PooledConnection) and raw.generation_queued is not None:
+        raw.generation_queued = True
+
+
+@contextmanager
+def _notify_after_commit(conn: psycopg.Connection) -> Iterator[None]:
+    if not isinstance(conn, _PooledConnection):
+        yield
+        return
+    conn.generation_queued = False
+    try:
+        yield
+        if conn.generation_queued:
+            # 通知队列满也可能在提交时失败，必须与业务提交隔离。
+            try:
+                with conn.transaction():
+                    conn.execute("SET LOCAL statement_timeout = '1s'")
+                    conn.execute(f"NOTIFY {GENERATION_WORK_CHANNEL}")
+            except Exception as exc:
+                logger.warning("生成任务唤醒失败，将按原间隔扫描（%s）", type(exc).__name__)
+    finally:
+        conn.generation_queued = None
 
 
 @contextmanager
@@ -417,7 +453,7 @@ def pg_transaction(*, isolation: IsolationLevel | None = None) -> Iterator[psyco
             acquired = True
             # pool.connection() returns the connection to the pool; a failed
             # transaction was already rolled back by conn.transaction().
-            with conn.transaction():
+            with _notify_after_commit(conn), conn.transaction():
                 if isolation is not None:
                     conn.execute(f"SET TRANSACTION ISOLATION LEVEL {level}")
                 # Transaction-local settings cannot leak through pooled connections.

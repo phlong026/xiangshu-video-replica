@@ -1,12 +1,195 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setCustomerSessionToken } from "./api";
 import { Media } from "./studio/ui";
 import { VideoPreview } from "./VideoPreview";
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  setCustomerSessionToken(null);
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe("VideoPreview", () => {
+  it("爆款封面使用工作区鉴权读取，播放时复用同一封面，卸载时释放", async () => {
+    const base = "https://studio.example.com/backend";
+    const poster = `${base}/api/viral/covers/wechat_channels/opaque%2Fid%3D`;
+    vi.stubEnv("VITE_API_BASE_URL", base);
+    setCustomerSessionToken("test-session");
+    const fetch = vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response(new Blob(["cover"], { type: "image/jpeg" })),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const create = vi.fn(() => "blob:managed-cover");
+    const revoke = vi.fn();
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static createObjectURL = create;
+        static revokeObjectURL = revoke;
+      },
+    );
+    const { container, rerender, unmount } = render(
+      <VideoPreview poster={poster} />,
+    );
+    expect(container.querySelector("img")).toBeNull();
+    await waitFor(() =>
+      expect(container.querySelector("img")).toHaveAttribute(
+        "src",
+        "blob:managed-cover",
+      ),
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(
+      poster,
+      expect.objectContaining({
+        headers: expect.any(Headers),
+        redirect: "error",
+      }),
+    );
+    expect(
+      new Headers(fetch.mock.calls[0][1].headers).get("Authorization"),
+    ).toBe("Bearer test-session");
+    rerender(<VideoPreview src="/signed-video.mp4" poster={poster} />);
+    expect(container.querySelector("video")).toHaveAttribute(
+      "poster",
+      "blob:managed-cover",
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(revoke).toHaveBeenCalledWith("blob:managed-cover");
+  });
+
+  it("快速切回封面 A 时，等待新响应期间不复用已释放的地址", async () => {
+    const a = "/api/viral/covers/douyin/a";
+    const b = "/api/viral/covers/douyin/b";
+    let finishOld!: (response: Response) => void;
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(new Blob(["first"])))
+      .mockReturnValueOnce(
+        new Promise<Response>((resolve) => {
+          finishOld = resolve;
+        }),
+      )
+      .mockResolvedValueOnce(new Response(new Blob(["second"])));
+    vi.stubGlobal("fetch", fetch);
+    const revoke = vi.fn();
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static createObjectURL = vi
+          .fn()
+          .mockReturnValueOnce("blob:first")
+          .mockReturnValueOnce("blob:second");
+        static revokeObjectURL = revoke;
+      },
+    );
+    const { container, rerender } = render(<VideoPreview poster={a} />);
+    await waitFor(() =>
+      expect(container.querySelector("img")).toHaveAttribute(
+        "src",
+        "blob:first",
+      ),
+    );
+    rerender(<VideoPreview poster={b} />);
+    expect(revoke).toHaveBeenCalledWith("blob:first");
+    rerender(<VideoPreview poster={a} />);
+    expect(fetch.mock.calls[1][1].signal.aborted).toBe(true);
+    expect(container.querySelector("img")).toBeNull();
+    await waitFor(() =>
+      expect(container.querySelector("img")).toHaveAttribute(
+        "src",
+        "blob:second",
+      ),
+    );
+    await act(async () => finishOld(new Response(new Blob(["old"]))));
+    expect(container.querySelector("img")).toHaveAttribute(
+      "src",
+      "blob:second",
+    );
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    "https://images.example.com/api/viral/covers/douyin/v1",
+    "//images.example.com/api/viral/covers/douyin/v1",
+    "https://studio.example.com/api/viral/covers/douyin/v1",
+    "/api/control/viral/covers/douyin/v1",
+    "/api/viral/videos/media/file?sig=demo",
+    "/api/viral/covers/unknown/v1",
+    "/api/viral/covers/douyin/",
+    "/api/viral/covers/douyin/%2e%2e/../../auth/me",
+    "/api/viral/covers/douyin/value%2F..%2Fother",
+    "/api/viral/covers/douyin/.\t./.\t./.\t./auth/me",
+    "/api/viral/covers/douyin/v1?redirect=/api/auth/me",
+  ])("非工作台封面不附带凭据 %s", (poster) => {
+    vi.stubEnv("VITE_API_BASE_URL", "https://studio.example.com/backend");
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    setCustomerSessionToken("test-session");
+    const { container } = render(<VideoPreview poster={poster} />);
+    expect(container.querySelector("img")).toHaveAttribute("src", poster);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("封面无权限时显示不可用提示并通知调用方，切换来源后恢复", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(null, { status: 404 })),
+    );
+    const onError = vi.fn();
+    const view = render(
+      <VideoPreview
+        poster="/api/viral/covers/douyin/v1"
+        onPosterError={onError}
+      />,
+    );
+    expect(await screen.findByText("预览图暂不可用")).toBeInTheDocument();
+    expect(onError).toHaveBeenCalledOnce();
+    view.rerender(<VideoPreview poster="/local.jpg" alt="本地封面" />);
+    expect(screen.getByRole("img", { name: "本地封面" })).toHaveAttribute(
+      "src",
+      "/local.jpg",
+    );
+  });
+
+  it("读取封面期间切换工作区，丢弃旧响应且停止读取", async () => {
+    setCustomerSessionToken("test-session");
+    let finish!: (value: Blob) => void;
+    const response = new Response();
+    vi.spyOn(response, "blob").mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => response);
+    vi.stubGlobal("fetch", fetch);
+    const create = vi.fn(() => "blob:old-cover");
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static createObjectURL = create;
+      },
+    );
+    render(<VideoPreview poster="/api/viral/covers/douyin/v1" />);
+    await waitFor(() => expect(response.blob).toHaveBeenCalledOnce());
+    setCustomerSessionToken("next-session");
+    expect(fetch.mock.calls[0][1].signal?.aborted).toBe(true);
+    finish(new Blob(["old"]));
+    expect(await screen.findByText("预览图暂不可用")).toBeInTheDocument();
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("lets fixed thumbnail cards control the preview dimensions", () => {
     const { container } = render(
       <Media alt="素材预览" fitContainer aspectRatio="adaptive" />,

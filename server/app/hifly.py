@@ -313,6 +313,9 @@ _VENDOR_STATUS_NAMES: dict[int, VendorTaskStatus] = {
 
 
 def _vendor_status(status: Any) -> VendorTaskStatus:
+    # 不能把异常的小数状态截断成成功或失败，避免据此结算或释放。
+    if isinstance(status, bool) or not isinstance(status, (int, str)):
+        return "UNKNOWN"
     try:
         return _VENDOR_STATUS_NAMES[int(status)]
     except (KeyError, TypeError, ValueError):

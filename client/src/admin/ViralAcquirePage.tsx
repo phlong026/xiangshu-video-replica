@@ -10,7 +10,15 @@
  *   网格 = 最近入库（最新在前），与客户爆款卡同款视觉、不显示来源分类角标。
  * - 已上架卡片提供「下架」（复用 curation hide：客户列表与首页同时摘除）。
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   type AdminViralLinkOverrides,
   type AdminViralLinkResolveResult,
@@ -36,7 +44,129 @@ const PLATFORM_LABELS: Record<CollectedViralVideo["platform"], string> = {
 
 const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
 
+const metricFields = [
+  ["likes", "点赞"],
+  ["comments", "评论"],
+  ["shares", "转发"],
+  ["collects", "收藏"],
+] as const;
+type Metric = (typeof metricFields)[number][0];
+type InteractionDraft = Record<Metric | "tags", string>;
+
+function interactionDraft(
+  resolved?: AdminViralLinkResolveResult,
+): InteractionDraft {
+  return {
+    likes: String(resolved?.likes ?? ""),
+    comments: String(resolved?.comments ?? ""),
+    shares: String(resolved?.shares ?? ""),
+    collects: String(resolved?.collects ?? ""),
+    tags: resolved?.tags.join(" ") ?? "",
+  };
+}
+
+function readMetrics(draft: InteractionDraft) {
+  const metrics: Partial<Record<Metric, number>> = {};
+  for (const [field] of metricFields) {
+    const raw = draft[field];
+    const value = Number(raw);
+    if (raw.trim() && Number.isFinite(value) && value >= 0) {
+      metrics[field] = Math.round(value);
+    }
+  }
+  return metrics;
+}
+
+function AcquireDialog({
+  title,
+  busy = false,
+  onClose,
+  children,
+}: {
+  title: string;
+  busy?: boolean;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: 遮罩通过点击关闭，键盘可用 Escape 或对话框内关闭按钮。
+    <div
+      className="viral-acquire-modal-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !busy) onClose();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !busy) onClose();
+      }}
+      role="presentation"
+    >
+      <div
+        aria-label={title}
+        aria-modal="true"
+        className="viral-acquire-modal"
+        role="dialog"
+      >
+        <div className="viral-acquire-modal-head">
+          <h3>{title}</h3>
+          <button
+            aria-label="关闭"
+            className="viral-acquire-modal-close"
+            disabled={busy}
+            type="button"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function InteractionFields({
+  draft,
+  onChange,
+  disabled,
+}: {
+  draft: InteractionDraft;
+  onChange: Dispatch<SetStateAction<InteractionDraft>>;
+  disabled: boolean;
+}) {
+  const change = (field: keyof InteractionDraft, value: string) =>
+    onChange((current) => ({ ...current, [field]: value }));
+  return (
+    <>
+      {metricFields.map(([field, label]) => (
+        <label key={field}>
+          {label}
+          <input
+            disabled={disabled}
+            inputMode="numeric"
+            min={0}
+            placeholder="选填"
+            type="number"
+            value={draft[field]}
+            onChange={(event) => change(field, event.target.value)}
+          />
+        </label>
+      ))}
+      <label className="viral-acquire-grow">
+        标签
+        <input
+          disabled={disabled}
+          maxLength={300}
+          placeholder="选填，如 #探店 #vlog"
+          value={draft.tags}
+          onChange={(event) => change("tags", event.target.value)}
+        />
+      </label>
+    </>
+  );
+}
+
 function formatDuration(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return "—";
   const totalSeconds = Math.max(0, Math.round(durationMs / 1000));
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
@@ -156,9 +286,11 @@ function AcquireVideoCard({
         <span className="viral-card-platform">
           {PLATFORM_LABELS[video.platform] ?? video.platform}
         </span>
-        <span className="viral-card-duration">
-          {formatDuration(video.duration_ms)}
-        </span>
+        {video.duration_ms > 0 ? (
+          <span className="viral-card-duration">
+            {formatDuration(video.duration_ms)}
+          </span>
+        ) : null}
         <span className={`viral-card-cache is-${status.tone}`}>
           {status.label}
         </span>
@@ -339,18 +471,12 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
   const [curateTarget, setCurateTarget] = useState<CollectedViralVideo | null>(
     null,
   );
-  const [modalOpen, setModalOpen] = useState(false);
   // 链接采集确认弹窗：解析预检结果 + 可改可补的字段。
   const [linkResolve, setLinkResolve] =
     useState<AdminViralLinkResolveResult | null>(null);
-  const [linkModalOpen, setLinkModalOpen] = useState(false);
   const [linkEditTitle, setLinkEditTitle] = useState("");
   const [linkEditAuthor, setLinkEditAuthor] = useState("");
-  const [linkEditLikes, setLinkEditLikes] = useState("");
-  const [linkEditComments, setLinkEditComments] = useState("");
-  const [linkEditShares, setLinkEditShares] = useState("");
-  const [linkEditCollects, setLinkEditCollects] = useState("");
-  const [linkEditTags, setLinkEditTags] = useState("");
+  const [linkInteraction, setLinkInteraction] = useState(interactionDraft);
   // 详情弹窗：视频预览（媒体就绪时）+ 完整字段。
   const [detailVideo, setDetailVideo] = useState<CollectedViralVideo | null>(
     null,
@@ -371,11 +497,7 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
   const [uploadAuthor, setUploadAuthor] = useState("");
   const [uploadVerified, setUploadVerified] = useState(false);
   const [uploadPublished, setUploadPublished] = useState("");
-  const [uploadLikes, setUploadLikes] = useState("");
-  const [uploadComments, setUploadComments] = useState("");
-  const [uploadShares, setUploadShares] = useState("");
-  const [uploadCollects, setUploadCollects] = useState("");
-  const [uploadTags, setUploadTags] = useState("");
+  const [uploadInteraction, setUploadInteraction] = useState(interactionDraft);
   const [uploadBusy, setUploadBusy] = useState(false);
   const linkKeyRef = useRef(crypto.randomUUID());
   const uploadKeyRef = useRef(crypto.randomUUID());
@@ -398,7 +520,6 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
   }, [reload]);
 
   const closeUploadModal = useCallback(() => {
-    setModalOpen(false);
     setModalFile(null);
     setProbe(null);
     setProbeFailed(false);
@@ -407,11 +528,7 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
     setUploadAuthor("");
     setUploadVerified(false);
     setUploadPublished("");
-    setUploadLikes("");
-    setUploadComments("");
-    setUploadShares("");
-    setUploadCollects("");
-    setUploadTags("");
+    setUploadInteraction(interactionDraft());
   }, []);
 
   const submitLink = async () => {
@@ -427,16 +544,7 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
       setLinkResolve(resolved);
       setLinkEditTitle(resolved.title);
       setLinkEditAuthor(resolved.author);
-      setLinkEditLikes(resolved.likes == null ? "" : String(resolved.likes));
-      setLinkEditComments(
-        resolved.comments == null ? "" : String(resolved.comments),
-      );
-      setLinkEditShares(resolved.shares == null ? "" : String(resolved.shares));
-      setLinkEditCollects(
-        resolved.collects == null ? "" : String(resolved.collects),
-      );
-      setLinkEditTags(resolved.tags.join(" "));
-      setLinkModalOpen(true);
+      setLinkInteraction(interactionDraft(resolved));
     } catch (cause) {
       setError(adminActivationErrorMessage(cause, "链接解析失败"));
     } finally {
@@ -459,23 +567,8 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
       ) {
         overrides.author = linkEditAuthor.trim();
       }
-      const metric = (raw: string) => {
-        const value = Number(raw);
-        return raw.trim() && Number.isFinite(value) && value >= 0
-          ? Math.round(value)
-          : undefined;
-      };
-      const linkMetrics = [
-        ["likes", linkEditLikes],
-        ["comments", linkEditComments],
-        ["shares", linkEditShares],
-        ["collects", linkEditCollects],
-      ] as const;
-      for (const [field, raw] of linkMetrics) {
-        const value = metric(raw);
-        if (value !== undefined) overrides[field] = value;
-      }
-      const tags = linkEditTags
+      Object.assign(overrides, readMetrics(linkInteraction));
+      const tags = linkInteraction.tags
         .split(/[\s,，#]+/)
         .map((tag) => tag.trim().replace(/^#/, ""))
         .filter(Boolean);
@@ -524,7 +617,6 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
     setModalFile(file);
     setProbe(null);
     setProbeFailed(false);
-    setModalOpen(true);
     void probeVideoFile(file)
       .then(setProbe)
       .catch(() => setProbeFailed(true));
@@ -547,23 +639,13 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
       if (uploadAuthor.trim()) data.set("author", uploadAuthor.trim());
       data.set("verified", uploadVerified ? "true" : "false");
       if (uploadPublished) data.set("published_display", uploadPublished);
-      const metric = (raw: string) => {
-        const value = Number(raw);
-        return raw.trim() && Number.isFinite(value) && value >= 0
-          ? String(Math.round(value))
-          : "";
-      };
-      const metricFields = [
-        ["likes", uploadLikes],
-        ["comments", uploadComments],
-        ["shares", uploadShares],
-        ["collects", uploadCollects],
-      ] as const;
-      for (const [field, raw] of metricFields) {
-        const value = metric(raw);
-        if (value) data.set(field, value);
+      for (const [field, value] of Object.entries(
+        readMetrics(uploadInteraction),
+      )) {
+        data.set(field, String(value));
       }
-      if (uploadTags.trim()) data.set("tags", uploadTags.trim());
+      if (uploadInteraction.tags.trim())
+        data.set("tags", uploadInteraction.tags.trim());
       await adminUploadViralVideo(data, uploadKeyRef.current);
       uploadKeyRef.current = crypto.randomUUID();
       closeUploadModal();
@@ -612,15 +694,10 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
   };
 
   const closeLinkModal = useCallback(() => {
-    setLinkModalOpen(false);
     setLinkResolve(null);
     setLinkEditTitle("");
     setLinkEditAuthor("");
-    setLinkEditLikes("");
-    setLinkEditComments("");
-    setLinkEditShares("");
-    setLinkEditCollects("");
-    setLinkEditTags("");
+    setLinkInteraction(interactionDraft());
   }, []);
 
   const openDetail = useCallback(async (video: CollectedViralVideo) => {
@@ -764,46 +841,19 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
         </div>
       )}
 
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: 遮罩是 aria-modal dialog 模式的标准视觉层，键盘经 Esc 与对话框内控件交互 */}
-      <div
-        className="viral-acquire-modal-backdrop"
-        hidden={!modalOpen}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !uploadBusy) closeUploadModal();
-        }}
-        onClick={(event) => {
-          if (event.target === event.currentTarget && !uploadBusy) {
-            closeUploadModal();
-          }
-        }}
-        role="presentation"
-      >
-        <div
-          aria-label="上传视频 · 补充信息"
-          aria-modal="true"
-          className="viral-acquire-modal"
-          role="dialog"
+      {modalFile ? (
+        <AcquireDialog
+          title="上传视频 · 补充信息"
+          busy={uploadBusy}
+          onClose={closeUploadModal}
         >
-          <div className="viral-acquire-modal-head">
-            <h3>上传视频 · 补充信息</h3>
-            <button
-              aria-label="关闭"
-              className="viral-acquire-modal-close"
-              disabled={uploadBusy}
-              type="button"
-              onClick={closeUploadModal}
-            >
-              ×
-            </button>
+          <div className="viral-acquire-file">
+            <span>{modalFile.name}</span>
+            <span className="viral-acquire-file-size">
+              {formatFileSize(modalFile.size)}
+            </span>
           </div>
-          {modalFile ? (
-            <div className="viral-acquire-file">
-              <span>{modalFile.name}</span>
-              <span className="viral-acquire-file-size">
-                {formatFileSize(modalFile.size)}
-              </span>
-            </div>
-          ) : null}
+
           <div className="viral-acquire-section">自动识别</div>
           <div className="viral-acquire-auto">
             <div className="viral-acquire-thumb">
@@ -884,64 +934,11 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
             </label>
           </div>
           <div className="viral-acquire-fields">
-            <label>
-              点赞
-              <input
-                disabled={uploadBusy}
-                inputMode="numeric"
-                min={0}
-                placeholder="选填"
-                type="number"
-                value={uploadLikes}
-                onChange={(event) => setUploadLikes(event.target.value)}
-              />
-            </label>
-            <label>
-              评论
-              <input
-                disabled={uploadBusy}
-                inputMode="numeric"
-                min={0}
-                placeholder="选填"
-                type="number"
-                value={uploadComments}
-                onChange={(event) => setUploadComments(event.target.value)}
-              />
-            </label>
-            <label>
-              转发
-              <input
-                disabled={uploadBusy}
-                inputMode="numeric"
-                min={0}
-                placeholder="选填"
-                type="number"
-                value={uploadShares}
-                onChange={(event) => setUploadShares(event.target.value)}
-              />
-            </label>
-            <label>
-              收藏
-              <input
-                disabled={uploadBusy}
-                inputMode="numeric"
-                min={0}
-                placeholder="选填"
-                type="number"
-                value={uploadCollects}
-                onChange={(event) => setUploadCollects(event.target.value)}
-              />
-            </label>
-            <label className="viral-acquire-grow">
-              标签
-              <input
-                disabled={uploadBusy}
-                maxLength={300}
-                placeholder="选填，如 #探店 #vlog"
-                value={uploadTags}
-                onChange={(event) => setUploadTags(event.target.value)}
-              />
-            </label>
+            <InteractionFields
+              disabled={uploadBusy}
+              draft={uploadInteraction}
+              onChange={setUploadInteraction}
+            />
           </div>
           <div className="viral-acquire-modal-actions">
             <button
@@ -961,279 +958,161 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
               {uploadBusy ? "上传处理中…" : "确认上传入库"}
             </button>
           </div>
-        </div>
-      </div>
+        </AcquireDialog>
+      ) : null}
 
-      {/* 链接采集确认弹窗：解析预检结果展示 + 可改可补统计，确认后入库。 */}
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: 遮罩是 aria-modal dialog 模式的标准视觉层，键盘经 Esc 与对话框内控件交互 */}
-      <div
-        className="viral-acquire-modal-backdrop"
-        hidden={!linkModalOpen}
-        onClick={(event) => {
-          if (event.target === event.currentTarget && !linkBusy) {
-            closeLinkModal();
-          }
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !linkBusy) closeLinkModal();
-        }}
-        role="presentation"
-      >
-        <div
-          aria-label="链接采集 · 确认信息"
-          aria-modal="true"
-          className="viral-acquire-modal"
-          role="dialog"
+      {linkResolve ? (
+        <AcquireDialog
+          title="链接采集 · 确认信息"
+          busy={linkBusy}
+          onClose={closeLinkModal}
         >
-          <div className="viral-acquire-modal-head">
-            <h3>链接采集 · 确认信息</h3>
+          <div className="um-auto">
+            <div className="viral-acquire-thumb">
+              {linkResolve.coverUrl ? (
+                <img alt="" src={linkResolve.coverUrl} />
+              ) : (
+                <span aria-hidden="true">▶</span>
+              )}
+            </div>
+            <div>
+              <div className="viral-acquire-facts">
+                {PLATFORM_LABELS[linkResolve.platform] ?? linkResolve.platform}{" "}
+                ·{" "}
+                {linkResolve.durationMs > 0
+                  ? formatDuration(linkResolve.durationMs)
+                  : "时长待转存后识别"}
+              </div>
+              <div className="viral-acquire-facts-sub">
+                解析结果已按上游返回预填；统计缺失时可手动补填后入库.
+              </div>
+            </div>
+          </div>
+          <div className="viral-acquire-fields" style={{ marginTop: 14 }}>
+            <label className="viral-acquire-grow">
+              视频标题
+              <input
+                disabled={linkBusy}
+                maxLength={200}
+                value={linkEditTitle}
+                onChange={(event) => setLinkEditTitle(event.target.value)}
+              />
+            </label>
+            <label>
+              作者
+              <input
+                disabled={linkBusy}
+                maxLength={120}
+                value={linkEditAuthor}
+                onChange={(event) => setLinkEditAuthor(event.target.value)}
+              />
+            </label>
+          </div>
+          <div className="viral-acquire-fields" style={{ marginTop: 12 }}>
+            <InteractionFields
+              disabled={linkBusy}
+              draft={linkInteraction}
+              onChange={setLinkInteraction}
+            />
+          </div>
+          <div className="viral-acquire-modal-actions">
             <button
-              aria-label="关闭"
-              className="viral-acquire-modal-close"
+              className="viral-acquire-cancel"
               disabled={linkBusy}
               type="button"
               onClick={closeLinkModal}
             >
-              ×
+              取消
             </button>
-          </div>
-          {linkResolve ? (
-            <>
-              <div className="um-auto">
-                <div className="viral-acquire-thumb">
-                  {linkResolve.coverUrl ? (
-                    <img alt="" src={linkResolve.coverUrl} />
-                  ) : (
-                    <span aria-hidden="true">▶</span>
-                  )}
-                </div>
-                <div>
-                  <div className="viral-acquire-facts">
-                    {PLATFORM_LABELS[linkResolve.platform] ??
-                      linkResolve.platform}{" "}
-                    · {formatDuration(linkResolve.durationMs)}
-                  </div>
-                  <div className="viral-acquire-facts-sub">
-                    解析结果已按上游返回预填；统计缺失时可手动补填后入库.
-                  </div>
-                </div>
-              </div>
-              <div className="viral-acquire-fields" style={{ marginTop: 14 }}>
-                <label className="viral-acquire-grow">
-                  视频标题
-                  <input
-                    disabled={linkBusy}
-                    maxLength={200}
-                    value={linkEditTitle}
-                    onChange={(event) => setLinkEditTitle(event.target.value)}
-                  />
-                </label>
-                <label>
-                  作者
-                  <input
-                    disabled={linkBusy}
-                    maxLength={120}
-                    value={linkEditAuthor}
-                    onChange={(event) => setLinkEditAuthor(event.target.value)}
-                  />
-                </label>
-              </div>
-              <div className="viral-acquire-fields" style={{ marginTop: 12 }}>
-                <label>
-                  点赞
-                  <input
-                    disabled={linkBusy}
-                    inputMode="numeric"
-                    min={0}
-                    placeholder="选填"
-                    type="number"
-                    value={linkEditLikes}
-                    onChange={(event) => setLinkEditLikes(event.target.value)}
-                  />
-                </label>
-                <label>
-                  评论
-                  <input
-                    disabled={linkBusy}
-                    inputMode="numeric"
-                    min={0}
-                    placeholder="选填"
-                    type="number"
-                    value={linkEditComments}
-                    onChange={(event) =>
-                      setLinkEditComments(event.target.value)
-                    }
-                  />
-                </label>
-                <label>
-                  转发
-                  <input
-                    disabled={linkBusy}
-                    inputMode="numeric"
-                    min={0}
-                    placeholder="选填"
-                    type="number"
-                    value={linkEditShares}
-                    onChange={(event) => setLinkEditShares(event.target.value)}
-                  />
-                </label>
-                <label>
-                  收藏
-                  <input
-                    disabled={linkBusy}
-                    inputMode="numeric"
-                    min={0}
-                    placeholder="选填"
-                    type="number"
-                    value={linkEditCollects}
-                    onChange={(event) =>
-                      setLinkEditCollects(event.target.value)
-                    }
-                  />
-                </label>
-                <label className="viral-acquire-grow">
-                  标签
-                  <input
-                    disabled={linkBusy}
-                    maxLength={300}
-                    placeholder="选填，如 #探店 #vlog"
-                    value={linkEditTags}
-                    onChange={(event) => setLinkEditTags(event.target.value)}
-                  />
-                </label>
-              </div>
-              <div className="viral-acquire-modal-actions">
-                <button
-                  className="viral-acquire-cancel"
-                  disabled={linkBusy}
-                  type="button"
-                  onClick={closeLinkModal}
-                >
-                  取消
-                </button>
-                <button
-                  className="viral-acquire-confirm"
-                  disabled={linkBusy}
-                  type="button"
-                  onClick={() => void confirmLinkImport()}
-                >
-                  {linkBusy ? "入库处理中…" : "确认采集入库"}
-                </button>
-              </div>
-            </>
-          ) : null}
-        </div>
-      </div>
-
-      {/* 详情弹窗：媒体就绪时播放预览 + 完整字段。 */}
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: 遮罩是 aria-modal dialog 模式的标准视觉层，键盘经 Esc 与对话框内控件交互 */}
-      <div
-        className="viral-acquire-modal-backdrop"
-        hidden={!detailVideo}
-        onClick={(event) => {
-          if (event.target === event.currentTarget) setDetailVideo(null);
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") setDetailVideo(null);
-        }}
-        role="presentation"
-      >
-        <div
-          aria-label="视频详情"
-          aria-modal="true"
-          className="viral-acquire-modal"
-          role="dialog"
-        >
-          <div className="viral-acquire-modal-head">
-            <h3>视频详情</h3>
             <button
-              aria-label="关闭"
-              className="viral-acquire-modal-close"
+              className="viral-acquire-confirm"
+              disabled={linkBusy}
               type="button"
-              onClick={() => setDetailVideo(null)}
+              onClick={() => void confirmLinkImport()}
             >
-              ×
+              {linkBusy ? "入库处理中…" : "确认采集入库"}
             </button>
           </div>
-          {detailVideo ? (
-            <>
-              {detailPreviewUrl ? (
-                <VideoPreview
-                  controls
-                  playsInline
-                  src={detailPreviewUrl}
-                  style={{
-                    background: "#000",
-                    borderRadius: 10,
-                    maxHeight: 380,
-                    width: "100%",
-                  }}
-                />
-              ) : (
-                <div
-                  className="viral-acquire-thumb"
-                  style={{ height: 140, width: "100%" }}
-                >
-                  {detailPreviewError || "…"}
-                </div>
-              )}
-              <div className="um-section">基本信息</div>
-              <table style={{ width: "100%", fontSize: 13 }}>
-                <tbody>
-                  <tr>
-                    <td>标题</td>
-                    <td>{detailVideo.title || detailVideo.video_id}</td>
-                  </tr>
-                  <tr>
-                    <td>平台 / 作者</td>
-                    <td>
-                      {PLATFORM_LABELS[detailVideo.platform] ??
-                        detailVideo.platform}{" "}
-                      · {detailVideo.author || "佚名"}
-                      {detailVideo.verified ? " ✓" : ""}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td>时长 / 发布时间</td>
-                    <td>
-                      {formatDuration(detailVideo.duration_ms)}
-                      {detailVideo.published_display
-                        ? ` · ${detailVideo.published_display}`
-                        : ""}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td>转存状态</td>
-                    <td>{cardStatus(detailVideo).label}</td>
-                  </tr>
-                  <tr>
-                    <td>点赞 / 评论</td>
-                    <td>
-                      {formatCount(detailVideo.likes)} /{" "}
-                      {formatCount(detailVideo.comments)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td>转发 / 收藏</td>
-                    <td>
-                      {formatCount(detailVideo.shares)} /{" "}
-                      {formatCount(detailVideo.collects)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td>标签</td>
-                    <td>
-                      {detailVideo.tags && detailVideo.tags.length > 0
-                        ? detailVideo.tags.map((tag) => `#${tag}`).join(" ")
-                        : "—"}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </>
-          ) : null}
-        </div>
-      </div>
+        </AcquireDialog>
+      ) : null}
+
+      {detailVideo ? (
+        <AcquireDialog title="视频详情" onClose={() => setDetailVideo(null)}>
+          {detailPreviewUrl ? (
+            <VideoPreview
+              controls
+              playsInline
+              src={detailPreviewUrl}
+              style={{
+                background: "#000",
+                borderRadius: 10,
+                maxHeight: 380,
+                width: "100%",
+              }}
+            />
+          ) : (
+            <div
+              className="viral-acquire-thumb"
+              style={{ height: 140, width: "100%" }}
+            >
+              {detailPreviewError || "…"}
+            </div>
+          )}
+          <div className="um-section">基本信息</div>
+          <table style={{ width: "100%", fontSize: 13 }}>
+            <tbody>
+              <tr>
+                <td>标题</td>
+                <td>{detailVideo.title || detailVideo.video_id}</td>
+              </tr>
+              <tr>
+                <td>平台 / 作者</td>
+                <td>
+                  {PLATFORM_LABELS[detailVideo.platform] ??
+                    detailVideo.platform}{" "}
+                  · {detailVideo.author || "佚名"}
+                  {detailVideo.verified ? " ✓" : ""}
+                </td>
+              </tr>
+              <tr>
+                <td>时长 / 发布时间</td>
+                <td>
+                  {formatDuration(detailVideo.duration_ms)}
+                  {detailVideo.published_display
+                    ? ` · ${detailVideo.published_display}`
+                    : ""}
+                </td>
+              </tr>
+              <tr>
+                <td>转存状态</td>
+                <td>{cardStatus(detailVideo).label}</td>
+              </tr>
+              <tr>
+                <td>点赞 / 评论</td>
+                <td>
+                  {formatCount(detailVideo.likes)} /{" "}
+                  {formatCount(detailVideo.comments)}
+                </td>
+              </tr>
+              <tr>
+                <td>转发 / 收藏</td>
+                <td>
+                  {formatCount(detailVideo.shares)} /{" "}
+                  {formatCount(detailVideo.collects)}
+                </td>
+              </tr>
+              <tr>
+                <td>标签</td>
+                <td>
+                  {detailVideo.tags && detailVideo.tags.length > 0
+                    ? detailVideo.tags.map((tag) => `#${tag}`).join(" ")
+                    : "—"}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </AcquireDialog>
+      ) : null}
     </section>
   );
 }

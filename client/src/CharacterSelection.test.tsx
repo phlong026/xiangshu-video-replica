@@ -125,6 +125,253 @@ describe("CharacterSelection", () => {
     expect(api.chooseProjectMainCharacterVersion).not.toHaveBeenCalled();
   });
 
+  // 回归：一键复刻要到首帧阶段才把角色写到项目上，在拆解阶段失败的管线从没写过。
+  // 客户从任务详情打开原项目转手动时，页面上没有任何角色——一键能选基础形象，
+  // 手动页却只列场景形象，账号没有场景形象时就是死路。
+  it("一键冻结的基础形象在 sceneOnly 下也列入并自动选中，只做一次", async () => {
+    const onVersionChange = vi.fn();
+    render(
+      <CharacterSelection
+        onVersionChange={onVersionChange}
+        preferredVersionId={option.character_version_id}
+        projectId="scene"
+        sceneOnly
+        variant="inline"
+      />,
+    );
+    const dropdown = await screen.findByRole("combobox", {
+      name: "人物场景形象",
+    });
+    await waitFor(() =>
+      expect(dropdown).toHaveValue(option.character_version_id),
+    );
+    expect(
+      within(dropdown).getByRole("option", {
+        name: "林夏 · 人物基准：乡墅项目管理专家 · V3",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("请到人物库创建并发布人物场景形象。"),
+    ).not.toBeInTheDocument();
+    expect(api.chooseProjectMainCharacterVersion).toHaveBeenCalledWith(
+      "scene",
+      option.character_version_id,
+    );
+    expect(onVersionChange).toHaveBeenLastCalledWith(selected);
+    expect(api.chooseProjectMainCharacterVersion).toHaveBeenCalledTimes(1);
+    expect(dropdown).not.toHaveTextContent("已失效");
+  });
+
+  it("项目上已经是一键冻结的基础形象时直接恢复，不再写库", async () => {
+    vi.mocked(api.getProjectMainCharacter).mockResolvedValue(selected);
+    vi.mocked(api.listProjectCharacterVersions).mockResolvedValue([
+      option,
+      sceneOption,
+    ]);
+    const onVersionChange = vi.fn();
+    render(
+      <CharacterSelection
+        onVersionChange={onVersionChange}
+        preferredVersionId={option.character_version_id}
+        projectId="scene"
+        sceneOnly
+        variant="inline"
+      />,
+    );
+    const dropdown = await screen.findByRole("combobox", {
+      name: "人物场景形象",
+    });
+    await screen.findByRole("option", { name: /工地巡检/ });
+    await waitFor(() =>
+      expect(dropdown).toHaveValue(option.character_version_id),
+    );
+    expect(dropdown).not.toHaveTextContent("已失效");
+    expect(api.chooseProjectMainCharacterVersion).not.toHaveBeenCalled();
+    expect(onVersionChange).toHaveBeenLastCalledWith(selected);
+  });
+
+  // 人物面板不等「这个项目有没有一键记录」的查询：先照常恢复项目上的角色，
+  // 查到沿用版本再认，恢复不重跑。
+  it("沿用版本在恢复之后才到时，项目上已是该版本就直接认回，不写库", async () => {
+    vi.mocked(api.getProjectMainCharacter).mockResolvedValue(selected);
+    vi.mocked(api.listProjectCharacterVersions).mockResolvedValue([
+      option,
+      sceneOption,
+    ]);
+    const onVersionChange = vi.fn();
+    const view = render(
+      <CharacterSelection
+        onVersionChange={onVersionChange}
+        projectId="scene"
+        sceneOnly
+        variant="inline"
+      />,
+    );
+    const dropdown = await screen.findByRole("combobox", {
+      name: "人物场景形象",
+    });
+    await screen.findByRole("option", { name: /工地巡检/ });
+    expect(dropdown).toHaveValue("");
+    view.rerender(
+      <CharacterSelection
+        onVersionChange={onVersionChange}
+        preferredVersionId={option.character_version_id}
+        projectId="scene"
+        sceneOnly
+        variant="inline"
+      />,
+    );
+    await waitFor(() =>
+      expect(dropdown).toHaveValue(option.character_version_id),
+    );
+    expect(api.chooseProjectMainCharacterVersion).not.toHaveBeenCalled();
+    expect(api.getProjectMainCharacter).toHaveBeenCalledTimes(1);
+    expect(onVersionChange).toHaveBeenLastCalledWith(selected);
+  });
+
+  // 自动换角色会让用旧角色出的已确认首帧过期：项目上已有别的角色时不替换，沿用
+  // 版本留在下拉里由客户手选。
+  it("项目上是别的角色时不替换，沿用版本留在下拉里由客户手选", async () => {
+    vi.mocked(api.getProjectMainCharacter).mockResolvedValue({
+      ...selected,
+      character_version_id: "character-version-other",
+    });
+    vi.mocked(api.listProjectCharacterVersions).mockResolvedValue([
+      option,
+      sceneOption,
+    ]);
+    render(
+      <CharacterSelection
+        preferredVersionId={option.character_version_id}
+        projectId="scene"
+        sceneOnly
+        variant="inline"
+      />,
+    );
+    const dropdown = await screen.findByRole("combobox", {
+      name: "人物场景形象",
+    });
+    await screen.findByRole("option", { name: /工地巡检/ });
+    expect(api.chooseProjectMainCharacterVersion).not.toHaveBeenCalled();
+    expect(dropdown).toHaveValue("");
+    expect(
+      within(dropdown).getByRole("option", { name: /人物基准/ }),
+    ).toBeInTheDocument();
+    // 客户手选沿用版本：走既有的「选择即落库」。
+    fireEvent.change(dropdown, {
+      target: { value: option.character_version_id },
+    });
+    await waitFor(() =>
+      expect(api.chooseProjectMainCharacterVersion).toHaveBeenCalledWith(
+        "scene",
+        option.character_version_id,
+      ),
+    );
+  });
+
+  it("一键冻结的版本已不可用时照常列出场景形象，不自动选中", async () => {
+    vi.mocked(api.listProjectCharacterVersions).mockResolvedValue([
+      sceneOption,
+    ]);
+    render(
+      <CharacterSelection
+        preferredVersionId="character-version-gone"
+        projectId="scene"
+        sceneOnly
+        variant="inline"
+      />,
+    );
+    const dropdown = await screen.findByRole("combobox", {
+      name: "人物场景形象",
+    });
+    await screen.findByRole("option", { name: /工地巡检/ });
+    expect(dropdown).toHaveValue("");
+    expect(
+      within(dropdown).queryByRole("option", { name: /人物基准/ }),
+    ).not.toBeInTheDocument();
+    expect(api.chooseProjectMainCharacterVersion).not.toHaveBeenCalled();
+  });
+
+  // 读取项目主角色失败时，项目上有没有客户手选的场景形象是未知的：这时不能改绑
+  // （与自动预选的守卫同一口径）。
+  it("读取项目主角色失败时不沿用，避免覆盖未知的选择", async () => {
+    vi.mocked(api.getProjectMainCharacter).mockRejectedValue(
+      new Error("读取失败"),
+    );
+    render(
+      <CharacterSelection
+        preferredVersionId={option.character_version_id}
+        projectId="scene"
+        sceneOnly
+        variant="inline"
+      />,
+    );
+    await screen.findByText("读取失败");
+    await screen.findByRole("option", { name: /人物基准/ });
+    expect(api.chooseProjectMainCharacterVersion).not.toHaveBeenCalled();
+  });
+
+  // 换项目后的同一帧里，沿用 effect 读到的还是上一个项目的恢复结果。新项目自己
+  // 的角色没读完之前不能沿用，否则会盖掉它已有的场景形象。
+  it("已挂载时换项目，等新项目自己的角色读完再判断，不盖掉它已有的场景形象", async () => {
+    const sceneSelected: api.ProjectMainCharacter = {
+      ...selected,
+      character_version_id: sceneOption.character_version_id,
+      character_snapshot: {
+        ...selected.character_snapshot,
+        character_version_id: sceneOption.character_version_id,
+        character_version_number: sceneOption.version_number,
+        persona_id: sceneOption.persona_id,
+        persona_snapshot_json: sceneOption.persona_snapshot_json,
+        published_assets: sceneOption.assets,
+      },
+    };
+    let releaseRestore: (value: api.ProjectMainCharacter | null) => void =
+      () => {};
+    vi.mocked(api.getProjectMainCharacter).mockImplementation((projectId) =>
+      projectId === "scene-b"
+        ? new Promise<api.ProjectMainCharacter | null>((resolve) => {
+            releaseRestore = resolve;
+          })
+        : Promise.resolve(null),
+    );
+    const view = render(
+      <CharacterSelection
+        preferredVersionId={option.character_version_id}
+        projectId="scene-a"
+        sceneOnly
+        variant="inline"
+      />,
+    );
+    const first = await screen.findByRole("combobox", {
+      name: "人物场景形象",
+    });
+    await waitFor(() => expect(first).toHaveValue(option.character_version_id));
+    view.rerender(
+      <CharacterSelection
+        preferredVersionId={option.character_version_id}
+        projectId="scene-b"
+        sceneOnly
+        variant="inline"
+      />,
+    );
+    // 上一个项目的可用列表里也有这个沿用版本：只凭列表早就沿用是错的。
+    await waitFor(() =>
+      expect(api.listProjectCharacterVersions).toHaveBeenCalledWith("scene-b"),
+    );
+    expect(api.chooseProjectMainCharacterVersion).toHaveBeenCalledTimes(1);
+    releaseRestore(sceneSelected);
+    await waitFor(() =>
+      expect(first).toHaveValue(sceneOption.character_version_id),
+    );
+    // 新项目上已有场景形象：恢复它，不再写库。
+    expect(api.chooseProjectMainCharacterVersion).toHaveBeenCalledTimes(1);
+    expect(api.chooseProjectMainCharacterVersion).toHaveBeenCalledWith(
+      "scene-a",
+      option.character_version_id,
+    );
+  });
+
   beforeEach(() => {
     vi.resetAllMocks();
     vi.mocked(api.getProjectMainCharacter).mockResolvedValue(null);
@@ -458,6 +705,107 @@ describe("CharacterSelection", () => {
     ).toBeInTheDocument();
   });
 
+  // 人物被删除/归档/授权失效后，可用列表不再包含快照绑定的版本，但绑定
+  // 行的冻结快照仍在：下拉必须显式标注「已失效」，且不得同时渲染「暂无
+  // 可用场景形象」占位（两个空态分支此前不互斥，会出现自相矛盾的组合）。
+  it("sceneOnly 快照绑定失效时标注已失效且不再渲染空态占位", async () => {
+    const staleSelected: api.ProjectMainCharacter = {
+      ...selected,
+      character_version_id: "character-version-deleted",
+      character_snapshot: {
+        ...selected.character_snapshot,
+        character_version_id: "character-version-deleted",
+        character_version_number: 1,
+        identity: {
+          id: "identity-deleted",
+          display_name: "祥哥",
+          authorization_expires_at: null,
+        },
+        persona_id: "persona-deleted",
+        persona_snapshot_json: sceneOption.persona_snapshot_json,
+        published_assets: [],
+      },
+    };
+    vi.mocked(api.getProjectMainCharacter).mockResolvedValue(staleSelected);
+    // 可用列表里只有当前人物的场景造型，不包含已失效的快照版本。
+    vi.mocked(api.listProjectCharacterVersions).mockResolvedValue([
+      sceneOption,
+    ]);
+
+    render(<CharacterSelection projectId="scene" variant="inline" sceneOnly />);
+
+    const dropdown = await screen.findByRole("combobox", {
+      name: "人物场景形象",
+    });
+    await screen.findByRole("option", { name: /工地巡检/ });
+    expect(
+      within(dropdown).queryByRole("option", { name: "暂无可用场景形象" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dropdown).getByRole("option", { name: "祥哥 · V1（已失效）" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("原场景形象已被删除或授权失效，请重新选择场景形象。"),
+    ).toBeInTheDocument();
+    expect(dropdown).toHaveValue("character-version-deleted");
+  });
+
+  // 真实网络时序：restore 完成到可用列表返回之间存在竞态窗口，此时快照
+  // 绑定是否失效未知——既不能渲染空态占位，也不能提前标注失效。
+  it("sceneOnly 可用列表加载期间不出现空态占位与失效标注", async () => {
+    const restoredSelected: api.ProjectMainCharacter = {
+      ...selected,
+      character_version_id: "character-version-deleted",
+      character_snapshot: {
+        ...selected.character_snapshot,
+        character_version_id: "character-version-deleted",
+        character_version_number: 1,
+        identity: {
+          id: "identity-deleted",
+          display_name: "祥哥",
+          authorization_expires_at: null,
+        },
+        persona_id: "persona-deleted",
+        persona_snapshot_json: sceneOption.persona_snapshot_json,
+        published_assets: [],
+      },
+    };
+    vi.mocked(api.getProjectMainCharacter).mockResolvedValue(restoredSelected);
+    let resolveVersions:
+      | ((versions: api.ProjectCharacterVersionOption[]) => void)
+      | undefined;
+    vi.mocked(api.listProjectCharacterVersions).mockReturnValue(
+      new Promise((resolve) => {
+        resolveVersions = resolve;
+      }),
+    );
+
+    render(<CharacterSelection projectId="scene" variant="inline" sceneOnly />);
+    const dropdown = await screen.findByRole("combobox", {
+      name: "人物场景形象",
+    });
+    await waitFor(() =>
+      expect(dropdown).toHaveValue("character-version-deleted"),
+    );
+    expect(
+      within(dropdown).queryByRole("option", { name: "暂无可用场景形象" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dropdown).getByRole("option", { name: "祥哥 · V1" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/已被删除或授权失效/)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveVersions?.([sceneOption]);
+    });
+    expect(
+      await screen.findByRole("option", { name: "祥哥 · V1（已失效）" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("原场景形象已被删除或授权失效，请重新选择场景形象。"),
+    ).toBeInTheDocument();
+  });
+
   it("restores the frozen role version as soon as the project opens", async () => {
     vi.mocked(api.getProjectMainCharacter).mockResolvedValue(selected);
     const onSelectionChange = vi.fn();
@@ -533,8 +881,10 @@ describe("CharacterSelection", () => {
     ).toBeInTheDocument();
 
     fireEvent.click(optionLabel);
-    const assets = await screen.findByRole("list", { name: "五类已发布资产" });
-    expect(within(assets).getAllByRole("listitem")).toHaveLength(5);
+    const assets = await screen.findByRole("list", { name: "已发布人物资产" });
+    expect(within(assets).getAllByRole("listitem")).toHaveLength(
+      viewTypes.length,
+    );
     expect(within(assets).getByText("正脸近景")).toBeInTheDocument();
     expect(within(assets).getByText("左侧面")).toBeInTheDocument();
   });

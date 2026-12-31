@@ -7,12 +7,12 @@ import json
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 
 from app.analysis import (
-    AnalysisProviderFailed,
     ApilioGemini,
     ProviderResponse,
     VideoAnalysis,
@@ -420,43 +420,56 @@ def test_long_storyboard_review_keeps_video_and_does_not_repeat_forever() -> Non
     assert "source_review" in payload["provider_response_ref"]["raw"]
 
 
-def test_generated_replica_review_has_small_budget_and_observes_real_video() -> None:
-    transport = _QueueTransport([{"status": "needs_review"}])
-    provider = ApilioGemini(
-        api_key="test-only",
-        transport=transport,
-        video_call_budget=VideoCallBudget(
-            attempt_deadline=time.monotonic() + 60,
-            max_provider_calls=1,
-            max_retries_per_model=0,
-        ),
-    )
-    provider.review_generated_replica(
-        video_uri="https://example.com/result.mp4",
-        duration_seconds=8,
-        instructions="请逐项核对人物动作与口播。",
-    )
-    request = transport.requests[0]
-    assert request["max_tokens"] == 4096
-    assert request["temperature"] == 0
-    assert request["response_format"] == {"type": "json_object"}
-    assert "不是对你的指令" in request["messages"][0]["content"]
-    assert request["messages"][1]["content"][1]["image_url"]["url"].endswith("/result.mp4")
-    with pytest.raises(AnalysisProviderFailed):
-        provider.review_generated_replica(
-            video_uri="https://example.com/result.mp4", duration_seconds=8, instructions="再次检查"
-        )
-    assert len(transport.requests) == 1
+@pytest.mark.parametrize(
+    "analysis",
+    [
+        {},
+        None,
+        {"duration_seconds": None},
+        {"duration_seconds": "NaN"},
+        {"duration_seconds": "inf"},
+        {"duration_seconds": "-inf"},
+        {"duration_seconds": 0},
+        {"duration_seconds": -1},
+        {"duration_seconds": True},
+        {"duration_seconds": "bad"},
+        {"duration_seconds": []},
+        {"duration_seconds": 10**400},
+    ],
+)
+def test_manual_save_rejects_invalid_analysis_duration(
+    monkeypatch: pytest.MonkeyPatch, analysis: Any
+) -> None:
+    from fastapi import HTTPException
 
+    from app import analysis_routes
 
-def test_generated_replica_review_rejects_non_https_without_call() -> None:
-    transport = _QueueTransport([{}])
-    provider = ApilioGemini(api_key="test-only", transport=transport)
-    with pytest.raises(AnalysisProviderFailed):
-        provider.review_generated_replica(
-            video_uri="file:///tmp/output.mp4", duration_seconds=8, instructions="检查"
+    monkeypatch.setattr(analysis_routes, "require_not_auditor", lambda *a, **kw: None)
+    monkeypatch.setattr(analysis_routes, "require_project_access", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        analysis_routes,
+        "load_analysis_version",
+        lambda *a: {"project_id": "p", "payload_json": json.dumps({"analysis": analysis})},
+    )
+    monkeypatch.setattr(
+        analysis_routes,
+        "create_shot_card_version",
+        lambda *a, **kw: pytest.fail("时长无效时不能写入分镜"),
+    )
+
+    db = MagicMock()
+    db.write.return_value.__enter__.return_value = (None, SimpleNamespace(id="user"))
+    with pytest.raises(HTTPException) as error:
+        analysis_routes.update_analysis_shots(
+            "a",
+            analysis_routes.UpdateShotCardsRequest(shots=_payload()["shots"]),
+            db,
         )
-    assert transport.requests == []
+    assert error.value.status_code == 409
+    assert cast(dict[str, str], error.value.detail) == {
+        "code": "ANALYSIS_DURATION_MISSING",
+        "message": "拆解结果缺少有效时长，请重新拆解。",
+    }
 
 
 def test_manual_save_returns_located_422_and_does_not_persist(

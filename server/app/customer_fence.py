@@ -30,7 +30,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Annotated
@@ -74,6 +74,7 @@ from app.security_rate_limit import (
     rate_limit_window_seconds,
     record_auth_failure,
 )
+from app.software_licenses import software_license_expired
 
 FENCING_FAILURE_DIMENSION = "session:fencing"
 # CW-078: the API-Key lane is detected by this fixed plaintext scheme prefix, so
@@ -591,6 +592,11 @@ def _verify_api_key_in_transaction(conn: psycopg.Connection, principal: ApiKeyUs
     predicate — a stale BOUND row from a revoked code would otherwise lock
     a legitimate account out of every API key.
     """
+    conn.execute(
+        "SELECT t.id FROM tenants t JOIN tenant_memberships m ON m.tenant_id=t.id "
+        "WHERE m.user_id=%s FOR SHARE OF t",
+        (principal.user_id,),
+    )
     owner = conn.execute(
         "SELECT u.is_active, u.role, "
         "(u.parent_user_id IS NULL OR p.is_active = 1) AS parent_ok, "
@@ -616,6 +622,7 @@ def _verify_api_key_in_transaction(conn: psycopg.Connection, principal: ApiKeyUs
         or not owner[3]
         or key is None
         or key[0]
+        or software_license_expired(conn, principal.user_id)
     ):
         # 授权链被拒（母账号封禁 / 激活码吊销）时留一条可诊断的 warn：
         # 对外仍是单一失败答案 API_KEY_INVALID，但「API 客户端批量 401」
@@ -800,28 +807,44 @@ def get_business_db(request: Request) -> BusinessDb:
     )
 
 
+def _require_customer_database_configured() -> None:
+    if _customer_database_configured():
+        return
+    # CW-025: internal lane 直接从 DB_PATH_ENV 读取，不经过 resolve_database_config()。
+    # resolve_database_config() 全环境 fail-closed 后不再支持 SQLite/DB_PATH；
+    # 内部 P0 遗留逻辑（internal/desktop lane）保留 DB_PATH 通道，
+    # 归 CW-030/CW-040 后续处理。
+    raise HTTPException(
+        503,
+        detail={
+            "code": "DATABASE_NOT_CONFIGURED",
+            "message": "The internal SQLite lane is retired (CW-042-b); "
+            "configure VIDEO_REPLICA_DATABASE_URL.",
+        },
+    )
+
+
 def get_business_read_conn() -> Iterator[BusinessConnection]:
     """A mode-resolved request-scoped connection for read-side dependencies
-    (storage / image provider / character storage). On the customer lane the
-    fenced transaction's PostgreSQL connection is reused; on the internal lane
-    a SQLite connection from the env path. The storage/provider dependencies
-    must never resolve the legacy ``get_database`` independently — that opens
-    only the SQLite path and 503s on a PG-only production (PR #56 P1)."""
-    if not _customer_database_configured():
-        # CW-025: internal lane 直接从 DB_PATH_ENV 读取，不经过 resolve_database_config()。
-        # resolve_database_config() 全环境 fail-closed 后不再支持 SQLite/DB_PATH；
-        # 内部 P0 遗留逻辑（internal/desktop lane）保留 DB_PATH 通道，
-        # 归 CW-030/CW-040 后续处理。
-        raise HTTPException(
-            503,
-            detail={
-                "code": "DATABASE_NOT_CONFIGURED",
-                "message": "The internal SQLite lane is retired (CW-042-b); "
-                "configure VIDEO_REPLICA_DATABASE_URL.",
-            },
-        )
+    (image provider / character storage). On the customer lane the fenced
+    transaction's PostgreSQL connection is reused; on the internal lane a
+    SQLite connection from the env path. The provider dependencies must never
+    resolve the legacy ``get_database`` independently — that opens only the
+    SQLite path and 503s on a PG-only production (PR #56 P1).
+
+    借出的读事务活到响应发完。只在开头读几行配置的依赖（存储适配器）不要用它，
+    改用 ``read_in_short_business_transaction``：上传、转码以分钟计，连接闲置超
+    60 秒会被护栏击杀，已经成功的请求在依赖清理阶段以 500 收场。"""
+    _require_customer_database_configured()
     with pg_transaction() as conn:
         yield BusinessConnection.postgres(conn)
+
+
+def read_in_short_business_transaction[T](read: Callable[[BusinessConnection], T]) -> T:
+    """请求级依赖借连接的方式：短事务里读完配置立即归还，不随请求存活。"""
+    _require_customer_database_configured()
+    with pg_transaction() as conn:
+        return read(BusinessConnection.postgres(conn))
 
 
 BusinessReadConn = Annotated[BusinessConnection, Depends(get_business_read_conn)]

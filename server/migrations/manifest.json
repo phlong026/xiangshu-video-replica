@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261203T1100_replica_pipeline_list_indexes"
+      "20261231T1000_tenants"
     ],
     "parents": {
       "001_core": null,
@@ -220,9 +220,33 @@
       "20261125T1500_billing_review": "20261126T1900_asr_request_aliases",
       "20261126T1900_asr_request_aliases": "20261125T1000_software_licenses",
       "20261203T1000_training_material_cos": "20261125T1500_billing_review",
-      "20261203T1100_replica_pipeline_list_indexes": "20261203T1000_training_material_cos"
+      "20261203T1100_replica_pipeline_list_indexes": "20261203T1000_training_material_cos",
+      "20261205T1000_character_left_45_face_view": "20261203T1100_replica_pipeline_list_indexes",
+      "20261211T1000_training_material_cover": "20261205T1000_character_left_45_face_view",
+      "20261223T1000_training_material_links": "20261211T1000_training_material_cover",
+      "20261224T1000_replica_pipeline_diagnostic_refs": "20261223T1000_training_material_links",
+      "20261225T1100_admin_activity_grants": "20261224T1000_replica_pipeline_diagnostic_refs",
+      "20261225T1400_batch_settlement": "20261225T1100_admin_activity_grants",
+      "20261225T1500_task_wallet_activity": "20261225T1400_batch_settlement",
+      "20261225T1600_task_trace_insert": "20261225T1500_task_wallet_activity",
+      "20261226T0900_admin_insert_cost": "20261225T1600_task_trace_insert",
+      "20261226T1000_billing_task_facts": "20261224T1000_replica_pipeline_diagnostic_refs",
+      "20261226T1000_settlement_keys": "20261226T0900_admin_insert_cost",
+      "20261226T1100_wallet_key_index": "20261226T1000_settlement_keys",
+      "20261226T1200_failure_index": "20261226T1100_wallet_key_index",
+      "20261226T1300_settle_wal": "20261226T1200_failure_index",
+      "20261226T1400_failure_events": "20261226T1300_settle_wal",
+      "20261226T1500_task_time": "20261226T1400_failure_events",
+      "20261226T1600_admin_io": "20261226T1500_task_time",
+      "20261227T0900_video_lookup": "20261226T1600_admin_io",
+      "20261227T1200_admin_read": "20261227T0900_video_lookup",
+      "20261227T1300_merge_admin_billing": [
+        "20261227T1200_admin_read",
+        "20261226T1000_billing_task_facts"
+      ],
+      "20261231T1000_tenants": "20261227T1300_merge_admin_billing"
     },
-    "revision_count": 198
+    "revision_count": 219
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1028,6 +1052,90 @@
     "20261203T1100_replica_pipeline_list_indexes": {
       "file": "versions/20261203T1100_replica_pipeline_list_indexes.py",
       "sha256": "d1200bacec3590eb232b8f389fa907214aefb43a840665f057db86f6b07864ab"
+    },
+    "20261205T1000_character_left_45_face_view": {
+      "file": "versions/20261205T1000_character_left_45_face_view.py",
+      "sha256": "aaf06b2a8be7099cc352a57b4a2438f53afa2ed1e5ba5b9e4299aacafbb0c15b"
+    },
+    "20261211T1000_training_material_cover": {
+      "file": "versions/20261211T1000_training_material_cover.py",
+      "sha256": "3d6f855530db0c5d987f3f415ff6d0b8d2ac57d4cccf0a8c85c487e7b55e5864"
+    },
+    "20261223T1000_training_material_links": {
+      "file": "versions/20261223T1000_training_material_links.py",
+      "sha256": "ff16de346cf496d8757386288c4415db49372ebaca129cb39a84a4a92372efdc"
+    },
+    "20261224T1000_replica_pipeline_diagnostic_refs": {
+      "file": "versions/20261224T1000_replica_pipeline_diagnostic_refs.py",
+      "sha256": "75d626c04170325149572c77aafb00d439f9ca21ffe3fa51c3163a8485c8b4e0"
+    },
+    "20261225T1100_admin_activity_grants": {
+      "file": "versions/20261225T1100_admin_activity_grants.py",
+      "sha256": "64dc8c04093d34353c4e06fb5382f68e1a59224fa0c095d8e7d03f3d62822736"
+    },
+    "20261225T1400_batch_settlement": {
+      "file": "versions/20261225T1400_batch_settlement.py",
+      "sha256": "b8ea983d6b4090371e9c1d7d0afdd6fb8a2e01009bc06425db83c6273f7d913b"
+    },
+    "20261225T1500_task_wallet_activity": {
+      "file": "versions/20261225T1500_task_wallet_activity.py",
+      "sha256": "2b4c301a3875fa060631a08de589d06232d986ebf2f5edc81b054f001ac845b7"
+    },
+    "20261225T1600_task_trace_insert": {
+      "file": "versions/20261225T1600_task_trace_insert.py",
+      "sha256": "6a32b696e4c38c596449b61b6315120204adfd05a85185042fbd90d2e5a6872c"
+    },
+    "20261226T0900_admin_insert_cost": {
+      "file": "versions/20261226T0900_admin_insert_cost.py",
+      "sha256": "13358ae7cc2d286afd8d5ad205096f424769042635f0a97f27104ca6f93d9f2b"
+    },
+    "20261226T1000_billing_task_facts": {
+      "file": "versions/20261226T1000_billing_task_facts.py",
+      "sha256": "051ba06f822ab0bba8cdf7e69e95d0cb660fe50cf9690d070c3d166a08a090f0"
+    },
+    "20261226T1000_settlement_keys": {
+      "file": "versions/20261226T1000_settlement_keys.py",
+      "sha256": "0716119933f45e98a38b825ff5295fad7b16be9f48eacf16aa5888fcd2d9266a"
+    },
+    "20261226T1100_wallet_key_index": {
+      "file": "versions/20261226T1100_wallet_key_index.py",
+      "sha256": "8735bf734bba2363a720a0e90d36449adc03f3eaa0b404bdb3ae62216ced7a7f"
+    },
+    "20261226T1200_failure_index": {
+      "file": "versions/20261226T1200_failure_index.py",
+      "sha256": "c4de6c8b4d0434766e299ffa07c1c30a92aa76e8fea6a75fd4bb05e2f20e73a1"
+    },
+    "20261226T1300_settle_wal": {
+      "file": "versions/20261226T1300_settle_wal.py",
+      "sha256": "588e08b97e3483b6a760b2a59c2be3d78ead554ff9b88777222dc3412b084aa7"
+    },
+    "20261226T1400_failure_events": {
+      "file": "versions/20261226T1400_failure_events.py",
+      "sha256": "3f30209ab12b670034a04d043800ce15be1e13f8e80104a3e9bd13334bd804af"
+    },
+    "20261226T1500_task_time": {
+      "file": "versions/20261226T1500_task_time.py",
+      "sha256": "8ad52e715790df8e53ab18a6e453840af4cb877cd1b01a1b5509623bd05f66f9"
+    },
+    "20261226T1600_admin_io": {
+      "file": "versions/20261226T1600_admin_io.py",
+      "sha256": "b089f82fef4531f4828e2e1b05d0bd963a112d3843b342efb579c9086efea7fd"
+    },
+    "20261227T0900_video_lookup": {
+      "file": "versions/20261227T0900_video_lookup.py",
+      "sha256": "6f1424d662d0f51a7d655760fe0d49b16095a58591292426e97c7c3d8f3c02d7"
+    },
+    "20261227T1200_admin_read": {
+      "file": "versions/20261227T1200_admin_read.py",
+      "sha256": "d9f097781f6b4c22a4761c424d57828eaca15642c06708ba7b0776217856be14"
+    },
+    "20261227T1300_merge_admin_billing": {
+      "file": "versions/20261227T1300_merge_admin_billing.py",
+      "sha256": "bef02ed5f10f68a39342d43543d117426e4cc3535d33afc429d50ad86bf52db4"
+    },
+    "20261231T1000_tenants": {
+      "file": "versions/20261231T1000_tenants.py",
+      "sha256": "d33618b1a78fc3a169ef012839d38a499b6f984bc636f0ec950970cd8cebf871"
     }
   },
   "task": "MIGRATION-GUARD-20260912"

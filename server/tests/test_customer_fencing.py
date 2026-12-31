@@ -185,11 +185,11 @@ def customer_app(monkeypatch: pytest.MonkeyPatch, route_state: str) -> Iterator[
     # so inert fakes are enough for dependency resolution.
     from app.character_identity_routes import get_character_storage
     from app.first_frame_routes import get_image_provider
-    from app.media_routes import get_media_storage, get_video_probe
+    from app.media_routes import get_request_media_storage, get_video_probe
     from app.source_frame_routes import get_source_frame_extractor
 
     for dep in (
-        get_media_storage,
+        get_request_media_storage,
         get_image_provider,
         get_character_storage,
         get_source_frame_extractor,
@@ -1432,3 +1432,12 @@ def test_cluster_probe_accepts_parallel_device_heartbeats(client: TestClient) ->
     with psycopg.connect(_fencing_dsn(), autocommit=True) as conn:
         observations = alerts.collect_observations(conn)
     assert next(item for item in observations if item.name == "double_online").observed_count == 0
+
+
+@pytest.mark.parametrize("role", ["admin", "auditor"])
+def test_activation_session_cannot_inherit_platform_role(client: TestClient, role: str) -> None:
+    customer = _activated_customer(client, code=FIRST_CODE, fingerprint="fp-a", suffix="a")
+    assert _verify(customer["session_token"]).user_id == customer["user_id"]
+    with psycopg.connect(_fencing_dsn(), autocommit=True) as conn:
+        conn.execute("UPDATE users SET role=%s WHERE id=%s", (role, customer["user_id"]))
+    assert _verify_raises(customer["session_token"]) == "SESSION_REPLACED"

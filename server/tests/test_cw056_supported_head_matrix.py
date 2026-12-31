@@ -118,7 +118,21 @@ REPO_ROOT = SERVER_DIR.parent
 # 发布域三表平台 CHECK 的快手值，计数不变，digest 随约束定义重算。
 # 20261120T1000_account_diagnosis（账号诊断 P0）再追加两张表并种子价目行，
 # counts/表名集/digest 均按上方 HEAD_SCHEMA_COUNTS 注释重算。
-HEAD_REVISION = "20261203T1100_replica_pipeline_list_indexes"
+# 20261211T1000_training_material_cover（素材自动封面）追加
+# training_materials.cover_uri（TEXT 可空）：columns +1，表名集与其余计数不变；
+# digest 在空库→新 head 的 PG16 探针库重算。
+# 20261223T1000_training_material_links（素材改外链 + 多级文件夹）：
+# 新建 training_material_folders（7 列、主键、自引用外键、2 条 CHECK、2 个
+# timestamptz）；training_materials 增 external_url/folder_id（外键→folders）、
+# 放宽 6 列 NOT NULL、存储定位 CHECK 换成外链方案/上架必须有网址两条 CHECK。
+# 实测：tables/primary_keys +1、columns +9、foreign_keys +2、check_constraints +3、
+# timestamptz_columns +2，其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
+# 20261224T1000_replica_pipeline_diagnostic_refs（编排任务短编号）：给
+# replica_pipeline_tasks 挂 capture_task_diagnostic_ref INSERT 触发器，triggers +1
+# （63→64），表名集与其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
+# 日活动与视频结算键两张表、两个触发器及旧时间部分索引，列计数含三个视图。
+# 十类来源各自处理新增、更正和清空，共用活动窗口表与带归属的活动视图。
+HEAD_REVISION = "20261231T1000_tenants"
 
 
 @pytest.mark.pg
@@ -470,19 +484,21 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # 经营核对与收入凭证新增两张表和一个经营视图。培训素材 COS 迁移再增加
 # storage_uri 列与存储定位 CHECK，按隔离 PG16 实测重算。复刻历史列表
 # 索引再增加两个非空部分索引和一个完整索引。
+# 账务来源与人工重试各增加一列，视图再增加 14 列（其中两个时间戳）。
+# 两个核对队列部分索引改按账单和历史无账单条目分别去重。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
-    "check_constraints": 419,
-    "columns": 1672,
-    "foreign_keys": 232,
+    "check_constraints": 435,
+    "columns": 1769,
+    "foreign_keys": 244,
     "identity_columns": 0,
     "jsonb_columns": 18,
-    "partial_indexes": 54,
-    "primary_keys": 146,
+    "partial_indexes": 84,
+    "primary_keys": 154,
     "sequences": 8,
-    "tables": 146,
-    "timestamptz_columns": 142,
-    "triggers": 63,
-    "unique_constraints": 47,
+    "tables": 154,
+    "timestamptz_columns": 166,
+    "triggers": 106,
+    "unique_constraints": 49,
 }
 
 # head 的表名全集。counts 只能证明「数量没漂」，证明不了「同一批表」：
@@ -504,6 +520,10 @@ HEAD_SCHEMA_COUNTS: dict[str, int] = {
 # （blank/known/self_register-has-password），090 之上重挂 20260912T1400 后探针再重算
 # （columns +2=938、check_constraints +3=236，digest b678939f…，表名集不变）。
 HEAD_TABLE_NAMES: tuple[str, ...] = (
+    "tenants",
+    "tenant_admin_sessions",
+    "tenant_memberships",
+    "tenant_renewals",
     "account_diagnosis_free_grants",
     "account_diagnosis_reports",
     "activation_code_activations",
@@ -512,6 +532,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
     "activation_code_events",
     "activation_code_exports",
     "activation_codes",
+    "admin_activity_windows",
     "admin_adjustment_operation_keys",
     "admin_adjustment_operations",
     "admin_adjustments",
@@ -519,7 +540,9 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
     "admin_password_credentials",
     "admin_refund_allocations",
     "admin_role_templates",
+    "admin_session_days",
     "admin_sessions",
+    "admin_video_settlements",
     "admin_write_idempotency",
     "alembic_version",
     "alert_deliveries",
@@ -615,6 +638,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
     "studio_drafts",
     "studio_material_preferences",
     "studio_notification_preferences",
+    "training_material_folders",
     "training_materials",
     "studio_saved_scripts",
     "sub_account_permissions",
@@ -761,7 +785,21 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 2026-11-24 充值最低额与步长列默认值调整后，在隔离 PG16 空库升级至 head 实测。
 # 表名及计数均保持一致，仅 column_default 进入摘要后产生变化。
 # 2026-12-03: Recomputed on PostgreSQL 16 after replica pipeline list indexes.
-HEAD_SCHEMA_DIGEST = "f75df6bbc48691abf7f77eea3da43c0e7214bd2a68d593f95ec29433fda61abd"
+# 2026-12-11: Recomputed on PostgreSQL 16 (postgres:16-alpine 探针容器) after
+# training_materials.cover_uri —— columns 1672→1673，其余计数不变。
+# 2026-12-23: Recomputed on PostgreSQL 16 after training_material_links——
+# training_material_folders 新表 + training_materials 外链/文件夹字段。
+# 2026-12-24: Recomputed on PostgreSQL 16 after replica_pipeline_diagnostic_refs——
+# replica_pipeline_tasks 增任务诊断短编号触发器（triggers 63→64）。
+# PG16 重算，任务诊断编号函数调整，表结构和触发器数量不变。
+# 批量活动、充值过滤及视频诊断触发器在 PG16 升降级后复核，结构计数不变。
+# 直接从新流水提取授权，PG16 往返复核表结构和触发器数量不变。
+# 钱包密钥索引仅覆盖非空凭据，部分索引增加一个。
+# 客户七日失败统计新增任务部分索引，PG16 升降级后计数与摘要一致。
+# 生命周期成功时间键新增九个部分索引，PG16 升降级往返核验。
+# PG16 往返验证：视频结算索引改用表达式 B 树，成功视频计费新增一个部分索引。
+# 2026-12-26: 账务来源字段、改写任务关联、两个队列索引与只读事实视图（PG 16）。
+HEAD_SCHEMA_DIGEST = "8c8de43a0ebd6e3991d440591c4529db6905e1fd650945bb65992b687f9dd2d0"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (
@@ -999,6 +1037,10 @@ def test_migration_chain_has_single_head_with_registered_merge() -> None:
         if isinstance(rev.down_revision, tuple)
     ]
     assert branch_points == [
+        (
+            "20261227T1300_merge_admin_billing",
+            ("20261227T1200_admin_read", "20261226T1000_billing_task_facts"),
+        ),
         (
             "20261112T1200_merge_training_pan123_pipeline",
             (
@@ -1600,6 +1642,78 @@ def test_parallel_branch_heads_upgrade_to_the_merged_head(
             "SELECT 1 FROM information_schema.columns "
             "WHERE table_name='alert_settings' AND column_name='notification_policies_json'"
         ).fetchone()
+
+
+@pytest.mark.pg
+@pytest.mark.parametrize(
+    ("starting_head", "other_head"),
+    (
+        ("20261227T1200_admin_read", "20261226T1000_billing_task_facts"),
+        ("20261226T1000_billing_task_facts", "20261227T1200_admin_read"),
+    ),
+)
+def test_admin_and_billing_heads_converge(
+    starting_head: str, other_head: str, matrix_database: str
+) -> None:
+    """两端带数据往返，回退时仅撤销这次新增的分支。"""
+    _upgrade(matrix_database, starting_head)
+    with psycopg.connect(matrix_database) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role) VALUES ('u','u','客户','customer');
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            VALUES ('free','u','viral_detail','viral','viral-detail:u:douyin:x:y',
+                '{}','call',1,'SUCCEEDED',now())
+        """)
+        if starting_head == "20261226T1000_billing_task_facts":
+            conn.execute("""
+                INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                    pricing_snapshot_json,unit,budget_units,reserved_credits,source_kind)
+                VALUES ('new','u','analysis','replica','new','{}','call',1,0,'replica_prompt_task')
+            """)
+
+        before_schema = _schema_inventory(conn)
+        before_counts = _schema_counts(conn)
+        before_orders = conn.execute("SELECT * FROM billing_operations ORDER BY id").fetchall()
+
+    _upgrade(matrix_database, HEAD_REVISION)
+    with psycopg.connect(matrix_database) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            (HEAD_REVISION,)
+        ]
+        assert _schema_counts(conn) == HEAD_SCHEMA_COUNTS
+        assert _inventory_digest(_schema_inventory(conn)) == HEAD_SCHEMA_DIGEST
+        assert conn.execute("""
+            SELECT operation_id, wallet_owner_id, actor_user_id, platform, video_id, service
+            FROM admin_video_authorizations
+        """).fetchall() == [("free", "u", "u", "douyin", "x:y", "viral_detail")]
+        assert conn.execute(
+            "SELECT task_kind FROM billing_task_facts WHERE id='free'"
+        ).fetchone() == ("viral_detail",)
+        if starting_head == "20261226T1000_billing_task_facts":
+            assert conn.execute(
+                "SELECT source_kind, task_kind FROM billing_task_facts WHERE id='new'"
+            ).fetchone() == ("replica_prompt_task", "replica_prompt_task")
+
+    # 父节点和管理分支中途的版本都可能留下独立的账务分支。
+    for target in (starting_head, "20261227T0900_video_lookup"):
+        with pytest.raises(RuntimeError, match="multiple revisions"):
+            _downgrade(matrix_database, target)
+        with psycopg.connect(matrix_database) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [
+                (HEAD_REVISION,)
+            ]
+            assert _inventory_digest(_schema_inventory(conn)) == HEAD_SCHEMA_DIGEST
+    _downgrade(matrix_database, f"{other_head}@20261224T1000_replica_pipeline_diagnostic_refs")
+    with psycopg.connect(matrix_database) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            (starting_head,)
+        ]
+        assert _schema_inventory(conn) == before_schema
+        assert _schema_counts(conn) == before_counts
+        assert conn.execute("SELECT * FROM billing_operations ORDER BY id").fetchall() == (
+            before_orders
+        )
 
 
 def test_audit_lineage_downgrade_refusal_is_preserved(matrix_database: str) -> None:

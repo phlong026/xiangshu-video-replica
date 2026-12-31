@@ -134,6 +134,38 @@ def test_twelve_video_preparation_estimate_reads_new_price_and_deduplicates(clie
     ).json()
     assert updated["unitCostFen"] == 5 and updated["dataCostMaxFen"] == 180
     assert updated["snapshot"] != first["snapshot"] and updated["totalCostFen"] is None
+    with psycopg.connect(route_state) as raw:
+        raw.execute(
+            "INSERT INTO viral_media_preparations"
+            "(id,platform,video_id,media_kind,status,storage_uri)"
+            " VALUES ('ready','wechat_channels','cost-video-0','video','SUCCEEDED','fake://ready')"
+        )
+    body["items"].append({"platform": "douyin", "video_id": "admin-video/opaque=id"})
+    mixed = client.post("/api/control/viral/operations/estimate", headers=headers, json=body).json()
+    assert mixed["logicalCallsMax"] == 11 and mixed["reusedVideos"] == 1
+    assert mixed["mediaDownloadsMax"] == 12
+    statistics = client.post(
+        "/api/control/viral/operations/estimate",
+        headers=headers,
+        json={**body, "action": "statistics"},
+    ).json()
+    assert statistics["logicalCallsMax"] == 12 and statistics["reusedVideos"] == 1
+    assert statistics["mediaDownloadsMax"] == 0
+    from app.admin_viral_costs import OperationEstimateRequest, operation_estimate
+    from app.db_portable import BusinessConnection
+
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        queries: list[str] = []
+        conn.set_trace_callback(queries.append)
+        assert operation_estimate(conn, OperationEstimateRequest.model_validate(body)) == mixed
+        # 两份费率和一批视频，不能按条目逐条查库。
+        assert len(queries) <= 3
+    body["items"].append({"platform": "douyin", "video_id": "cost-video-0"})
+    missing = client.post("/api/control/viral/operations/estimate", headers=headers, json=body)
+    assert (
+        missing.status_code == 404 and missing.json()["detail"]["code"] == "VIRAL_VIDEO_NOT_FOUND"
+    )
 
 
 SESSIONS_PATH = "/api/control/customers/{user_id}/sessions"
@@ -687,25 +719,47 @@ def test_revoke_session_rejects_stale_epoch_and_auditor(client: TestClient):
 
 
 @pytest.mark.pg
-def test_list_customer_sessions_returns_live_session(client: TestClient):
-    """The 029 model: one live session row per user with its device columns."""
-    _admin_session(client)
-    response = client.get(SESSIONS_PATH.format(user_id="customer_u"))
-    assert response.status_code == 200
-    data = response.json()
-    assert data["total"] == 1
-    assert data["limit"] == 20
-    assert data["offset"] == 0
-    item = data["items"][0]
-    assert item["session_id"] == "session-1"
-    assert item["user_id"] == "customer_u"
-    assert item["username"] == "customer_u"
-    assert item["device_id"] == "device-1"
-    assert item["session_epoch"] == 3
-    assert item["device_name"] == "测试设备"
-    assert item["platform"] == "windows"
-    assert item["slot_no"] == 1
-    assert item["device_status"] == "BOUND"
+@pytest.mark.parametrize("actor", ["admin_u", "auditor_u"])
+def test_list_customer_sessions_returns_live_session(
+    client: TestClient, route_state: str, actor: str
+) -> None:
+    _admin_session(client, actor)
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "UPDATE customer_session_state SET created_at='2026-08-01T00:00:00+00:00', "
+            "last_heartbeat_at=NULL, updated_at=NULL, last_seen_at=NULL"
+        )
+    item = {
+        "session_id": "session-1",
+        "user_id": "customer_u",
+        "username": "customer_u",
+        "device_id": "device-1",
+        "session_epoch": 3,
+        "lease_until": "2099-06-01T00:00:00+00:00",
+        "last_heartbeat_at": "",
+        "created_at": "2026-08-01T00:00:00+00:00",
+        "updated_at": "",
+        "device_name": "测试设备",
+        "platform": "windows",
+        "slot_no": 1,
+        "device_status": "BOUND",
+    }
+    live = "/api/control/customer-sessions/live"
+    customer = SESSIONS_PATH.format(user_id="customer_u")
+    for path in (live, customer):
+        response = client.get(path)
+        assert response.status_code == 200
+        page = {"items": [item], "total": 1, "limit": 20, "offset": 0}
+        assert response.json() == page
+        capped = client.get(path, params={"limit": 101, "offset": -1})
+        assert capped.json() == {**page, "limit": 100}
+        empty = {**page, "items": []}
+        assert client.get(path, params={"limit": 0}).json() == {**empty, "limit": 0}
+        assert client.get(path, params={"offset": 1}).json() == {**empty, "offset": 1}
+        assert client.get(path, params={"limit": "bad"}).status_code == 422
+    assert client.get(live, params={"keyword": "  CUSTOMER USER  "}).json()["items"] == [item]
+    assert client.get(live, params={"keyword": "missing"}).json()["total"] == 0
+    assert client.get(customer, params={"status": "bound"}).json()["total"] == 0
 
 
 @pytest.mark.pg
@@ -2360,14 +2414,27 @@ def test_live_sessions_overview_lists_all_users_sessions(client: TestClient):
             "'session-tok-digest-3', 1, '1999-01-01T00:00:00+00:00', "
             "'2000-01-01T00:00:00+00:00')"
         )
+        # 同时间的会话按编号稳定排序，单客户视图不能带出另一个账号。
+        conn.execute(
+            "UPDATE customer_session_state SET created_at='2026-08-01T00:00:00+00:00' "
+            "WHERE session_id IN ('session-1', 'session-2')"
+        )
         conn.commit()
 
     response = client.get("/api/control/customer-sessions/live")
     assert response.status_code == 200, response.text
     data = response.json()
-    session_ids = {item["session_id"] for item in data["items"]}
-    assert session_ids == {"session-1", "session-2"}
+    assert [item["session_id"] for item in data["items"]] == ["session-1", "session-2"]
     assert data["total"] == 2
+    for offset, expected in enumerate(("session-1", "session-2")):
+        page = client.get(
+            "/api/control/customer-sessions/live", params={"limit": 1, "offset": offset}
+        ).json()
+        assert page["total"] == 2
+        assert [item["session_id"] for item in page["items"]] == [expected]
+    customer = client.get(SESSIONS_PATH.format(user_id="customer_u")).json()
+    assert customer["total"] == 1
+    assert [item["session_id"] for item in customer["items"]] == ["session-1"]
 
     # 未登录（新 client、无会话 Cookie）一律 401，与单客户视图同一道门。
     from fastapi import FastAPI as _FastAPI
@@ -2520,6 +2587,139 @@ def test_admin_viral_discovery_details_drilldown(client: TestClient, route_state
     assert bad.json()["detail"]["code"] == "VIRAL_SEARCH_DATE_INVALID"
 
 
+def test_video_details_scope_history_and_pagination(client: TestClient, route_state: str) -> None:
+    path = "/api/control/viral/videos/douyin/v:1/details"
+    assert client.get(path).status_code == 401
+    headers = _admin_session(client, "auditor_u")
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO viral_videos(platform,video_id,title,author,native_json) VALUES
+            ('douyin','v:1','目标','作者',
+                '{"share_url":"https://www.douyin.com/v/1","source_description":"原文"}'),
+            ('douyin','private','私有','作者','{}'),
+            ('douyin','related','关联','作者','{}');
+            INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json)
+            VALUES ('import','admin_u','viral_video.admin_link_import',
+                    'viral_video','douyin:v:1','{}');
+            INSERT INTO users(id,username,display_name,role,parent_user_id,account_type)
+            VALUES ('sub','sub','子账号','user','customer_u','SUB');
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at,reserved_credits,
+                charged_credits,revenue_fen)
+            SELECT id,actor,service,'viral',source,'{}','call',1,'SUCCEEDED',
+                   '2026-09-22T01:00:00Z',3,3,amount
+            FROM (VALUES
+                ('z','sub','viral_copy','viral-copy:customer_u:douyin:v:1',NULL),
+                ('y','admin_u','viral_detail','viral-detail:admin_u:douyin:v:1',10),
+                ('x','customer_u','viral_detail','viral-detail:customer_u:douyin:v:1',20),
+                ('wrong','sub','viral_detail','viral-detail:sub:douyin:v:1',99),
+                ('suffix','sub','viral_detail','viral-detail:customer_u:douyin:a:douyin:v:1',99),
+                ('other','sub','viral_detail','viral-detail:customer_u:wechat_channels:v:1',99)
+            ) AS grants(id,actor,service,source,amount);
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source)
+            VALUES ('paid','admin_u','SETTLE',0,-3,'y',1,'paid','internal')
+        """)
+        _managed_video_source(conn, "related")
+        grants = conn.execute("""
+            SELECT operation_id,wallet_owner_id,actor_user_id
+            FROM admin_video_authorizations
+            WHERE platform='douyin' AND video_id='v:1'
+            ORDER BY completed_at DESC,operation_id DESC
+        """).fetchall()
+        assert grants == [
+            ("z", "customer_u", "sub"),
+            ("y", "admin_u", "admin_u"),
+            ("x", "customer_u", "customer_u"),
+        ]
+    assert client.get(path.replace("v:1", "private"), headers=headers).status_code == 404
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["sourceDescription"] == "原文"
+    assert body["originalUrl"] == "https://www.douyin.com/v/1"
+    assert "native_json" not in body["video"]
+    assert [row["video_id"] for row in body["relatedVideos"]] == ["related"]
+    business = body["business"]
+    assert business["customerTotal"] == business["detailAccounts"] == 2
+    assert business["copyAccounts"] == business["unknownRevenueOperations"] == 1
+    assert business["chargedCredits"] == 9 and business["knownRevenueFen"] == 30
+    first, second = business["customers"]
+    assert first["walletOwnerId"] == "customer_u" and first["revenueFen"] is None
+    assert [actor["id"] for actor in first["actors"]] == ["sub", "customer_u"]
+    assert second["walletOwnerId"] == "admin_u" and second["revenueFen"] == 10
+    for offset, expected in enumerate([first, second]):
+        page = client.get(path, headers=headers, params={"offset": offset, "limit": 1})
+        assert page.json()["business"] == {
+            **business,
+            "offset": offset,
+            "limit": 1,
+            "customers": [expected],
+        }
+
+
+def test_video_details_literal_keys_and_confirmed_revenue(
+    client: TestClient, route_state: str
+) -> None:
+    path = "/api/control/viral/videos/douyin/v:%25_/details"
+    assert client.get(path).status_code == 401
+    headers = _admin_session(client, "auditor_u")
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO viral_videos(platform,video_id,title) VALUES ('douyin','v:%_','目标');
+            INSERT INTO users(id,username,display_name,role,parent_user_id,account_type)
+            VALUES ('parent:1','parent','母账号','user',NULL,'MASTER'),
+                   ('sibling','sibling','另一子账号','user','parent:1','SUB'),
+                   ('child','child','子账号','user','parent:1','SUB');
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at,reserved_credits,
+                charged_credits,revenue_fen)
+            SELECT id,actor,'viral_detail','viral','viral-detail:'||source,
+                   '{}','call',1,'SUCCEEDED','2026-09-22T01:00:00Z',3,3,amount
+            FROM (VALUES
+                ('z','child','parent:1:douyin:v:%_',NULL),
+                ('y','customer_u','customer_u:douyin:v:%_',NULL),
+                ('x','parent:1','parent:1:douyin:v:%_',10),
+                ('wild','child','parent:1:douyin:v:ab',99),
+                ('same-tail','child','parent:1:douyin:另一个:%_',99),
+                ('wrong-platform','child','parent:1:kuaishou:v:%_',99),
+                ('suffix','child','parent:1:douyin:other:douyin:v:%_',99),
+                ('mispaid','sibling','parent:1:douyin:v:%_',99),
+                ('wrong','child','child:douyin:v:%_',99)
+            ) AS grants(id,actor,source,amount);
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source)
+            VALUES ('paid','parent:1','SETTLE',0,-3,'z',1,'paid','internal'),
+                   ('other-key','parent:1','SETTLE',0,-3,'suffix',1,'other-key','internal'),
+                   ('other-owner','customer_u','SETTLE',0,-3,'mispaid',1,'other-owner','internal');
+            INSERT INTO billing_revenue_confirmations
+                (operation_id,revenue_fen,proof_json,reference,actor_user_id)
+            VALUES ('z',2.5,'{}','settled','admin_u'),('x',100,'{}','original','admin_u')
+        """)
+        _managed_video_source(conn, "v:%_")
+    for offset, owner in enumerate(["parent:1", "customer_u", None]):
+        response = client.get(path, headers=headers, params={"offset": offset, "limit": 1})
+        assert response.status_code == 200, response.text
+        business = response.json()["business"]
+        assert business["detailAccounts"] == business["customerTotal"] == 2
+        assert business["copyAccounts"] == 0 and business["chargedCredits"] == 9
+        assert business["knownRevenueFen"] == 12.5 and business["revenueFen"] is None
+        assert business["unknownRevenueOperations"] == 1
+        if owner is None:
+            assert business["customers"] == []
+            continue
+        (customer,) = business["customers"]
+        assert customer["walletOwnerId"] == owner
+        if owner == "parent:1":
+            assert customer["name"] == "母账号" and customer["revenueFen"] == 12.5
+            assert customer["actors"] == [
+                {"id": "child", "name": "子账号"},
+                {"id": "parent:1", "name": "母账号"},
+            ]
+        else:
+            assert customer["revenueFen"] is None
+
+
 def test_viral_business_detail_shares_master_authorization_and_separates_audio(
     client: TestClient, route_state: str
 ) -> None:
@@ -2596,15 +2796,153 @@ def test_viral_business_detail_shares_master_authorization_and_separates_audio(
     assert business["customerTotal"] == 2 and business["knownRevenueFen"] == 175
     assert business["revenueFen"] is None and business["unknownRevenueOperations"] == 1
     assert business["chargedCredits"] == 12
+    assert business["customers"][1]["name"] == "独立客户"
+    assert len(business["customers"][0]["actors"]) == 2
+    assert {a["id"] for a in business["customers"][0]["actors"]} == {"customer_u", "sub_u"}
+    page = client.get(
+        "/api/control/viral/videos/douyin/admin-video%2Fopaque%3Did/details?offset=1&limit=1",
+        headers=headers,
+    ).json()["business"]
+    assert page["customers"] == business["customers"][1:]
+    assert page["customerTotal"] == 2 and page["chargedCredits"] == business["chargedCredits"]
+    from app.admin_viral_metrics import video_business_metrics
+    from app.db_portable import BusinessConnection
+
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        queries: list[str] = []
+        conn.set_trace_callback(queries.append)
+        # 强制普通查询复用通用计划，热门和冷门视频的授权明细仍要按键规划。
+        raw.prepare_threshold = 0
+        raw.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+        video_business_metrics(conn, platform="douyin", video_id="admin-video/opaque=id")
+        populated_count = len(queries)
+        queries.clear()
+        video_business_metrics(conn, platform="douyin", video_id="unused")
+        assert populated_count == len(queries)
+        # 已结算与无流水的旧记录共用一次计费读取，避免持续写入后重复扫描整张表。
+        (usage,) = [query for query in queries if "admin_video_settlements" in query]
+        assert usage.count("billing_effective_operations") == 1
+        [(details, favorites)] = raw.execute(
+            """SELECT count(*) FILTER (WHERE statement LIKE '%admin_video_settlements%'),
+                      count(*) FILTER (WHERE statement LIKE '%FROM viral_video_favorites%')
+               FROM pg_prepared_statements WHERE generic_plans > 0""",
+            prepare=False,
+        ).fetchall()
+        assert (details, favorites) == (0, 1)
     assert body["media"]["audio"]["ready"] is True and body["media"]["video"]["ready"] is False
     assert body["copy"] is None and business["collectionCostFen"] is None
-    assert (
-        client.get(
-            "/api/control/viral/videos/douyin/admin-video%2Fopaque%3Did/details?offset=20",
+    for offset in (20, 2**63):
+        empty = client.get(
+            "/api/control/viral/videos/douyin/admin-video%2Fopaque%3Did/details",
+            params={"offset": offset},
             headers=headers,
-        ).json()["business"]["customers"]
-        == []
-    )
+        ).json()["business"]
+        assert empty == {**business, "customers": [], "offset": offset}
+
+
+def test_usage_respects_settlement_opaque_ids_and_managed_scope(client, route_state):
+    headers = _admin_session(client, "auditor_u")
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "INSERT INTO users(id,username,display_name,role) VALUES ('旧:主','former','旧','user')"
+        )
+        for vid in ("a:b/opaque=id", "b/opaque=id", "private"):
+            conn.execute(
+                "INSERT INTO viral_videos(platform,video_id,title) VALUES ('douyin',%s,%s)",
+                (vid, vid),
+            )
+            if vid != "private":
+                _managed_video_source(conn, vid)
+        conn.execute(
+            "INSERT INTO viral_video_favorites(user_id,platform,video_id) VALUES "
+            "('customer_u','douyin','admin-video/opaque=id'),"
+            "('customer_u','douyin','a:b/opaque=id'),('customer_u','douyin','private')"
+        )
+        for key, service, source in [
+            ("history", "viral_detail", "viral-detail:旧:主:douyin:a:b/opaque=id"),
+            ("wrong-owner", "viral_copy", "viral-copy:旧:主:douyin:b/opaque=id"),
+            ("wrong-service", "viral_copy", "viral-detail:customer_u:douyin:b/opaque=id"),
+        ]:
+            conn.execute(
+                "INSERT INTO billing_operations(id,user_id,service,module,source_id,"
+                "pricing_snapshot_json,unit,budget_units,state,completed_at,reserved_credits,"
+                "charged_credits,revenue_fen) "
+                "VALUES(%s,'customer_u',%s,'viral',%s,'{}','call',1,'SUCCEEDED',now(),3,3,42)",
+                (key, service, source),
+            )
+        conn.execute(
+            "INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,"
+            "billing_operation_id,billing_round,idempotency_key,auth_source) VALUES "
+            "('settlement','旧:主','SETTLE',0,-3,'history',1,'settlement','internal')"
+        )
+    path = "/api/control/viral/videos?sort=usage&limit=1"
+    for offset, vid in enumerate(["a:b/opaque=id", "admin-video/opaque=id"]):
+        result = client.get(f"{path}&has_usage=true&offset={offset}", headers=headers).json()
+        assert result["total"] == 2
+        item = result["items"][0]
+        assert item["video_id"] == vid and item["usage_favorite_count"] == 1
+        assert item["usage_detail_count"] == 1 - offset and item["usage_copy_count"] == 0
+    empty = client.get(f"{path}&has_usage=true&offset=2", headers=headers).json()
+    assert empty["items"] == [] and empty["total"] == 2
+    unused = client.get(f"{path}&has_usage=false", headers=headers).json()
+    assert unused["total"] == 1 and unused["items"][0]["video_id"] == "b/opaque=id"
+    detail = client.get(
+        "/api/control/viral/videos/douyin/a:b%2Fopaque%3Did/details", headers=headers
+    ).json()["business"]
+    assert detail["customerTotal"] == 1
+    owner = detail["customers"][0]
+    assert owner["walletOwnerId"] == "旧:主" and owner["name"] == "旧"
+    assert owner["detailAuthorized"] and not owner["copyAuthorized"]
+    assert owner["chargedCredits"] == 3 and owner["revenueFen"] == 42
+    assert [actor["id"] for actor in owner["actors"]] == ["customer_u"]
+
+
+def test_video_grants_follow_late_settlement_without_counting_reads(client, route_state):
+    headers = _admin_session(client, "auditor_u")
+
+    def detail_count():
+        result = client.get("/api/control/viral/videos?sort=usage", headers=headers)
+        assert result.status_code == 200, result.text
+        count = result.json()["items"][0]["usage_detail_count"]
+        detail = client.get(
+            "/api/control/viral/videos/douyin/admin-video%2Fopaque%3Did/details", headers=headers
+        )
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["business"]["detailAccounts"] == count
+        return count
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role)
+            VALUES ('owner:douyin:x','another','其他','user');
+            INSERT INTO viral_content_usage_events(id,platform,video_id,user_id,kind)
+            VALUES ('read','douyin','admin-video/opaque=id','customer_u','detail');
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,reserved_credits)
+            VALUES ('late','customer_u','viral_detail','viral',
+                    'viral-detail:customer_u:douyin:admin-video/opaque=id','{}','call',1,3)
+        """)
+        conn.commit()
+        assert detail_count() == 0
+        conn.execute(
+            "UPDATE billing_operations SET state='SUCCEEDED',completed_at=now(),"
+            "charged_credits=3 WHERE id='late'"
+        )
+        conn.commit()
+        assert detail_count() == 1
+        settlement = """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source) VALUES
+                ('late-tx','owner:douyin:x','SETTLE',0,-3,'late',1,'late-tx','internal')
+        """
+        conn.execute(settlement)
+        assert detail_count() == 1
+        conn.rollback()
+        assert detail_count() == 1
+        conn.execute(settlement)
+        conn.commit()
+        assert detail_count() == 0
 
 
 def _use_admin_search_source(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -4790,6 +5128,9 @@ def test_homepage_move_has_no_thousand_item_capacity_limit(client: TestClient, r
 
 
 def test_batch_failure_projection_and_filters_are_per_video(client: TestClient, route_state: str):
+    from app.admin_dashboard_routes import router as dashboard_router
+
+    client.app.include_router(dashboard_router)
     headers = _admin_session(client)
     ids = ["failure-member", "other-member"]
     with psycopg.connect(route_state) as raw:
@@ -4817,6 +5158,19 @@ def test_batch_failure_projection_and_filters_are_per_video(client: TestClient, 
     all_rows = client.get("/api/control/viral/videos", headers=headers).json()["items"]
     other = next(v for v in all_rows if v["video_id"] == ids[1])
     assert other["archive_status"] == "SUCCEEDED" and other["content_state"] == "pending_prepare"
+    dashboard = "/api/control/dashboard/summary"
+    assert client.get(dashboard, headers=headers).json()["todos"]["content_prepare_failed"] == 1
+    with psycopg.connect(route_state) as raw:
+        raw.execute(
+            "UPDATE viral_refresh_tasks SET collection_config_json=%s WHERE id='failed-batch'",
+            (json.dumps({"kind": "single_archive", "video_id": ids[1]}),),
+        )
+    failed = client.get("/api/control/viral/videos?status=failed", headers=headers).json()["items"]
+    assert [v["video_id"] for v in failed] == ids[1:]
+    assert client.get(dashboard, headers=headers).json()["todos"]["content_prepare_failed"] == 1
+    with psycopg.connect(route_state) as raw:
+        raw.execute("UPDATE viral_refresh_tasks SET status='RUNNING' WHERE id='failed-batch'")
+    assert client.get(dashboard, headers=headers).json()["todos"]["content_prepare_failed"] == 0
 
 
 @pytest.mark.parametrize(
@@ -6452,3 +6806,62 @@ def test_admin_link_import_skips_archive_when_platform_slot_busy(
             == 1
         )
         assert raw.execute("SELECT id FROM viral_refresh_tasks").fetchall() == [("busy-task",)]
+
+
+def test_admin_list_contracts_preserve_public_fields() -> None:
+    from app.admin_audit_routes import router as audit
+    from app.admin_session_routes import router as sessions
+
+    app = FastAPI()
+    app.include_router(sessions)
+    app.include_router(audit)
+    schema = app.openapi()
+    models = schema["components"]["schemas"]
+    for path, item in (
+        ("/api/control/customer-sessions/live", "CustomerSessionListItem"),
+        ("/api/control/customers/{user_id}/sessions", "CustomerSessionListItem"),
+        ("/api/control/audit-log", "AuditLogItem"),
+    ):
+        content = schema["paths"][path]["get"]["responses"]["200"]["content"]
+        page = models[content["application/json"]["schema"]["$ref"].split("/")[-1]]
+        assert set(page["required"]) == {"items", "total", "limit", "offset"}
+        assert page["properties"]["items"]["items"]["$ref"] == f"#/components/schemas/{item}"
+    assert set(models["CustomerSessionListItem"]["properties"]) == {
+        "session_id",
+        "user_id",
+        "username",
+        "device_id",
+        "session_epoch",
+        "lease_until",
+        "last_heartbeat_at",
+        "created_at",
+        "updated_at",
+        "device_name",
+        "platform",
+        "slot_no",
+        "device_status",
+    }
+    assert set(models["AuditLogItem"]["properties"]) == {
+        "event_id",
+        "event_type",
+        "actor_user_id",
+        "actor_username",
+        "target_user_id",
+        "target_username",
+        "source_document_type",
+        "source_document_ref",
+        "reason",
+        "request_id",
+        "created_at",
+        "change_subject",
+        "old_unit_price_fen",
+        "new_unit_price_fen",
+        "change_detail",
+        "sensitive",
+        "target_company_name",
+        "event_label",
+        "event_group",
+        "event_group_label",
+        "target_label",
+        "change_summary",
+    }

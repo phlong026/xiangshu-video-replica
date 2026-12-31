@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from app.admin_auth_routes import AdminReader, FundsWriter, SettingsWriter
-from app.admin_write_contract import AdminWriteContract, write_with_idempotency
+from app.admin_write_contract import AdminWriteContract, write_admin_audit, write_with_idempotency
 from app.db_pg import pg_transaction
 from app.wechat_native_client import NATIVE_MERCHANT_SWITCH_BLOCK_SECONDS
 
@@ -77,19 +77,14 @@ def save_policy(
             ),
             (body.mode, body.numerator, body.denominator),
         )
-        conn.execute(
-            (
-                "INSERT INTO audit_logs (id, actor_user_id, action, "
-                "entity_type, entity_id, metadata_json) VALUES (%s, %s, "
-                "'legacy_credit_policy.update', 'legacy_credit_policy', '1', "
-                "%s)"
-            ),
-            (
-                str(uuid4()),
-                actor.user_id,
-                json.dumps(
-                    {"reason": body.reason, "request_id": request_id, "policy": body.model_dump()}
-                ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="legacy_credit_policy.update",
+            entity_type="legacy_credit_policy",
+            entity_id="1",
+            metadata=json.dumps(
+                {"reason": body.reason, "request_id": request_id, "policy": body.model_dump()}
             ),
         )
         return read_policy(conn).model_dump()
@@ -228,24 +223,19 @@ def apply_conversion(
                 body.reason,
             ),
         )
-        conn.execute(
-            (
-                "INSERT INTO audit_logs (id, actor_user_id, action, "
-                "entity_type, entity_id, metadata_json) VALUES (%s, %s, "
-                "'legacy_credit.converted', 'user', %s, %s)"
-            ),
-            (
-                str(uuid4()),
-                actor.user_id,
-                user_id,
-                json.dumps(
-                    {
-                        "reason": body.reason,
-                        "request_id": request_id,
-                        "before": preview.before_credits,
-                        "after": preview.after_credits,
-                    }
-                ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="legacy_credit.converted",
+            entity_type="user",
+            entity_id=user_id,
+            metadata=json.dumps(
+                {
+                    "reason": body.reason,
+                    "request_id": request_id,
+                    "before": preview.before_credits,
+                    "after": preview.after_credits,
+                }
             ),
         )
         return preview.model_copy(update={"converted": True}).model_dump()

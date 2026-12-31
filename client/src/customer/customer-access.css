@@ -62,7 +62,8 @@ button {
     color 180ms ease,
     transform 180ms ease;
 }
-button:not(:disabled):hover {
+/* 工作台和弹窗中的按钮有各自的深色背景与选中态。 */
+button:not(:disabled):hover:where(:not(.studio-shell *, .studio-dialog *)) {
   background: var(--accent-strong);
 }
 button:not(:disabled):active {
@@ -99,6 +100,45 @@ select {
 input:focus {
   border-color: #e0a83f;
   outline: 2px solid rgba(224, 168, 63, 0.2);
+}
+.session-conflict-dialog {
+  width: min(520px, calc(100% - 32px));
+  margin: clamp(24px, 16vh, 160px) auto;
+  padding: clamp(20px, 3vw, 32px);
+  border: 1px solid #756038;
+  border-radius: 14px;
+  background: #17181b;
+  overflow-wrap: anywhere;
+}
+.session-conflict-dialog h1 {
+  margin: 0 0 20px;
+  font-size: var(--font-title);
+}
+.session-conflict-dialog p {
+  margin: 0 0 10px;
+  line-height: 1.7;
+}
+.session-conflict-dialog .lease-info,
+.session-conflict-dialog .slot-info {
+  color: #a2a5ad;
+}
+.session-conflict-dialog .action-message {
+  margin-top: 20px;
+}
+.session-conflict-dialog .dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 24px;
+}
+.session-conflict-dialog .btn-secondary {
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  background: transparent;
+}
+.session-conflict-dialog .btn-secondary:hover {
+  background: var(--line);
 }
 @keyframes upload-pulse {
   from {
@@ -333,15 +373,6 @@ button.nav-button {
   border-color: #c9963c;
   color: #f2bd57;
   background: rgba(225, 173, 73, 0.08);
-}
-.customer-access-machine-note {
-  margin: -2px 0 0;
-  border: 1px solid #31333a;
-  border-radius: 10px;
-  padding: 12px 14px;
-  color: #aaa69f;
-  background: #15161a;
-  font-size: var(--font-body);
 }
 .customer-access-form button,
 .customer-access-card--login .customer-access-body > button {
@@ -638,11 +669,14 @@ button.danger-button:not(:disabled):hover {
 }
 .recharge-dialog__panel {
   display: grid;
-  width: min(1100px, 100%);
-  gap: 24px;
+  grid-template-columns: minmax(0, 1fr);
+  width: min(960px, 100%);
+  max-height: calc(100dvh - 56px);
+  overflow-y: auto;
+  gap: 18px;
   border: 1px solid #3f3525;
   border-radius: 18px;
-  padding: 32px;
+  padding: 24px;
   background: #121216;
   box-shadow: 0 28px 90px rgba(0, 0, 0, 0.62);
 }
@@ -659,29 +693,12 @@ button.danger-button:not(:disabled):hover {
 }
 .recharge-dialog__chooser {
   display: grid;
-  gap: 22px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
 }
 .recharge-dialog__chooser > p {
   margin: 0;
   color: #aaa297;
-}
-.recharge-dialog__presets {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-.recharge-dialog__presets button {
-  display: grid;
-  gap: 5px;
-  min-width: 0;
-  border: 1px solid #4a3b24;
-  border-radius: 11px;
-  padding: 16px 10px;
-  color: #1c160d;
-  background: #dfaa43;
-}
-.recharge-dialog__presets button span {
-  font-size: var(--font-caption);
 }
 .recharge-dialog__packages {
   display: grid;
@@ -1009,214 +1026,12 @@ button.danger-button:not(:disabled):hover {
   margin: 0;
   color: #aaa297;
 }
-.customer-profile {
-  display: grid;
-  max-width: 1180px;
-  gap: 18px;
-}
-.customer-profile__hero {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-  border: 1px solid #3c3325;
-  border-radius: 16px;
-  padding: 26px 28px;
-  background: linear-gradient(135deg, #191814, #121217 65%);
-}
-.customer-profile__hero h2 {
-  margin: 6px 0 4px;
-  color: #f4efe7;
-  font-size: var(--font-title);
-}
-/* CW-062 身份徽章：母账号金色、子账号青色，与显示名同行。 */
-.customer-profile__name-line {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.customer-profile__badge {
-  border: 1px solid #4a4a4f;
-  border-radius: 999px;
-  padding: 3px 10px;
-  font-size: var(--font-caption);
-  font-weight: 500;
-}
-.customer-profile__badge.is-master {
-  border-color: #806226;
-  color: #f1d39b;
-  background: #221b0f;
-}
-.customer-profile__badge.is-sub {
-  border-color: #35606b;
-  color: #9fd3de;
-  background: #101f23;
-}
-.customer-profile__parent-line {
-  margin: 6px 0 0;
-  color: #d9c9a5;
-  font-size: var(--font-label);
-}
-.customer-profile__hero p:last-child {
-  margin: 0;
-  color: #aaa297;
-}
-.customer-profile__hero-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 9px;
-}
-.customer-profile__tabs {
-  display: flex;
-  gap: 6px;
-  border-bottom: 1px solid var(--line);
-}
-.customer-profile__tabs button {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-  padding: 11px 16px;
-  color: #aaa297;
-  background: transparent;
-}
-.customer-profile__tabs button.is-active {
-  border-bottom-color: #d6a94d;
-  color: #f0dfbd;
-}
-.customer-profile__tabs button span {
-  border-radius: 999px;
-  padding: 1px 6px;
-  color: #f8e3b8;
-  background: #6c4b19;
-  font-size: var(--font-caption);
-}
-.customer-profile__overview,
-.customer-profile__devices {
-  display: grid;
-  gap: 16px;
-}
-.customer-profile__account {
-  display: grid;
-  grid-template-columns: minmax(220px, 0.75fr) minmax(300px, 1.25fr);
-  align-items: end;
-  gap: 28px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 22px;
-  background: var(--panel);
-}
-.customer-profile__account h3,
-.customer-profile__account p {
-  margin: 5px 0 0;
-}
-.customer-profile__account p:last-child {
-  color: #aaa297;
-}
-.customer-profile__account p strong {
-  margin-left: 6px;
-  color: #eee7dc;
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-}
-.customer-profile__account form {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
-  gap: 12px;
-}
-.customer-profile__account label {
-  display: grid;
-  gap: 8px;
-  color: #aaa297;
-  font-size: var(--font-label);
-}
-.customer-profile__account input {
-  width: 100%;
-}
-.customer-profile__metrics {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
-}
-.customer-profile__metrics article {
-  display: grid;
-  gap: 8px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 20px;
-  background: var(--panel);
-}
-.customer-profile__metrics span,
-.customer-profile__metrics small {
-  color: #aaa297;
-}
-.customer-profile__metrics strong {
-  color: #f1d39b;
-  font-size: var(--font-title);
-}
-.customer-profile__license {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 22px;
-  background: #141419;
-}
-.customer-profile__license > div {
-  display: grid;
-  gap: 8px;
-}
-.customer-profile__license span,
-.customer-profile__license small {
-  color: #aaa297;
-}
-.customer-profile__license strong {
-  color: #f0e9df;
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: var(--font-subtitle);
-  letter-spacing: 0.04em;
-}
 .customer-profile__license-actions,
 .pairing-approval-card .card-actions {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 9px;
-}
-.customer-profile__replacement {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
-  border: 1px solid #806226;
-  border-radius: 12px;
-  padding: 18px 20px;
-  background: #221b0f;
-}
-.customer-profile__replacement > div {
-  display: grid;
-  gap: 8px;
-}
-.customer-profile__replacement code {
-  color: #f5d38b;
-  font-size: var(--font-body);
-  overflow-wrap: anywhere;
-}
-.customer-profile__replacement small {
-  color: #b8aa94;
-}
-.customer-profile__pending {
-  display: grid;
-  gap: 12px;
-}
-.customer-profile__pending h3 {
-  margin: 4px 0;
 }
 .pairing-approval-card {
   display: flex;
@@ -1359,11 +1174,11 @@ button.table-action-button--danger {
     padding: 16px;
   }
   .recharge-dialog {
-    align-items: start;
     padding: 14px;
   }
   .recharge-dialog__panel {
-    padding: 18px;
+    max-height: calc(100dvh - 28px);
+    padding: 16px;
   }
   .recharge-dialog__presets,
   .recharge-dialog__packages,
@@ -1373,7 +1188,37 @@ button.table-action-button--danger {
   }
   .recharge-dialog__custom {
     gap: 14px;
-    padding: 18px;
+    padding: 14px;
+  }
+  .recharge-dialog .recharge-dialog__packages > .recharge-package-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+    padding: 12px;
+    text-align: left;
+  }
+  .recharge-dialog .recharge-package-card__head {
+    justify-content: flex-start;
+  }
+  .recharge-dialog .recharge-package-card__tier {
+    font-size: 16px;
+  }
+  .recharge-dialog .recharge-package-card__badge {
+    position: static;
+  }
+  .recharge-dialog .recharge-package-card__price {
+    grid-column: 2;
+    grid-row: 1;
+    margin: 0;
+    font-size: 20px;
+  }
+  .recharge-dialog .recharge-package-card__credits {
+    font-size: 14px;
+  }
+  .recharge-dialog .recharge-package-card__benefit,
+  .recharge-dialog .recharge-package-card__note {
+    grid-column: 1 / -1;
+    padding-top: 6px;
   }
   .recharge-dialog__checkout {
     align-items: stretch;
@@ -1407,25 +1252,10 @@ button.table-action-button--danger {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-.status-badge.status-badge--good {
-  border-color: #2f5c46;
-  background: #16281f;
-  color: #8fd6ab;
-}
 .status-badge.status-badge--warn {
   border-color: color-mix(in srgb, var(--admin-gold, #c6a45f) 62%, transparent);
   background: rgba(198, 164, 95, 0.1);
   color: var(--admin-gold, #c6a45f);
-}
-.status-badge.status-badge--danger {
-  border-color: #6b3430;
-  background: #2a1715;
-  color: #e2948c;
-}
-.status-badge.status-badge--info {
-  border-color: #35506b;
-  background: #16202b;
-  color: #94bcdc;
 }
 .status-badge.status-badge--neutral {
   border-color: var(--admin-line, #2e2c29);
@@ -1460,12 +1290,6 @@ button.table-action-button--danger {
   font-family: var(--mono);
   font-size: var(--font-label);
 }
-.heartbeat-status .interval-info,
-.heartbeat-status .help-text {
-  margin: 0;
-  color: var(--text-muted);
-  font-size: var(--font-caption);
-}
 .heartbeat-status .status-text,
 .lease-countdown .status-text {
   font-weight: 560;
@@ -1473,26 +1297,6 @@ button.table-action-button--danger {
 .heartbeat-status .status-text.healthy,
 .lease-countdown .status-text.normal {
   color: #4ade80;
-}
-.heartbeat-status .status-text.warning {
-  color: var(--accent-strong);
-}
-.heartbeat-status .status-text.expired {
-  color: #f87171;
-}
-.heartbeat-status.healthy {
-  border-color: rgba(74, 222, 128, 0.35);
-}
-.heartbeat-status.warning {
-  border-color: rgba(240, 188, 94, 0.4);
-}
-.heartbeat-status.expired {
-  border-color: rgba(248, 113, 113, 0.4);
-}
-.heartbeat-status .btn-refresh {
-  margin-top: 4px;
-  padding: 7px 14px;
-  font-size: var(--font-label);
 }
 
 .customer-session-notice {
@@ -1516,7 +1320,7 @@ button.table-action-button--danger {
 .customer-announcements {
   display: grid;
   gap: 8px;
-  padding: 10px 14px 0;
+  padding: 12px var(--uc-gutter, 16px) 0;
 }
 
 .customer-announcement {
@@ -1539,6 +1343,7 @@ button.table-action-button--danger {
 .customer-announcement__head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -1548,9 +1353,10 @@ button.table-action-button--danger {
 
 .customer-announcement__head button {
   margin-left: auto;
+  flex-shrink: 0;
 }
 
-.customer-announcement__body {
+.customer-announcement .customer-announcement__body {
   display: block;
   width: 100%;
 
@@ -1558,8 +1364,12 @@ button.table-action-button--danger {
   padding: 0;
   border: 0;
   background: none;
-  color: var(--text-muted, #a49e95);
+  color: #d1c8bb;
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+.customer-announcement .customer-announcement__body:hover:not(:disabled) {
+  background: none;
+  color: #f3eee6;
 }

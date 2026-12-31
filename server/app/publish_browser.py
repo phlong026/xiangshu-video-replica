@@ -19,6 +19,9 @@ from app.storage import StorageAdapter
 DesktopPlatform = Literal["douyin", "wechat_channels", "xiaohongshu"]
 Platform = Literal[DesktopPlatform, "kuaishou"]
 AccountSource = Literal["cloud", "desktop"]
+# 登录态健康探测适配器覆盖的平台；小红书仅支持扫码绑定，尚未接入自动发布/探活，
+# 不能被 claim 领走，否则会落入不支持的凭据翻译并反复抛错。
+PROBE_PLATFORMS: tuple[str, ...] = ("douyin", "wechat_channels", "kuaishou")
 
 MAX_STORAGE_STATE_BYTES = 2_000_000
 _ACCOUNT_COLUMNS = (
@@ -349,13 +352,14 @@ def claim_browser_probe_work(
             SELECT id, platform, platform_user_id, storage_state_enc
             FROM publish_browser_accounts
             WHERE status = 'connected'
+              AND platform = ANY(%s)
               AND (next_probe_at IS NULL OR next_probe_at <= %s)
               AND (probe_lease_expires_at IS NULL OR probe_lease_expires_at <= %s)
             ORDER BY next_probe_at NULLS FIRST, id
             FOR UPDATE SKIP LOCKED
             LIMIT 1
             """,
-            (now_text, now_text),
+            (list(PROBE_PLATFORMS), now_text, now_text),
         ).fetchone()
         if row is None:
             return None
@@ -366,11 +370,19 @@ def claim_browser_probe_work(
             SET probe_lease_owner = %s, probe_lease_expires_at = %s,
                 probe_attempt_count = probe_attempt_count + 1
             WHERE id = %s AND status = 'connected'
+              AND platform = ANY(%s)
               AND (next_probe_at IS NULL OR next_probe_at <= %s)
               AND (probe_lease_expires_at IS NULL OR probe_lease_expires_at <= %s)
             RETURNING probe_attempt_count
             """,
-            (lease_token, expires_text, str(row["id"]), now_text, now_text),
+            (
+                lease_token,
+                expires_text,
+                str(row["id"]),
+                list(PROBE_PLATFORMS),
+                now_text,
+                now_text,
+            ),
         ).fetchone()
         if claimed is None:
             return None

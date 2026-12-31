@@ -22,17 +22,16 @@ from __future__ import annotations
 
 import json
 import logging
-import uuid
 
 import psycopg
 from fastapi import APIRouter, Request, Response
 from pydantic import ConfigDict, Field
 
 from app.admin_auth_routes import AdminReader, CustomerWriter
-from app.admin_customer_routes import _write_with_idempotency, require_customer_target
+from app.admin_customer_routes import require_customer_target
+from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
-from app.db_pg import MissingDatabaseConfigError, pg_transaction
 
 router = APIRouter(prefix="/api/control", tags=["admin-customer-annotations"])
 logger = logging.getLogger(__name__)
@@ -136,19 +135,19 @@ def _annotation_payload(
     }
 
 
+_service = AdminService(_UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE)
+
+
 @router.get("/customers/owner-candidates")
 def list_owner_candidates(actor: AdminReader) -> dict[str, object]:
     """负责人候选：启用中的管理员账号（审计员只读，不列入）。"""
     del actor
-    try:
-        with pg_transaction() as conn:
-            rows = conn.execute(
-                "SELECT id, username, display_name FROM users "
-                "WHERE role = 'admin' AND is_active = 1 "
-                "ORDER BY username, id"
-            ).fetchall()
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as conn:
+        rows = conn.execute(
+            "SELECT id, username, display_name FROM users "
+            "WHERE role = 'admin' AND is_active = 1 "
+            "ORDER BY username, id"
+        ).fetchall()
     return {
         "items": [
             {
@@ -165,15 +164,12 @@ def list_owner_candidates(actor: AdminReader) -> dict[str, object]:
 def list_customer_tags(actor: AdminReader) -> dict[str, object]:
     """已用过的标签（去重，按使用客户数降序）：列表筛选与批量打标签的候选。"""
     del actor
-    try:
-        with pg_transaction() as conn:
-            rows = conn.execute(
-                "SELECT tag, count(*) FROM customer_annotations ca, "
-                "LATERAL jsonb_array_elements_text(ca.tags_json) AS tag "
-                "GROUP BY tag ORDER BY count(*) DESC, tag LIMIT 200"
-            ).fetchall()
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as conn:
+        rows = conn.execute(
+            "SELECT tag, count(*) FROM customer_annotations ca, "
+            "LATERAL jsonb_array_elements_text(ca.tags_json) AS tag "
+            "GROUP BY tag ORDER BY count(*) DESC, tag LIMIT 200"
+        ).fetchall()
     return {"items": [{"tag": str(row[0]), "count": int(row[1])} for row in rows]}
 
 
@@ -272,28 +268,22 @@ def batch_update_customer_annotation(
                         actor.user_id,
                     ),
                 )
-            conn.execute(
-                "INSERT INTO audit_logs "
-                "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-                "VALUES (%s, %s, 'customer_annotation.update', 'customer_annotation', %s, %s)",
-                (
-                    str(uuid.uuid4()),
-                    actor.user_id,
-                    user_id,
-                    json.dumps(
-                        {
-                            "old_tags": old_tags,
-                            "new_tags": tags,
-                            "old_owner_user_id": before["owner_user_id"],
-                            "new_owner_user_id": new_owner or "",
-                            "batch": True,
-                            "reason": body.reason.strip(),
-                            "request_id": request_id,
-                        },
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    ),
-                ),
+            write_admin_audit(
+                conn,
+                actor_user_id=actor.user_id,
+                action="customer_annotation.update",
+                entity_type="customer_annotation",
+                entity_id=user_id,
+                metadata={
+                    "old_tags": old_tags,
+                    "new_tags": tags,
+                    "old_owner_user_id": before["owner_user_id"],
+                    "new_owner_user_id": new_owner or "",
+                    "batch": True,
+                    "reason": body.reason.strip(),
+                    "request_id": request_id,
+                },
+                compact=True,
             )
             results.append({"user_id": user_id, "ok": True, "message": ""})
         succeeded = sum(1 for item in results if item["ok"])
@@ -304,27 +294,15 @@ def batch_update_customer_annotation(
             "request_id": request_id,
         }
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 @router.get("/customers/{user_id}/annotation")
 def read_customer_annotation(user_id: str, actor: AdminReader) -> dict[str, object]:
     del actor
-    try:
-        with pg_transaction() as conn:
-            _require_customer(conn, user_id)
-            return _annotation_payload(conn, user_id=user_id)
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as conn:
+        _require_customer(conn, user_id)
+        return _annotation_payload(conn, user_id=user_id)
 
 
 @router.put("/customers/{user_id}/annotation")
@@ -391,32 +369,26 @@ def update_customer_annotation(
                 ),
             )
 
-        conn.execute(
-            "INSERT INTO audit_logs "
-            "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-            "VALUES (%s, %s, 'customer_annotation.update', 'customer_annotation', %s, %s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                user_id,
-                json.dumps(
-                    {
-                        "old_tags": before["tags"],
-                        "new_tags": tags,
-                        "old_owner_user_id": before["owner_user_id"],
-                        "new_owner_user_id": owner_user_id or "",
-                        # 备注原文不入审计：协作备注可能含客户隐私，留长度与
-                        # 新旧差异信号即可（审计要回答「谁改了什么时间」，
-                        # 不是「改成什么」——现文在标注表里随时可读）。
-                        "old_note_chars": len(str(before["note"])),
-                        "new_note_chars": len(note),
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="customer_annotation.update",
+            entity_type="customer_annotation",
+            entity_id=user_id,
+            metadata={
+                "old_tags": before["tags"],
+                "new_tags": tags,
+                "old_owner_user_id": before["owner_user_id"],
+                "new_owner_user_id": owner_user_id or "",
+                # 备注原文不入审计：协作备注可能含客户隐私，留长度与
+                # 新旧差异信号即可（审计要回答「谁改了什么时间」，
+                # 不是「改成什么」——现文在标注表里随时可读）。
+                "old_note_chars": len(str(before["note"])),
+                "new_note_chars": len(note),
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         logger.info(
             "customer annotation updated: user=%s actor=%s tags=%d owner=%s request=%s",
@@ -428,13 +400,4 @@ def update_customer_annotation(
         )
         return _annotation_payload(conn, user_id=user_id, request_id=request_id)
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)

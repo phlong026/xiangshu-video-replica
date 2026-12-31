@@ -248,6 +248,35 @@ describe("GenerationRecordsPage", () => {
     });
   });
 
+  it.each([
+    { mode: "客户详情", compact: true, summaryCalls: 0 },
+    { mode: "独立页面", compact: false, summaryCalls: 2 },
+  ])(
+    "$mode 首载和刷新均保留客户范围，聚合请求共 $summaryCalls 次",
+    async ({ compact, summaryCalls }) => {
+      render(
+        <GenerationRecordsPage compact={compact} initialUserId="user-1" />,
+      );
+      for (const call of [1, 2]) {
+        if (call === 2) {
+          fireEvent.click(screen.getByRole("button", { name: "刷新记录" }));
+        }
+        const table = await screen.findByRole("table", {
+          name: "用户生成记录列表",
+        });
+        expect(within(table).getAllByRole("row")).toHaveLength(4);
+        expect(adminApi.getAdminGenerationRecords).toHaveBeenNthCalledWith(
+          call,
+          expect.objectContaining({ userId: "user-1", offset: 0 }),
+        );
+      }
+      expect(adminApi.getAdminGenerationRecords).toHaveBeenCalledTimes(2);
+      expect(adminApi.getAdminGenerationRecordSummary).toHaveBeenCalledTimes(
+        summaryCalls,
+      );
+    },
+  );
+
   it("uses five business groups, keeps technical details folded; auditors see cost but not thumbnails or customer text", async () => {
     const statuses = [
       "CREATED",

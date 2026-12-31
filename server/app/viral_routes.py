@@ -15,7 +15,6 @@ from typing import Annotated, Any, Literal, NoReturn
 from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response, status
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.auth import (
@@ -30,12 +29,12 @@ from app.billing_meter import billing_context
 from app.customer_fence import BusinessDbDep
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
-from app.media_routes import api_base_url, get_media_storage
+from app.media_routes import api_base_url, get_media_storage, read_stored_object
 from app.permissions import require_not_auditor
 from app.script_from_audio import _iso_updated_at
 from app.settings import settings_encryption_key
 from app.storage import StorageBackendUnavailable, local_download_signature
-from app.usage_billing import accept_operation, finish_source, resolve_wallet_owner
+from app.usage_billing import finish_operation, resolve_wallet_owner
 from app.viral_keywords import configured_viral_categories
 from app.viral_media import (
     VIRAL_MEDIA_URL_TTL,
@@ -44,7 +43,7 @@ from app.viral_media import (
     viral_cover_key,
 )
 from app.viral_media_preparation import ViralMediaBusy
-from app.viral_resource_metering import measured_object_chunks
+from app.viral_search import release_viral_operation, reserve_search_operation
 from app.viral_store import (
     InvalidViralCursorError,
     ViralAvailability,
@@ -247,6 +246,7 @@ class ViralMediaResponse(BaseModel):
     url: str
     contentType: str
     cacheHit: bool
+    publicCache: bool = False
     video: ViralVideoItem | None = None
 
 
@@ -610,8 +610,17 @@ def fetch_viral_video_media(payload: ViralMediaRequest, db: BusinessDbDep) -> Vi
         video = require_customer_viral_access(
             conn, actor=actor, platform=payload.platform, video_id=payload.videoId
         )
+        # 本人导入回执只允许当前账号使用，旧推送标记也不能授权写入共享缓存。
+        public_cache = is_customer_visible_viral_video(
+            conn,
+            platform=payload.platform,
+            video_id=payload.videoId,
+            user_id=actor.id,
+            public_only=True,
+        )
     return ViralMediaResponse(
         video=_item(video),
+        publicCache=public_cache,
         kind=result.kind,
         url=_browser_playable_url(result.url, actor.id),
         contentType=result.content_type,
@@ -747,61 +756,29 @@ def fetch_viral_video_source(
                 conn, VIRAL_SOURCE_SERVICE, error_code="VIRAL_SOURCE_UNPRICED"
             )
             source_id = f"viral-source:{actor.id}:{key}"
-            latest = conn.execute(
-                "SELECT billing_round, state FROM billing_operations "
-                "WHERE user_id=%s AND service=%s AND source_id=%s "
-                "ORDER BY billing_round DESC LIMIT 1",
-                (actor.id, VIRAL_SOURCE_SERVICE, source_id),
-            ).fetchone()
-            billing_round = 1
-            if latest is not None:
-                billing_round = int(latest["billing_round"])
-                # 只有 PENDING（在途重试）复用轮次；SUCCEEDED 也开新一轮，
-                # 否则同一幂等键可以免费反复刷新一条视频的源站直链。
-                if str(latest["state"]) != "PENDING":
-                    billing_round += 1
-            accept_operation(
+            operation_id = reserve_search_operation(
                 conn,
                 user_id=actor.id,
                 service=VIRAL_SOURCE_SERVICE,
                 source_id=source_id,
-                units=1,
-                billing_round=billing_round,
                 request_fingerprint=f"{payload.platform}:{payload.videoId}:{key}",
             )
 
-    def release_reservation() -> None:
-        """外呼失败时释放预留（0 单位、未成功），避免凭空扣费。"""
-        with db.write() as (fail_conn, _fail_actor):
-            with fail_conn:
-                pending = fail_conn.execute(
-                    "SELECT state FROM billing_operations WHERE service=%s "
-                    "AND source_id=%s AND user_id=%s "
-                    "ORDER BY billing_round DESC LIMIT 1 FOR UPDATE",
-                    (VIRAL_SOURCE_SERVICE, source_id, actor.id),
-                ).fetchone()
-                if pending is not None and str(pending["state"]) == "PENDING":
-                    finish_source(
-                        fail_conn,
-                        source_id,
-                        units=0,
-                        succeeded=False,
-                        service=VIRAL_SOURCE_SERVICE,
-                    )
-
     try:
-        with billing_context(source_id):
+        with billing_context(
+            source_id, user_id=actor.id, source_kind=VIRAL_SOURCE_SERVICE, operation_id=operation_id
+        ):
             full_url, decode_key = _resolve_source_link(
                 client, video, platform=payload.platform, video_id=payload.videoId
             )
     except ViralSourceError as exc:
-        release_reservation()
+        release_viral_operation(db, operation_id)
         raise HTTPException(
             status_code=503,
             detail={"code": "VIRAL_SOURCE_UPSTREAM_FAILED", "message": str(exc)},
         ) from exc
     except Exception:
-        release_reservation()
+        release_viral_operation(db, operation_id)
         raise
     try:
         with db.write() as (conn, completed_actor):
@@ -811,19 +788,9 @@ def fetch_viral_video_source(
                 require_customer_viral_access(
                     conn, actor=completed_actor, platform=payload.platform, video_id=payload.videoId
                 )
-                finish_source(
-                    conn, source_id, units=1, succeeded=True, service=VIRAL_SOURCE_SERVICE
-                )
-                charged = int(
-                    conn.execute(
-                        "SELECT charged_credits FROM billing_operations "
-                        "WHERE service=%s AND source_id=%s AND user_id=%s "
-                        "ORDER BY billing_round DESC LIMIT 1",
-                        (VIRAL_SOURCE_SERVICE, source_id, actor.id),
-                    ).fetchone()[0]
-                )
+                charged = finish_operation(conn, operation_id=operation_id, units=1, succeeded=True)
     except Exception:
-        release_reservation()
+        release_viral_operation(db, operation_id)
         raise
     return ViralSourceResponse(
         platform=payload.platform,
@@ -990,64 +957,13 @@ def download_viral_media_file(
         )
     if not authorized:
         raise HTTPException(status_code=404, detail={"code": "OBJECT_NOT_FOUND"})
-    start, end, is_partial = _requested_byte_range(range_header, stored.size)
-    content_length = end - start + 1
-    headers = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "private, max-age=3600",
-        "Content-Length": str(content_length),
-    }
-    if is_partial:
-        headers["Content-Range"] = f"bytes {start}-{end}/{stored.size}"
-    return StreamingResponse(
-        measured_object_chunks(
-            storage.iter_object(key, start=start, end=end),
-            namespace=storage.cache_namespace,
-            key=stored.key,
-        ),
-        status_code=206 if is_partial else 200,
-        media_type=stored.content_type,
-        headers=headers,
+    return read_stored_object(
+        storage,
+        object_key=key,
+        authorized_viral=stored,
+        range_header=range_header,
+        cache_control="private, max-age=3600",
     )
-
-
-def _requested_byte_range(value: str | None, size: int) -> tuple[int, int, bool]:
-    if size <= 0:
-        raise HTTPException(
-            status_code=416,
-            detail={"code": "VIRAL_MEDIA_RANGE_INVALID"},
-            headers={"Content-Range": "bytes */0"},
-        )
-    if value is None:
-        return 0, size - 1, False
-    if not value.startswith("bytes=") or "," in value:
-        raise HTTPException(
-            status_code=416,
-            detail={"code": "VIRAL_MEDIA_RANGE_INVALID"},
-            headers={"Content-Range": f"bytes */{size}"},
-        )
-    raw_start, separator, raw_end = value[6:].partition("-")
-    try:
-        if not separator:
-            raise ValueError
-        if raw_start:
-            start = int(raw_start)
-            end = size - 1 if not raw_end else min(int(raw_end), size - 1)
-        else:
-            suffix_length = int(raw_end)
-            if suffix_length <= 0:
-                raise ValueError
-            start = max(0, size - suffix_length)
-            end = size - 1
-        if start < 0 or start >= size or end < start:
-            raise ValueError
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=416,
-            detail={"code": "VIRAL_MEDIA_RANGE_INVALID"},
-            headers={"Content-Range": f"bytes */{size}"},
-        ) from exc
-    return start, end, True
 
 
 VIRAL_DETAIL_SERVICE = "viral_detail"

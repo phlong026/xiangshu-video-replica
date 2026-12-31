@@ -290,11 +290,7 @@ def test_preview_and_import_share_one_object_across_every_import(pg_state, monke
 
     from app import viral_media
     from app.storage import FakeStorageAdapter
-    from app.viral_import import (
-        ViralImportWork,
-        discard_viral_import_outcome,
-        perform_viral_import_task,
-    )
+    from app.viral_import import ViralImportWork, perform_viral_import_task
 
     _exec(pg_state, "DELETE FROM viral_media_preparations")
     storage = FakeStorageAdapter(provider="cos", bucket="shared")
@@ -331,7 +327,6 @@ def test_preview_and_import_share_one_object_across_every_import(pg_state, monke
     old = perform_viral_import_task(work("u1", 1))
     new = perform_viral_import_task(work("u1", 2))
     other = perform_viral_import_task(work("u2", 1))
-    discard_viral_import_outcome(storage, outcome=old, actor_id="u1")
     assert len(calls) == 1
     # One shared object serves every import, including the other user's.
     assert new.stored.key == old.stored.key == other.stored.key
@@ -341,8 +336,6 @@ def test_preview_and_import_share_one_object_across_every_import(pg_state, monke
         _rows(pg_state, "SELECT storage_uri FROM viral_media_preparations")[0]["storage_uri"]
         == preview.storage_uri
     )
-    # Discarding an outcome must not remove the shared bytes any more.
-    assert storage.head_object(old.stored.key) is not None
 
 
 def test_broken_copy_backend_cannot_fail_an_import(pg_state, monkeypatch):
@@ -815,6 +808,7 @@ def test_private_link_receipt_preserves_owner_import_without_public_listing(
         CustomerDb(),
     )
     assert media.kind == "video" and media.cacheHit
+    assert media.publicCache is False
     request = ViralImportRequest(platform=platform, videoId="private-link", purpose="replica")
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
@@ -1031,7 +1025,8 @@ def _fail(lease: ViralImportLease, cause: Exception) -> None:
         fail_viral_import_task(BusinessConnection.postgres(raw), lease=lease, cause=cause)
 
 
-def test_import_commit_acknowledgement_loss_preserves_published_project_copy(pg_state, monkeypatch):
+@pytest.mark.parametrize("fault", ["commit_ack", "lease_lost", "withdrawn"])
+def test_import_worker_fences_delivery_and_preserves_shared_bytes(pg_state, monkeypatch, fault):
     from contextlib import contextmanager
 
     from app import generation_worker as worker
@@ -1041,8 +1036,14 @@ def test_import_commit_acknowledgement_loss_preserves_published_project_copy(pg_
     _seed_base(pg_state)
     _exec(
         pg_state,
-        "INSERT INTO viral_videos(platform,video_id,title,collection_published,pushed_at) "
-        "VALUES('douyin','vid-1','已推送素材',1,now())",
+        "INSERT INTO viral_runtime_controls(id,import_enabled) VALUES(1,1) "
+        "ON CONFLICT(id) DO UPDATE SET import_enabled=1",
+    )
+    _exec(
+        pg_state,
+        "INSERT INTO viral_videos(platform,video_id,title,collection_published,pushed_at,"
+        "duration_ms) "
+        "VALUES('douyin','vid-1','已推送素材',1,now(),5000)",
     )
     _seed_operator_source(pg_state, "vid-1")
     _exec(
@@ -1054,32 +1055,56 @@ def test_import_commit_acknowledgement_loss_preserves_published_project_copy(pg_
     storage = FakeStorageAdapter(provider="cos", bucket="project")
     stored = storage.put_object("project/attempt-1.mp4", b"project-video", content_type="video/mp4")
     outcome = ViralImportOutcome(stored=stored, media_kind="video", duration_seconds=5)
-    monkeypatch.setattr(worker, "prepare_viral_import_task", lambda *args, **kwargs: object())
-    monkeypatch.setattr(worker, "perform_viral_import_task", lambda *_: outcome)
     original = worker.pg_transaction
     lost = False
+    in_transaction = False
+
+    def read_shared_media(work):
+        assert not in_transaction
+        assert work.lease.id == "commit-receipt"
+        if fault == "lease_lost":
+            _expire_lease(pg_state, work.lease.id)
+            replacement = _acquire("replacement")
+            assert replacement is not None and replacement.attempt == 2
+        elif fault == "withdrawn":
+            _exec(pg_state, "UPDATE viral_videos SET collection_published=0 WHERE video_id='vid-1'")
+        return outcome
+
+    monkeypatch.setattr(worker, "perform_viral_import_task", read_shared_media)
 
     @contextmanager
     def commit_then_disconnect():
-        nonlocal lost
+        nonlocal lost, in_transaction
         with original() as raw:
-            yield raw
+            in_transaction = True
+            try:
+                yield raw
+            finally:
+                in_transaction = False
             published = (
                 raw.execute(
                     "SELECT status FROM viral_import_tasks WHERE id='commit-receipt'"
                 ).fetchone()[0]
                 == "SUCCEEDED"
             )
-        if published and not lost:
+        if fault == "commit_ack" and published and not lost:
             lost = True
             raise OSError("committed transaction acknowledgement lost")
 
     monkeypatch.setattr(worker, "pg_transaction", commit_then_disconnect)
     assert worker.run_pg_worker_once(worker_id="commit-worker", storage=storage, max_tasks=1) == 1
-    assert lost
-    assert _import_row(pg_state, "commit-receipt")["status"] == "SUCCEEDED"
     assert storage.get_object(stored.key) == b"project-video"
-    assert _one(pg_state, "SELECT count(*) FROM assets WHERE storage_uri=%s", (stored.uri,)) == 1
+    row = _import_row(pg_state, "commit-receipt")
+    assets = _one(pg_state, "SELECT count(*) FROM assets WHERE storage_uri=%s", (stored.uri,))
+    if fault == "commit_ack":
+        assert lost and row["status"] == "SUCCEEDED" and assets == 1
+    elif fault == "lease_lost":
+        assert (row["status"], row["locked_by"], row["attempt"]) == ("RUNNING", "replacement", 2)
+        assert assets == 0
+    else:
+        assert row["status"] == "FAILED" and row["retryable"] == 0
+        assert row["error_code"] in {"VIRAL_VIDEO_NOT_FOUND", "VIRAL_VIDEO_UNAVAILABLE"}
+        assert assets == 0
 
 
 # ===========================================================================

@@ -33,6 +33,7 @@ from app.admin_generation_routes import router as admin_generation_router
 from app.admin_publish_reconcile_routes import router as admin_publish_reconcile_router
 from app.admin_publish_stats_routes import router as publish_stats_router
 from app.admin_refund_routes import router as admin_refund_router
+from app.admin_replica_pipeline_routes import router as admin_replica_pipeline_router
 from app.admin_runtime_routes import router as admin_runtime_router
 from app.admin_search_routes import router as admin_search_router
 from app.admin_session_routes import router as admin_session_router
@@ -104,6 +105,8 @@ from app.studio_draft_routes import router as studio_draft_router
 from app.studio_messages import router as studio_messages_router
 from app.studio_routes import router as studio_router
 from app.task_diagnostic_routes import router as task_diagnostic_router
+from app.tenant_brand import router as tenant_brand_router
+from app.tenant_routes import router as tenant_router
 from app.training_material_routes import router as training_material_router
 from app.viral_import_routes import router as viral_import_router
 from app.viral_routes import router as viral_router
@@ -203,7 +206,7 @@ async def _business_http_exception_dispatch(request: Request, error: Exception) 
     return await business_http_exception_handler(request, error)
 
 
-app = VideoReplicaAPI(title="Video Replica API", version="2.6.18", lifespan=_lifespan)
+app = VideoReplicaAPI(title="Video Replica API", version="2.6.24", lifespan=_lifespan)
 app.add_exception_handler(HTTPException, _business_http_exception_dispatch)
 app.add_exception_handler(Exception, unhandled_exception_response)
 
@@ -426,6 +429,7 @@ app.include_router(announcement_router)
 app.include_router(training_material_router)
 app.include_router(display_settings_router)
 app.include_router(worker_observation_router)
+app.include_router(admin_replica_pipeline_router)
 app.include_router(analysis_parse_stats_router)
 app.include_router(publish_stats_router)
 app.include_router(admin_publish_reconcile_router)
@@ -445,6 +449,8 @@ app.include_router(credit_conversion_router)
 app.include_router(admin_runtime_router)
 app.include_router(admin_audit_router)
 app.include_router(customer_auth_router)
+app.include_router(tenant_brand_router)
+app.include_router(tenant_router)
 app.include_router(customer_activation_router)
 app.include_router(customer_device_router)
 app.include_router(customer_session_router)

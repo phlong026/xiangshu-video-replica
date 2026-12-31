@@ -802,6 +802,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/studio/publish/copy/optimize": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Optimize Publish Copy */
+    post: operations["optimize_publish_copy_api_studio_publish_copy_optimize_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/studio/publish/accounts": {
     parameters: {
       query?: never;
@@ -1738,6 +1755,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/oral/tasks/resolve-submission": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Resolve Oral Submission */
+    post: operations["resolve_oral_submission_api_oral_tasks_resolve_submission_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/oral/tasks/{task_id}": {
     parameters: {
       query?: never;
@@ -1767,6 +1801,23 @@ export interface paths {
     put?: never;
     /** Refresh Oral Generation Task */
     post: operations["refresh_oral_generation_task_api_oral_tasks__task_id__refresh_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/oral/tasks/{task_id}/result-link": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Oral Result Link */
+    post: operations["oral_result_link_api_oral_tasks__task_id__result_link_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -3471,8 +3522,8 @@ export interface paths {
      * List Training Materials
      * @description 上架素材（置顶序优先，新→旧次之）。只读，客户无任何写入口。
      *
-     *     标签面（tag_facet）按**分页前的全量可见集合**聚合（评审 r1-P1-5）：
-     *     翻页之外的标签同样可选，筛选 chips 不随分页缩水。
+     *     ``folder_id`` 为空 = 全部可见素材；``__none__`` = 未分类；其余为指定文件夹
+     *     （只返回直接归属该文件夹的素材）。文件夹树与标签面按全量可见集合聚合。
      */
     get: operations["list_training_materials_api_training_materials_get"];
     put?: never;
@@ -3483,7 +3534,7 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
-  "/api/training-materials/{material_id}/download-url": {
+  "/api/control/training-materials/folders": {
     parameters: {
       query?: never;
       header?: never;
@@ -3493,17 +3544,38 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Create Training Material Download Url
-     * @description 签发短时效防盗链直链（30 分钟）；仅统计成功签发的下载链接。
-     *
-     *     直链为「持有即访问」的公开 URL——过期自动失效；界面在媒体 error 时
-     *     重签一次（方案 §5.2）。签发需登录会话。
+     * Create Training Material Folder
+     * @description 新建文件夹；``parent_id`` 为空 = 顶层。
      */
-    post: operations["create_training_material_download_url_api_training_materials__material_id__download_url_post"];
+    post: operations["create_training_material_folder_api_control_training_materials_folders_post"];
     delete?: never;
     options?: never;
     head?: never;
     patch?: never;
+    trace?: never;
+  };
+  "/api/control/training-materials/folders/{folder_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Delete Training Material Folder
+     * @description 删除文件夹：子文件夹与素材上移一级（顶层文件夹的内容回到未分类）。
+     */
+    delete: operations["delete_training_material_folder_api_control_training_materials_folders__folder_id__delete"];
+    options?: never;
+    head?: never;
+    /**
+     * Update Training Material Folder
+     * @description 改名、移动（含移到顶层）或调整排序；不能移入自身/子孙，新层级不超过上限。
+     */
+    patch: operations["update_training_material_folder_api_control_training_materials_folders__folder_id__patch"];
     trace?: never;
   };
   "/api/control/training-materials": {
@@ -3518,29 +3590,9 @@ export interface paths {
     put?: never;
     /**
      * Create Training Material
-     * @description 上传：标签必填（JSON 数组）；文件流式处理，最大 2 GiB。
+     * @description 新增外链素材：标题/标签/网址必填校验，不保存任何文件。
      */
     post: operations["create_training_material_api_control_training_materials_post"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/api/control/training-materials/{material_id}/direct-link": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    /**
-     * Get Training Material Direct Link
-     * @description 管理端复制用直链：不递增下载计数；软删拒绝签发（下架仍可签，便于预演）。
-     */
-    get: operations["get_training_material_direct_link_api_control_training_materials__material_id__direct_link_get"];
-    put?: never;
-    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -3559,14 +3611,15 @@ export interface paths {
     post?: never;
     /**
      * Delete Training Material
-     * @description 软删：客户立即不可见且无法重签直链；存储对象保留以便误删恢复。
+     * @description 软删：客户立即不可见；素材行保留（含历史存储引用），误删可恢复。
      */
     delete: operations["delete_training_material_api_control_training_materials__material_id__delete"];
     options?: never;
     head?: never;
     /**
      * Update Training Material
-     * @description 部分更新：非空字段覆盖；tags/sort_order/visible 用 None 表示不修改。
+     * @description 部分更新：title/description 传非空才改；tags/sort_order/visible 用 null 不改；
+     *     external_url 与 folder_id 支持显式 null（清空网址 / 移出文件夹）。
      */
     patch: operations["update_training_material_api_control_training_materials__material_id__patch"];
     trace?: never;
@@ -3600,6 +3653,26 @@ export interface paths {
     };
     /** Read Worker Observations */
     get: operations["read_worker_observations_api_control_worker_observations_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/replica-pipelines": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List Admin Replica Pipelines
+     * @description 全站一键复刻任务（管理端只读列表）：状态筛选 + 关键词检索 + 偏移分页。
+     */
+    get: operations["list_admin_replica_pipelines_api_control_replica_pipelines_get"];
     put?: never;
     post?: never;
     delete?: never;
@@ -3949,6 +4022,31 @@ export interface paths {
      *     所有者的积分；``ARCHIVE_ONLY`` 路径重新排队恢复已付款成片的存档。
      */
     post: operations["retry_generation_record_api_control_generation_records__record_id__retry_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/generation-records/{record_id}/abandon": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Abandon Generation Record
+     * @description 放弃一条无回执的待核对视频任务并全额释放客户预占。
+     *
+     *     只收 ``SUBMISSION_UNCERTAIN`` 且没有任何服务商回执的任务——有回执必须走
+     *     对账，否则可能把已受理的付费提交判死。资金收尾复用生成域实战路径
+     *     （终态 CAS + 内部账单失败收口 + 公平队列槽归还），批次状态同事务收口。
+     *     同一把幂等钥匙重放时原样返回第一次的结果，不重复释放。
+     */
+    post: operations["abandon_generation_record_api_control_generation_records__record_id__abandon_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -4372,7 +4470,7 @@ export interface paths {
      * @description 价格试算（只读）：输入客户（可选）、业务、数量，输出原价、命中折扣、
      *     实扣积分、折合金额、我方成本与毛利。
      *
-     *     计算必须调用与结算同一套计价函数（``retail_snapshot``），前端不复刻公式
+     *     计算必须调用与结算同一套计价函数（``RetailPrice.snapshot``），前端不复刻公式
      *     （方案 P1 验收：试算与实际扣费一致）。写契约仅用于留痕与幂等——本接口
      *     不落任何业务数据。
      */
@@ -4558,6 +4656,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/viral/replica-guide/seen": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Mark Replica Guide Seen
+     * @description 同账号共用一次引导回执，兼容已在旧客户端看过的用户。
+     */
+    post: operations["mark_replica_guide_seen_api_viral_replica_guide_seen_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/viral/replica-total-quote": {
     parameters: {
       query?: never;
@@ -4585,7 +4703,14 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    get?: never;
+    /**
+     * List Replica Pipelines
+     * @description 账号级复刻任务列表：从受理到交付始终只有一条主记录。
+     *
+     *     ``project_id`` 供复刻页按项目取最近的一键记录：拆解阶段失败的管线还没把角色
+     *     写到项目上，手动页靠这条记录沿用它的角色版本。
+     */
+    get: operations["list_replica_pipelines_api_viral_replica_pipelines_get"];
     put?: never;
     /**
      * Initiate Replica Pipeline
@@ -4627,10 +4752,7 @@ export interface paths {
     };
     /**
      * List Pipeline Characters
-     * @description 发起弹层的人物候选（owner 的可用已发布人物版本）.
-     *
-     *     归属链、发布状态与授权状态在 SQL 里一次过滤（域权威判定仍由
-     *     list_available_project_character_versions 在受理时兜底）。
+     * @description 一键复刻只列出本人可用的场景。旧基础版默认值只映射到同人物唯一可用的场景。
      */
     get: operations["list_pipeline_characters_api_viral_replica_pipelines_characters_get"];
     put?: never;
@@ -4663,6 +4785,43 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/viral/replica-preflight": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Estimate Replica Preprocessing */
+    post: operations["estimate_replica_preprocessing_api_viral_replica_preflight_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/viral/replica-pipelines/{pipeline_id}/title": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /**
+     * Rename Replica Pipeline
+     * @description 改名仅影响这次复刻，同步已建立的成片批次。
+     */
+    patch: operations["rename_replica_pipeline_api_viral_replica_pipelines__pipeline_id__title_patch"];
+    trace?: never;
+  };
   "/api/viral/replica-pipelines/active": {
     parameters: {
       query?: never;
@@ -4672,7 +4831,7 @@ export interface paths {
     };
     /**
      * Find Active Replica Pipeline
-     * @description 从服务端恢复当前账号、当前视频的未完成任务，不信任本地缓存。
+     * @description 恢复当前视频的未完成任务或上一次可从原项目接手的首帧失败。
      */
     get: operations["find_active_replica_pipeline_api_viral_replica_pipelines_active_get"];
     put?: never;
@@ -5846,6 +6005,264 @@ export interface paths {
      * @description Password -> real fenced session; never manufactures an activation code.
      */
     post: operations["password_login_api_customer_login_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/branding/{slug}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Public Brand */
+    get: operations["public_brand_api_branding__slug__get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/branding/{slug}/logo": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Public Logo */
+    get: operations["public_logo_api_branding__slug__logo_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/customer/branding": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Customer Brand */
+    get: operations["customer_brand_api_customer_branding_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/platform/tenants": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List Tenants */
+    get: operations["list_tenants_api_control_platform_tenants_get"];
+    put?: never;
+    /** Open Tenant */
+    post: operations["open_tenant_api_control_platform_tenants_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/platform/tenants/{tenant_id}/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Change Status */
+    post: operations["change_status_api_control_platform_tenants__tenant_id__status_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/platform/tenants/{tenant_id}/renew": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Renew */
+    post: operations["renew_api_control_platform_tenants__tenant_id__renew_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/platform/tenants/{tenant_id}/recharge": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Recharge */
+    post: operations["recharge_api_control_platform_tenants__tenant_id__recharge_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/platform/tenants/{tenant_id}/admin": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Handover */
+    post: operations["handover_api_control_platform_tenants__tenant_id__admin_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/session": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Dashboard */
+    get: operations["dashboard_api_company_session_get"];
+    put?: never;
+    /** Login */
+    post: operations["login_api_company_session_post"];
+    /** Logout */
+    delete: operations["logout_api_company_session_delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/charges": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Charges */
+    get: operations["charges_api_company_charges_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/charges.csv": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Export Charges */
+    get: operations["export_charges_api_company_charges_csv_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/renewal-request": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Renewal */
+    post: operations["request_renewal_api_company_renewal_request_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/members": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Add Member */
+    post: operations["add_member_api_company_members_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/members/{user_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Edit Member */
+    post: operations["edit_member_api_company_members__user_id__post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/brand": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Edit Brand */
+    post: operations["edit_brand_api_company_brand_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -9343,6 +9760,26 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
+    /** Account */
+    Account: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Username */
+      username: string;
+      /**
+       * Password
+       * Format: password
+       */
+      password: string;
+    };
     /** AccountSummary */
     AccountSummary: {
       /** User Id */
@@ -9733,26 +10170,16 @@ export interface components {
     AnalysisTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Asset Id */
-      asset_id: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
       error_message: string | null;
-      /** Failure Phase */
-      failure_phase: string | null;
       /** Retryable */
       retryable: boolean;
-      /** Request Id */
-      request_id: string | null;
       /** Created At */
       created_at: string;
       /** Updated At */
@@ -9761,6 +10188,16 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Asset Id */
+      asset_id: string;
+      /** Result Version Id */
+      result_version_id: string | null;
+      /** Failure Phase */
+      failure_phase: string | null;
+      /** Request Id */
+      request_id: string | null;
     };
     /** AnnouncementCreateRequest */
     AnnouncementCreateRequest: {
@@ -9927,6 +10364,55 @@ export interface components {
       /** Content Type */
       content_type: string | null;
     };
+    /** AuditLogItem */
+    AuditLogItem: {
+      /** Event Id */
+      event_id: string;
+      /** Event Type */
+      event_type: string;
+      /** Actor User Id */
+      actor_user_id: string;
+      /** Actor Username */
+      actor_username: string;
+      /** Target User Id */
+      target_user_id: string;
+      /** Target Username */
+      target_username: string;
+      /** Source Document Type */
+      source_document_type: string;
+      /** Source Document Ref */
+      source_document_ref: string;
+      /** Reason */
+      reason: string;
+      /** Request Id */
+      request_id: string;
+      /** Created At */
+      created_at: string;
+      /** Change Subject */
+      change_subject: string | null;
+      /** Old Unit Price Fen */
+      old_unit_price_fen: number | null;
+      /** New Unit Price Fen */
+      new_unit_price_fen: number | null;
+      /** Change Detail */
+      change_detail: {
+        [key: string]: unknown;
+      } | null;
+      /** Sensitive */
+      sensitive: boolean;
+      /** Target Company Name */
+      target_company_name: string;
+      /** Event Label */
+      event_label: string;
+      /** Event Group */
+      event_group: string;
+      /** Event Group Label */
+      event_group_label: string;
+      /** Target Label */
+      target_label: string;
+      /** Change Summary */
+      change_summary: string;
+    };
     /** AuditLogResponse */
     AuditLogResponse: {
       /** Id */
@@ -10031,6 +10517,17 @@ export interface components {
        */
       refunded_credits: number;
     };
+    /** BatchDelivery */
+    BatchDelivery: {
+      /** Id */
+      id: string;
+      /** Quantity */
+      quantity: number;
+      progress: components["schemas"]["BatchProgress"];
+      credits?: components["schemas"]["BatchCredits"];
+      /** Tasks */
+      tasks: components["schemas"]["DeliveryTask"][];
+    };
     /** BatchProgress */
     BatchProgress: {
       /** Total Count */
@@ -10052,6 +10549,10 @@ export interface components {
     BatchResult: {
       /** Id */
       id: string;
+      /** Quantity */
+      quantity: number;
+      progress: components["schemas"]["BatchProgress"];
+      credits?: components["schemas"]["BatchCredits"];
       /** Project Id */
       project_id?: string | null;
       /** Project Name */
@@ -10060,10 +10561,6 @@ export interface components {
       prompt_version_id: string;
       /** Status */
       status: string;
-      /** Quantity */
-      quantity: number;
-      /** Stale */
-      stale: boolean;
       /** Display Name */
       display_name?: string | null;
       /** Source Batch Id */
@@ -10077,8 +10574,8 @@ export interface components {
        * @default replica
        */
       creation_kind: string;
-      progress: components["schemas"]["BatchProgress"];
-      credits?: components["schemas"]["BatchCredits"];
+      /** Stale */
+      stale: boolean;
       /** Tasks */
       tasks: components["schemas"]["TaskResult"][];
     };
@@ -10149,46 +10646,6 @@ export interface components {
       /** Recharge Step Fen */
       recharge_step_fen: number;
     };
-    /** Body_create_training_material_api_control_training_materials_post */
-    Body_create_training_material_api_control_training_materials_post: {
-      /** File */
-      file: string;
-      /**
-       * Title
-       * @default
-       */
-      title: string;
-      /**
-       * Description
-       * @default
-       */
-      description: string;
-      /**
-       * Tags
-       * @default
-       */
-      tags: string;
-      /**
-       * Sort Order
-       * @default 0
-       */
-      sort_order: number;
-      /**
-       * Visible
-       * @default true
-       */
-      visible: boolean;
-      /**
-       * Confirm
-       * @default false
-       */
-      confirm: boolean;
-      /**
-       * Reason
-       * @default
-       */
-      reason: string;
-    };
     /** Body_enqueue_global_simple_character_api_simple_characters_tasks_generate_post */
     Body_enqueue_global_simple_character_api_simple_characters_tasks_generate_post: {
       /** File */
@@ -10212,6 +10669,12 @@ export interface components {
        * @default false
        */
       image_consent_accepted: boolean;
+      /**
+       * Model
+       * @default gpt-image-2
+       * @enum {string}
+       */
+      model: "gpt-image-2" | "nano-banana-pro-2k";
     };
     /** Body_enqueue_project_simple_character_api_simple_characters_tasks__project_id__generate_post */
     Body_enqueue_project_simple_character_api_simple_characters_tasks__project_id__generate_post: {
@@ -10236,6 +10699,12 @@ export interface components {
        * @default false
        */
       image_consent_accepted: boolean;
+      /**
+       * Model
+       * @default gpt-image-2
+       * @enum {string}
+       */
+      model: "gpt-image-2" | "nano-banana-pro-2k";
     };
     /** Body_enqueue_regenerate_contact_sheet_api_simple_characters_identities__identity_id__regenerate_contact_sheet_task_post */
     Body_enqueue_regenerate_contact_sheet_api_simple_characters_identities__identity_id__regenerate_contact_sheet_task_post: {
@@ -10315,6 +10784,32 @@ export interface components {
        * @default
        */
       tags: string;
+    };
+    /** Brand */
+    Brand: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Name */
+      name: string;
+      /** Primary Color */
+      primary_color: string | null;
+      /** Login Title */
+      login_title: string | null;
+      /** Login Description */
+      login_description: string | null;
+      /**
+       * Logo Png
+       * @default
+       */
+      logo_png: string | null;
     };
     /** BrowserAccount */
     BrowserAccount: {
@@ -10416,6 +10911,7 @@ export interface components {
         | "FRONT_FULL"
         | "LEFT_45"
         | "LEFT_SIDE"
+        | "LEFT_45_FACE"
         | "RIGHT_45"
         | "RIGHT_SIDE"
         | "IMPORTED_REFERENCE";
@@ -10704,26 +11200,10 @@ export interface components {
     CharacterSheetTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string | null;
-      /** Identity Id */
-      identity_id: string | null;
-      /** Operation */
-      operation: string;
-      /** Display Name */
-      display_name: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Identity Id */
-      result_identity_id: string | null;
-      /** Result Version Id */
-      result_version_id: string | null;
-      /** Result */
-      result: {
-        [key: string]: unknown;
-      } | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -10738,6 +11218,22 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string | null;
+      /** Identity Id */
+      identity_id: string | null;
+      /** Operation */
+      operation: string;
+      /** Display Name */
+      display_name: string;
+      /** Result Identity Id */
+      result_identity_id: string | null;
+      /** Result Version Id */
+      result_version_id: string | null;
+      /** Result */
+      result: {
+        [key: string]: unknown;
+      } | null;
     };
     /** CharacterVersion */
     CharacterVersion: {
@@ -10865,6 +11361,33 @@ export interface components {
       /** Profit Fen */
       profit_fen?: number | null;
     };
+    /** CompanyBrand */
+    CompanyBrand: {
+      /** Slug */
+      slug: string;
+      /** Name */
+      name: string;
+      /** Logo Url */
+      logo_url: string | null;
+      /** Primary Color */
+      primary_color: string | null;
+      /** Login Title */
+      login_title: string | null;
+      /** Login Description */
+      login_description: string | null;
+      /** Version */
+      version: number;
+    };
+    /** CompanyLogin */
+    CompanyLogin: {
+      /** Username */
+      username: string;
+      /**
+       * Password
+       * Format: password
+       */
+      password: string;
+    };
     /**
      * CompileH3PreviewRequest
      * @description 前端用于实时预览 H3 提示词编译结果
@@ -10935,6 +11458,10 @@ export interface components {
       allow_unverified: boolean;
       /** First Frame Candidates Version Id */
       first_frame_candidates_version_id?: string | null;
+      /** Reuse Analysis Version Id */
+      reuse_analysis_version_id?: string | null;
+      /** Reuse Shot Card Version Id */
+      reuse_shot_card_version_id?: string | null;
     };
     /** ConfirmNotChargedRequest */
     ConfirmNotChargedRequest: {
@@ -11720,6 +12247,35 @@ export interface components {
       /** Display Name */
       display_name: string;
     };
+    /** CustomerSessionListItem */
+    CustomerSessionListItem: {
+      /** Session Id */
+      session_id: string;
+      /** User Id */
+      user_id: string;
+      /** Username */
+      username: string;
+      /** Device Id */
+      device_id: string;
+      /** Session Epoch */
+      session_epoch: number;
+      /** Lease Until */
+      lease_until: string;
+      /** Last Heartbeat At */
+      last_heartbeat_at: string;
+      /** Created At */
+      created_at: string;
+      /** Updated At */
+      updated_at: string;
+      /** Device Name */
+      device_name: string;
+      /** Platform */
+      platform: string;
+      /** Slot No */
+      slot_no: number;
+      /** Device Status */
+      device_status: string;
+    };
     /** CustomerSignupRequest */
     CustomerSignupRequest: {
       /** Username */
@@ -11789,6 +12345,17 @@ export interface components {
       external_order_ref?: string | null;
       /** Recipient Ref */
       recipient_ref?: string | null;
+    };
+    /** DeliveryTask */
+    DeliveryTask: {
+      /** Status */
+      status: string;
+      /** Result Asset Id */
+      result_asset_id: string | null;
+      /** Direct Result Available */
+      direct_result_available: boolean;
+      /** Superseded By Task Id */
+      superseded_by_task_id: string | null;
     };
     /** DeploymentSettings */
     DeploymentSettings: {
@@ -11981,6 +12548,29 @@ export interface components {
       /** Items */
       items: components["schemas"]["DownloadUrlItem"][];
     };
+    /** EditMember */
+    EditMember: {
+      /** Businesses */
+      businesses: string[];
+      /** Allow Api Keys */
+      allow_api_keys: boolean;
+      /** Allow Publish Accounts */
+      allow_publish_accounts: boolean;
+      /** Monthly Quota Credits */
+      monthly_quota_credits: number | null;
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Is Active */
+      is_active: boolean;
+    };
     /** EmailStateResponse */
     EmailStateResponse: {
       /** Email */
@@ -12020,6 +12610,8 @@ export interface components {
       character_reference_selection_id?: string | null;
       /** Idempotency Key */
       idempotency_key: string;
+      /** Shot Card Version Id */
+      shot_card_version_id?: string | null;
     };
     /** EvidenceUpdate */
     EvidenceUpdate: {
@@ -12336,7 +12928,8 @@ export interface components {
         | "CHARACTER_VIEW_IMAGE"
         | "SOURCE_FRAME_AI_SCORE"
         | "SOURCE_FRAME_PROCESS"
-        | "ANALYSIS";
+        | "ANALYSIS"
+        | "REPLICA_PIPELINE";
       /** Error Code */
       error_code?: string | null;
       /** Threshold Percent */
@@ -12348,26 +12941,10 @@ export interface components {
     FirstFrameTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
       /** Status */
       status: string;
-      /**
-       * Stage
-       * @enum {string}
-       */
-      stage:
-        | "QUEUED"
-        | "PREPARING"
-        | "GENERATING"
-        | "VERIFYING"
-        | "SUCCEEDED"
-        | "FAILED"
-        | "NEEDS_REVIEW";
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -12382,6 +12959,22 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /**
+       * Stage
+       * @enum {string}
+       */
+      stage:
+        | "QUEUED"
+        | "PREPARING"
+        | "GENERATING"
+        | "VERIFYING"
+        | "SUCCEEDED"
+        | "FAILED"
+        | "NEEDS_REVIEW";
+      /** Result Version Id */
+      result_version_id: string | null;
     };
     /** ForgotPasswordRequest */
     ForgotPasswordRequest: {
@@ -12448,24 +13041,18 @@ export interface components {
     GenerationBatchListItem: {
       /** Id */
       id: string;
+      /** Quantity */
+      quantity: number;
+      progress: components["schemas"]["BatchProgress"];
+      credits?: components["schemas"]["BatchCredits"];
       /** Project Id */
       project_id?: string | null;
       /** Project Name */
       project_name: string;
-      /** Created By User Id */
-      created_by_user_id: string;
-      /** Created By Display Name */
-      created_by_display_name: string;
       /** Prompt Version Id */
       prompt_version_id: string;
       /** Status */
       status: string;
-      /** Quantity */
-      quantity: number;
-      /** Created At */
-      created_at: string;
-      /** Updated At */
-      updated_at: string;
       /** Display Name */
       display_name?: string | null;
       /** Source Batch Id */
@@ -12479,8 +13066,16 @@ export interface components {
        * @default replica
        */
       creation_kind: string;
-      progress: components["schemas"]["BatchProgress"];
-      credits?: components["schemas"]["BatchCredits"];
+      /** Created By User Id */
+      created_by_user_id: string;
+      /** Created By Display Name */
+      created_by_display_name: string;
+      /** Created At */
+      created_at: string;
+      /** Updated At */
+      updated_at: string;
+      /** Replica Pipeline Id */
+      replica_pipeline_id?: string | null;
       /** Total Estimated Cost */
       total_estimated_cost: number | null;
       /** Total Actual Cost */
@@ -12637,8 +13232,6 @@ export interface components {
     GenerationReconcileOperationResponse: {
       /** Id */
       id: string;
-      /** Task Id */
-      task_id: string;
       /** Status */
       status: string;
       /** Attempt */
@@ -12657,6 +13250,8 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Task Id */
+      task_id: string;
     };
     /**
      * GenerationRecordCount
@@ -13331,6 +13926,42 @@ export interface components {
       producer: components["schemas"]["MaterialUsageSection"];
       reference: components["schemas"]["MaterialUsageSection"];
     };
+    /** Member */
+    Member: {
+      /** Businesses */
+      businesses?: string[];
+      /**
+       * Allow Api Keys
+       * @default false
+       */
+      allow_api_keys: boolean;
+      /**
+       * Allow Publish Accounts
+       * @default false
+       */
+      allow_publish_accounts: boolean;
+      /** Monthly Quota Credits */
+      monthly_quota_credits?: number | null;
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Username */
+      username: string;
+      /**
+       * Password
+       * Format: password
+       */
+      password: string;
+      /** Display Name */
+      display_name: string;
+    };
     /** NotificationPolicy */
     NotificationPolicy: {
       /**
@@ -13342,7 +13973,9 @@ export interface components {
         | "unconfigured_rates"
         | "reconciliation"
         | "sensitive_events"
-        | "collection_budget";
+        | "collection_budget"
+        | "provider_balance_error"
+        | "uncertain_generation_review";
       /**
        * Enabled
        * @default true
@@ -13365,6 +13998,65 @@ export interface components {
        * @default email
        */
       channel: "email" | null;
+    };
+    /**
+     * OffsetPage
+     * @description 只用于四字段一致的后台列表。窗口边界和总数来源仍由查询决定。
+     */
+    OffsetPage_AuditLogItem_: {
+      /** Items */
+      items: components["schemas"]["AuditLogItem"][];
+      /** Total */
+      total: number;
+      /** Limit */
+      limit: number;
+      /** Offset */
+      offset: number;
+    };
+    /**
+     * OffsetPage
+     * @description 只用于四字段一致的后台列表。窗口边界和总数来源仍由查询决定。
+     */
+    OffsetPage_CustomerSessionListItem_: {
+      /** Items */
+      items: components["schemas"]["CustomerSessionListItem"][];
+      /** Total */
+      total: number;
+      /** Limit */
+      limit: number;
+      /** Offset */
+      offset: number;
+    };
+    /** Opening */
+    Opening: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Username */
+      username: string;
+      /**
+       * Password
+       * Format: password
+       */
+      password: string;
+      /** Reference */
+      reference: string;
+      /**
+       * Valid Until
+       * Format: date-time
+       */
+      valid_until: string;
+      /** Slug */
+      slug: string;
+      /** Name */
+      name: string;
     };
     /** OperationEstimateRequest */
     OperationEstimateRequest: {
@@ -13430,6 +14122,16 @@ export interface components {
        * @enum {string}
        */
       purpose: "AVATAR" | "VOICE" | "AVATAR_CLONE" | "VOICE_CLONE";
+    };
+    /** OralResultLinkResponse */
+    OralResultLinkResponse: {
+      /** Url */
+      url: string;
+    };
+    /** OralSubmissionResolutionRequest */
+    OralSubmissionResolutionRequest: {
+      /** Idempotency Key */
+      idempotency_key: string;
     };
     /** OralTaskPageResponse */
     OralTaskPageResponse: {
@@ -13854,7 +14556,8 @@ export interface components {
         | "FRONT_HALF"
         | "FRONT_FULL"
         | "LEFT_45"
-        | "LEFT_SIDE";
+        | "LEFT_SIDE"
+        | "LEFT_45_FACE";
     };
     /** ProjectCharacterVersionOption */
     ProjectCharacterVersionOption: {
@@ -14152,6 +14855,34 @@ export interface components {
       /** Created At */
       created_at: string;
     };
+    /** PublishCopyRequest */
+    PublishCopyRequest: {
+      /**
+       * Field
+       * @enum {string}
+       */
+      field: "title" | "description";
+      /**
+       * Platform
+       * @enum {string}
+       */
+      platform: "抖音" | "视频号" | "快手" | "小红书";
+      /**
+       * Title
+       * @default
+       */
+      title: string;
+      /**
+       * Description
+       * @default
+       */
+      description: string;
+    };
+    /** PublishCopySuggestion */
+    PublishCopySuggestion: {
+      /** Text */
+      text: string;
+    };
     /** PublishReconcileRequest */
     PublishReconcileRequest: {
       /**
@@ -14326,6 +15057,23 @@ export interface components {
       reason: string;
       /** Fair Queue Enabled */
       fair_queue_enabled: boolean;
+    };
+    /** Recharge */
+    Recharge: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Reference */
+      reference: string;
+      /** Amount Fen */
+      amount_fen: number;
     };
     /** RechargeOrderPage */
     RechargeOrderPage: {
@@ -14651,6 +15399,172 @@ export interface components {
       /** Replace Device Id */
       replace_device_id: string;
     };
+    /** ReplicaAttempt */
+    ReplicaAttempt: {
+      /** Key */
+      key: string;
+      /** Characterversionid */
+      characterVersionId: string;
+    };
+    /** ReplicaAuthorizationFees */
+    ReplicaAuthorizationFees: {
+      /** Maxcredits */
+      maxCredits: number;
+      /** Settledcredits */
+      settledCredits: number;
+      /** Reservedcredits */
+      reservedCredits: number;
+      /** Newcredits */
+      newCredits: number;
+    };
+    /** ReplicaCandidate */
+    ReplicaCandidate: {
+      /** Assetid */
+      assetId: string;
+      /**
+       * State
+       * @enum {string}
+       */
+      state: "unchecked" | "passed" | "rejected";
+      /** Issuecodes */
+      issueCodes: string[];
+      /** Issues */
+      issues: string[];
+    };
+    /** ReplicaDetail */
+    ReplicaDetail: {
+      /** Id */
+      id: string;
+      /** Projectid */
+      projectId: string | null;
+      /** Characterversionid */
+      characterVersionId: string;
+      /** Platform */
+      platform: string;
+      /** Videoid */
+      videoId: string | null;
+      /** Title */
+      title: string;
+      /** Sourcetitle */
+      sourceTitle: string | null;
+      /** Durationseconds */
+      durationSeconds: number | null;
+      /** Status */
+      status: string;
+      /** Stage */
+      stage: string;
+      /** Createdat */
+      createdAt: string;
+      /** Updatedat */
+      updatedAt: string;
+      /** Batchid */
+      batchId: string | null;
+      progress: components["schemas"]["ReplicaProgress"];
+      /** Deliverablecount */
+      deliverableCount?: number;
+      /** Quantity */
+      quantity?: number | null;
+      /** Canregenerate */
+      canRegenerate?: boolean;
+      /** Reviewstate */
+      reviewState?: string;
+      /** Coverurl */
+      coverUrl?: string;
+      /** Sourceframeassetid */
+      sourceFrameAssetId?: string;
+      failure?: components["schemas"]["ReplicaFailure"];
+      firstFrame?: components["schemas"]["ReplicaFirstFrame"];
+      delivery?: components["schemas"]["BatchDelivery"];
+      /** Awaitingsince */
+      awaitingSince: string | null;
+      /** Stagedetail */
+      stageDetail: {
+        [key: string]: unknown;
+      };
+      /** Totalquoteconfirmed */
+      totalQuoteConfirmed: boolean;
+      /** Quoteready */
+      quoteReady: boolean;
+      feeSummary: components["schemas"]["ReplicaFees"];
+      acceptedAttempt?: components["schemas"]["ReplicaAttempt"];
+      /** Promptversionid */
+      promptVersionId?: string;
+      /** Firstframeassetid */
+      firstFrameAssetId?: string;
+      /** Prompttext */
+      promptText?: string;
+      /** Scripttext */
+      scriptText?: string;
+      /** Resolution */
+      resolution?: string | null;
+      /** Pricetier */
+      priceTier?: string | null;
+      /** Unitcredits */
+      unitCredits?: number | null;
+      /** Estimatedcredits */
+      estimatedCredits?: number | null;
+      /** Maxcredits */
+      maxCredits?: number | null;
+      /** Estimatedpricefen */
+      estimatedPriceFen?: number | null;
+      /** Fingerprint */
+      fingerprint?: string | null;
+      /** Frozenat */
+      frozenAt?: string | null;
+    };
+    /** ReplicaFailure */
+    ReplicaFailure: {
+      /** Code */
+      code: string;
+      /** Message */
+      message: string;
+      /** Retryable */
+      retryable: boolean;
+    };
+    /** ReplicaFees */
+    ReplicaFees: {
+      /** Settledcredits */
+      settledCredits: number;
+      /** Reservedcredits */
+      reservedCredits: number;
+      /** Newcredits */
+      newCredits: number;
+      totalAuthorization?: components["schemas"]["ReplicaAuthorizationFees"];
+    };
+    /** ReplicaFirstFrame */
+    ReplicaFirstFrame: {
+      /** Substage */
+      substage: string;
+      /** Generatedcount */
+      generatedCount: number;
+      /** Checkedcount */
+      checkedCount: number;
+      /** Passedcount */
+      passedCount: number;
+      /** Candidatesversionid */
+      candidatesVersionId: string | null;
+      /** Candidates */
+      candidates: components["schemas"]["ReplicaCandidate"][];
+      /** Reviewstate */
+      reviewState?: string;
+    };
+    /** ReplicaGuideSeenRequest */
+    ReplicaGuideSeenRequest: {
+      /**
+       * Previously Seen
+       * @default false
+       */
+      previously_seen: boolean;
+    };
+    /** ReplicaPage */
+    ReplicaPage: {
+      /** Items */
+      items: components["schemas"]["ReplicaSummary"][];
+      /** Nextcursor */
+      nextCursor: string | null;
+      /** Total */
+      total: number;
+    };
     /** ReplicaPipelineConfirmRequest */
     ReplicaPipelineConfirmRequest: {
       /** Quote Token */
@@ -14690,30 +15604,44 @@ export interface components {
       /** Max Credits */
       max_credits: number;
     };
+    /** ReplicaPipelineRenameRequest */
+    ReplicaPipelineRenameRequest: {
+      /** Title */
+      title: string;
+    };
+    /** ReplicaPreflightRequest */
+    ReplicaPreflightRequest: {
+      /**
+       * Mode
+       * @enum {string}
+       */
+      mode: "video" | "oral";
+      /** Duration Ms */
+      duration_ms: number;
+    };
+    /** ReplicaProgress */
+    ReplicaProgress: {
+      /** Step */
+      step: number;
+      /** Total */
+      total: number;
+      /** Label */
+      label: string;
+    };
     /** ReplicaPromptTaskResponse */
     ReplicaPromptTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Asset Id */
-      asset_id: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
       error_message: string | null;
-      /** Failure Phase */
-      failure_phase: string | null;
       /** Retryable */
       retryable: boolean;
-      /** Request Id */
-      request_id: string | null;
       /** Created At */
       created_at: string;
       /** Updated At */
@@ -14722,8 +15650,21 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Asset Id */
+      asset_id: string;
+      /** Result Version Id */
+      result_version_id: string | null;
+      /** Failure Phase */
+      failure_phase: string | null;
+      /** Request Id */
+      request_id: string | null;
     };
-    /** ReplicaPromptVersionResponse */
+    /**
+     * ReplicaPromptVersionResponse
+     * @description 保留已发布的 OpenAPI 类型名。
+     */
     ReplicaPromptVersionResponse: {
       /** Id */
       id: string;
@@ -14743,6 +15684,50 @@ export interface components {
       created_by_user_id: string | null;
       /** Created At */
       created_at: string;
+    };
+    /** ReplicaSummary */
+    ReplicaSummary: {
+      /** Id */
+      id: string;
+      /** Projectid */
+      projectId: string | null;
+      /** Characterversionid */
+      characterVersionId: string;
+      /** Platform */
+      platform: string;
+      /** Videoid */
+      videoId: string | null;
+      /** Title */
+      title: string;
+      /** Sourcetitle */
+      sourceTitle: string | null;
+      /** Durationseconds */
+      durationSeconds: number | null;
+      /** Status */
+      status: string;
+      /** Stage */
+      stage: string;
+      /** Createdat */
+      createdAt: string;
+      /** Updatedat */
+      updatedAt: string;
+      /** Batchid */
+      batchId: string | null;
+      progress: components["schemas"]["ReplicaProgress"];
+      /** Deliverablecount */
+      deliverableCount?: number;
+      /** Quantity */
+      quantity?: number | null;
+      /** Canregenerate */
+      canRegenerate?: boolean;
+      /** Reviewstate */
+      reviewState?: string;
+      /** Coverurl */
+      coverUrl?: string;
+      /** Sourceframeassetid */
+      sourceFrameAssetId?: string;
+      failure?: components["schemas"]["ReplicaFailure"];
+      firstFrame?: components["schemas"]["ReplicaFirstFrame"];
     };
     /** ReplicaTotalQuoteRequest */
     ReplicaTotalQuoteRequest: {
@@ -15028,15 +16013,10 @@ export interface components {
     ScriptFromAudioTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Source Asset Id */
-      source_asset_id: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      result: components["schemas"]["ScriptFromAudioResult"] | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -15051,6 +16031,11 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Source Asset Id */
+      source_asset_id: string;
+      result: components["schemas"]["ScriptFromAudioResult"] | null;
       /** Charged Credits */
       charged_credits?: number | null;
     };
@@ -15136,6 +16121,24 @@ export interface components {
     ScriptRewriteTaskResponse: {
       /** Id */
       id: string;
+      /** Status */
+      status: string;
+      /** Attempt */
+      attempt: number;
+      /** Error Code */
+      error_code: string | null;
+      /** Error Message */
+      error_message: string | null;
+      /** Retryable */
+      retryable: boolean;
+      /** Created At */
+      created_at: string;
+      /** Updated At */
+      updated_at: string;
+      /** Started At */
+      started_at: string | null;
+      /** Completed At */
+      completed_at: string | null;
       /** Project Id */
       project_id: string;
       /** Identity Id */
@@ -15154,25 +16157,7 @@ export interface components {
        * @default
        */
       instructions: string;
-      /** Status */
-      status: string;
-      /** Attempt */
-      attempt: number;
       result: components["schemas"]["ScriptRewriteResult"] | null;
-      /** Error Code */
-      error_code: string | null;
-      /** Error Message */
-      error_message: string | null;
-      /** Retryable */
-      retryable: boolean;
-      /** Created At */
-      created_at: string;
-      /** Updated At */
-      updated_at: string;
-      /** Started At */
-      started_at: string | null;
-      /** Completed At */
-      completed_at: string | null;
     };
     /** SelectCharacterReferencesRequest */
     SelectCharacterReferencesRequest: {
@@ -15336,7 +16321,8 @@ export interface components {
         | "FRONT_HALF"
         | "FRONT_FULL"
         | "LEFT_45"
-        | "LEFT_SIDE";
+        | "LEFT_SIDE"
+        | "LEFT_45_FACE";
       /** Asset Id */
       asset_id: string;
     };
@@ -15386,6 +16372,11 @@ export interface components {
       contact_sheet_asset_id: string | null;
       /** Generation Source */
       generation_source: string | null;
+      /**
+       * Model
+       * @description 发布该版本时使用的绘图模式；重新生成默认沿用。
+       */
+      model?: string | null;
       /** Scene Look Count */
       scene_look_count: number;
       /** Views */
@@ -15402,6 +16393,12 @@ export interface components {
     };
     /** SimpleSceneLookCreateRequest */
     SimpleSceneLookCreateRequest: {
+      /**
+       * Model
+       * @default gpt-image-2
+       * @enum {string}
+       */
+      model: "gpt-image-2" | "nano-banana-pro-2k";
       /** Scene Name */
       scene_name: string;
       /** Scene Description */
@@ -15489,18 +16486,10 @@ export interface components {
     SourceFrameTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Asset Id */
-      asset_id: string;
-      /** Timestamps Seconds */
-      timestamps_seconds: number[];
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -15515,6 +16504,14 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Asset Id */
+      asset_id: string;
+      /** Timestamps Seconds */
+      timestamps_seconds: number[];
+      /** Result Version Id */
+      result_version_id: string | null;
     };
     /** SourceImageQualityResult */
     SourceImageQualityResult: {
@@ -15544,6 +16541,24 @@ export interface components {
       provider: string;
       /** Model */
       model: string;
+    };
+    /** Status */
+    Status: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "ACTIVE" | "SUSPENDED";
     };
     /** StudioAnalyticsDay */
     StudioAnalyticsDay: {
@@ -15901,20 +16916,24 @@ export interface components {
     };
     /** TaskResult */
     TaskResult: {
-      /** Id */
-      id: string;
       /** Status */
       status: string;
+      /** Result Asset Id */
+      result_asset_id: string | null;
+      /** Direct Result Available */
+      direct_result_available: boolean;
+      /** Superseded By Task Id */
+      superseded_by_task_id: string | null;
+      /** Id */
+      id: string;
+      /** Short Ref */
+      short_ref?: string | null;
       /** Archive Status */
       archive_status: string;
       /** Quality Status */
       quality_status: string;
       /** Quality Issue Codes */
       quality_issue_codes: string[];
-      /** Result Asset Id */
-      result_asset_id: string | null;
-      /** Direct Result Available */
-      direct_result_available: boolean;
       /** Stage */
       stage: string;
       /** Provider */
@@ -15945,8 +16964,6 @@ export interface components {
       duration_seconds: number | null;
       /** Retry Of Task Id */
       retry_of_task_id: string | null;
-      /** Superseded By Task Id */
-      superseded_by_task_id: string | null;
       /** Superseded At */
       superseded_at: string | null;
       /** Retry Reason */
@@ -15967,20 +16984,24 @@ export interface components {
     };
     /** TaskSummary */
     TaskSummary: {
-      /** Id */
-      id: string;
       /** Status */
       status: string;
+      /** Result Asset Id */
+      result_asset_id: string | null;
+      /** Direct Result Available */
+      direct_result_available: boolean;
+      /** Superseded By Task Id */
+      superseded_by_task_id: string | null;
+      /** Id */
+      id: string;
+      /** Short Ref */
+      short_ref?: string | null;
       /** Archive Status */
       archive_status: string;
       /** Quality Status */
       quality_status: string;
       /** Quality Issue Codes */
       quality_issue_codes: string[];
-      /** Result Asset Id */
-      result_asset_id: string | null;
-      /** Direct Result Available */
-      direct_result_available: boolean;
       /** Stage */
       stage: string;
       /** Provider */
@@ -16011,8 +17032,6 @@ export interface components {
       duration_seconds: number | null;
       /** Retry Of Task Id */
       retry_of_task_id: string | null;
-      /** Superseded By Task Id */
-      superseded_by_task_id: string | null;
       /** Superseded At */
       superseded_at: string | null;
       /** Retry Reason */
@@ -16089,6 +17108,26 @@ export interface components {
       /** Template */
       template?: ("operations" | "finance" | "content") | null;
     };
+    /** Term */
+    Term: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Reference */
+      reference: string;
+      /**
+       * Valid Until
+       * Format: date-time
+       */
+      valid_until: string;
+    };
     /** TicketCreateRequest */
     TicketCreateRequest: {
       /**
@@ -16160,6 +17199,98 @@ export interface components {
        */
       priority: string;
     };
+    /** TrainingMaterialCreateRequest */
+    TrainingMaterialCreateRequest: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /**
+       * Title
+       * @default
+       */
+      title: string;
+      /**
+       * Description
+       * @default
+       */
+      description: string;
+      /**
+       * Tags
+       * @default []
+       */
+      tags: string[];
+      /**
+       * External Url
+       * @default
+       */
+      external_url: string;
+      /** Folder Id */
+      folder_id?: string | null;
+      /**
+       * Sort Order
+       * @default 0
+       */
+      sort_order: number;
+      /**
+       * Visible
+       * @default true
+       */
+      visible: boolean;
+    };
+    /** TrainingMaterialFolderCreateRequest */
+    TrainingMaterialFolderCreateRequest: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /**
+       * Title
+       * @default
+       */
+      title: string;
+      /** Parent Id */
+      parent_id?: string | null;
+      /**
+       * Sort Order
+       * @default 0
+       */
+      sort_order: number;
+    };
+    /** TrainingMaterialFolderUpdateRequest */
+    TrainingMaterialFolderUpdateRequest: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /**
+       * Title
+       * @default
+       */
+      title: string;
+      /** Parent Id */
+      parent_id?: string | null;
+      /** Sort Order */
+      sort_order?: number | null;
+    };
     /** TrainingMaterialUpdateRequest */
     TrainingMaterialUpdateRequest: {
       /**
@@ -16184,6 +17315,10 @@ export interface components {
       description: string;
       /** Tags */
       tags?: string[] | null;
+      /** External Url */
+      external_url?: string | null;
+      /** Folder Id */
+      folder_id?: string | null;
       /** Sort Order */
       sort_order?: number | null;
       /** Visible */
@@ -16302,6 +17437,8 @@ export interface components {
       character_version_id: string;
       /** Idempotency Key */
       idempotency_key: string;
+      /** Source Filename */
+      source_filename?: string | null;
     };
     /** UserResponse */
     UserResponse: {
@@ -16355,7 +17492,10 @@ export interface components {
       /** Created At */
       created_at: string;
     };
-    /** VersionResult */
+    /**
+     * VersionResult
+     * @description 保留已发布的 OpenAPI 类型名。
+     */
     VersionResult: {
       /** Id */
       id: string;
@@ -16955,6 +18095,11 @@ export interface components {
       contentType: string;
       /** Cachehit */
       cacheHit: boolean;
+      /**
+       * Publiccache
+       * @default false
+       */
+      publicCache: boolean;
       video?: components["schemas"]["ViralVideoItem"] | null;
     };
     /** ViralOperationWriteRequest */
@@ -17563,6 +18708,19 @@ export interface components {
         [key: string]: string;
       };
     };
+    /** Write */
+    Write: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+    };
     /** ZPaySettingsUpdate */
     ZPaySettingsUpdate: {
       /**
@@ -17613,7 +18771,8 @@ export interface operations {
           | "SOURCE_FRAME"
           | "ORAL_VIDEO"
           | "ORAL_AVATAR"
-          | "ORAL_VOICE";
+          | "ORAL_VOICE"
+          | "REPLICA_PIPELINE";
         task_id: string;
       };
       cookie?: never;
@@ -19380,6 +20539,39 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["SavedScriptDeleteResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  optimize_publish_copy_api_studio_publish_copy_optimize_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PublishCopyRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PublishCopySuggestion"];
         };
       };
       /** @description Validation Error */
@@ -21489,6 +22681,43 @@ export interface operations {
       };
     };
   };
+  resolve_oral_submission_api_oral_tasks_resolve_submission_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OralSubmissionResolutionRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: {
+              [key: string]: string;
+            } | null;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   read_oral_generation_task_api_oral_tasks__task_id__get: {
     parameters: {
       query?: never;
@@ -21582,6 +22811,37 @@ export interface operations {
           "application/json": {
             [key: string]: unknown;
           };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  oral_result_link_api_oral_tasks__task_id__result_link_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OralResultLinkResponse"];
         };
       };
       /** @description Validation Error */
@@ -24945,8 +26205,8 @@ export interface operations {
   list_training_materials_api_training_materials_get: {
     parameters: {
       query?: {
-        kind?: string;
         tag?: string;
+        folder_id?: string;
         page?: number;
         page_size?: number;
       };
@@ -24981,21 +26241,92 @@ export interface operations {
       };
     };
   };
-  create_training_material_download_url_api_training_materials__material_id__download_url_post: {
+  create_training_material_folder_api_control_training_materials_folders_post: {
     parameters: {
-      query?: {
-        purpose?: "download" | "preview";
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["TrainingMaterialFolderCreateRequest"];
       };
-      header?: {
-        "X-Dev-User-Id"?: string | null;
-        Authorization?: string | null;
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
       };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  delete_training_material_folder_api_control_training_materials_folders__folder_id__delete: {
+    parameters: {
+      query?: never;
+      header?: never;
       path: {
-        material_id: string;
+        folder_id: string;
       };
       cookie?: never;
     };
-    requestBody?: never;
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AdminWriteContract"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  update_training_material_folder_api_control_training_materials_folders__folder_id__patch: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        folder_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["TrainingMaterialFolderUpdateRequest"];
+      };
+    };
     responses: {
       /** @description Successful Response */
       200: {
@@ -25023,7 +26354,7 @@ export interface operations {
     parameters: {
       query?: {
         include_hidden?: boolean;
-        kind?: string;
+        folder_id?: string;
         tag?: string;
         search?: string;
         limit?: number;
@@ -25060,53 +26391,18 @@ export interface operations {
   create_training_material_api_control_training_materials_post: {
     parameters: {
       query?: never;
-      header?: {
-        "Idempotency-Key"?: string | null;
-      };
+      header?: never;
       path?: never;
       cookie?: never;
     };
     requestBody: {
       content: {
-        "multipart/form-data": components["schemas"]["Body_create_training_material_api_control_training_materials_post"];
+        "application/json": components["schemas"]["TrainingMaterialCreateRequest"];
       };
     };
     responses: {
       /** @description Successful Response */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
-        };
-      };
-      /** @description Validation Error */
-      422: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["HTTPValidationError"];
-        };
-      };
-    };
-  };
-  get_training_material_direct_link_api_control_training_materials__material_id__direct_link_get: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        material_id: string;
-      };
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Successful Response */
-      200: {
+      201: {
         headers: {
           [name: string]: unknown;
         };
@@ -25255,6 +26551,42 @@ export interface operations {
           "application/json": {
             [key: string]: unknown;
           };
+        };
+      };
+    };
+  };
+  list_admin_replica_pipelines_api_control_replica_pipelines_get: {
+    parameters: {
+      query?: {
+        status?: string | null;
+        q?: string | null;
+        limit?: number;
+        offset?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
         };
       };
     };
@@ -25669,9 +27001,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["OffsetPage_CustomerSessionListItem_"];
         };
       };
       /** @description Validation Error */
@@ -25706,9 +27036,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["OffsetPage_CustomerSessionListItem_"];
         };
       };
       /** @description Validation Error */
@@ -25887,6 +27215,43 @@ export interface operations {
     };
   };
   retry_generation_record_api_control_generation_records__record_id__retry_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        record_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AdminGenerationRetryRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  abandon_generation_record_api_control_generation_records__record_id__abandon_post: {
     parameters: {
       query?: never;
       header?: never;
@@ -27026,6 +28391,41 @@ export interface operations {
       };
     };
   };
+  mark_replica_guide_seen_api_viral_replica_guide_seen_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReplicaGuideSeenRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: boolean;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   quote_replica_total_api_viral_replica_total_quote_post: {
     parameters: {
       query?: never;
@@ -27046,6 +28446,42 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["ReplicaTotalQuoteResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  list_replica_pipelines_api_viral_replica_pipelines_get: {
+    parameters: {
+      query?: {
+        limit?: number;
+        cursor?: string | null;
+        project_id?: string | null;
+      };
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ReplicaPage"];
         };
       };
       /** @description Validation Error */
@@ -27131,7 +28567,9 @@ export interface operations {
   };
   list_pipeline_characters_api_viral_replica_pipelines_characters_get: {
     parameters: {
-      query?: never;
+      query?: {
+        project_id?: string | null;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;
@@ -27196,6 +28634,78 @@ export interface operations {
       };
     };
   };
+  estimate_replica_preprocessing_api_viral_replica_preflight_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReplicaPreflightRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  rename_replica_pipeline_api_viral_replica_pipelines__pipeline_id__title_patch: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        pipeline_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReplicaPipelineRenameRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: string;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   find_active_replica_pipeline_api_viral_replica_pipelines_active_get: {
     parameters: {
       query: {
@@ -27236,7 +28746,9 @@ export interface operations {
   };
   read_replica_pipeline_api_viral_replica_pipelines__pipeline_id__get: {
     parameters: {
-      query?: never;
+      query?: {
+        include_delivery?: boolean;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;
@@ -27254,9 +28766,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["ReplicaDetail"];
         };
       };
       /** @description Validation Error */
@@ -29458,9 +30968,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["OffsetPage_AuditLogItem_"];
         };
       };
       /** @description Validation Error */
@@ -29527,6 +31035,580 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["CustomerPasswordLoginResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  public_brand_api_branding__slug__get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        slug: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanyBrand"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  public_logo_api_branding__slug__logo_get: {
+    parameters: {
+      query: {
+        v: number;
+      };
+      header?: never;
+      path: {
+        slug: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  customer_brand_api_customer_branding_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanyBrand"] | null;
+        };
+      };
+    };
+  };
+  list_tenants_api_control_platform_tenants_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+    };
+  };
+  open_tenant_api_control_platform_tenants_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Opening"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  change_status_api_control_platform_tenants__tenant_id__status_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenant_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Status"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  renew_api_control_platform_tenants__tenant_id__renew_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenant_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Term"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  recharge_api_control_platform_tenants__tenant_id__recharge_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenant_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Recharge"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  handover_api_control_platform_tenants__tenant_id__admin_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenant_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Account"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  dashboard_api_company_session_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+    };
+  };
+  login_api_company_session_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CompanyLogin"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  logout_api_company_session_delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: boolean;
+          };
+        };
+      };
+    };
+  };
+  charges_api_company_charges_get: {
+    parameters: {
+      query?: {
+        user_id?: string | null;
+        limit?: number;
+        offset?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  export_charges_api_company_charges_csv_get: {
+    parameters: {
+      query?: {
+        user_id?: string | null;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/csv": string;
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  request_renewal_api_company_renewal_request_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Write"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  add_member_api_company_members_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Member"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  edit_member_api_company_members__user_id__post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        user_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["EditMember"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  edit_brand_api_company_brand_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Brand"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
         };
       };
       /** @description Validation Error */
@@ -35922,7 +38004,9 @@ export interface operations {
   };
   enqueue_regenerate_contact_sheet_api_simple_characters_identities__identity_id__regenerate_contact_sheet_task_post: {
     parameters: {
-      query?: never;
+      query?: {
+        model?: "gpt-image-2" | "nano-banana-pro-2k";
+      };
       header?: never;
       path: {
         identity_id: string;

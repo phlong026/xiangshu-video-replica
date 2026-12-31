@@ -19,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import Receive, Scope, Send
 
 from app.auth import CurrentUser, Database, ShortAuthUser, authenticate_user
-from app.customer_fence import BusinessDbDep, BusinessReadConn
+from app.customer_fence import BusinessDbDep, read_in_short_business_transaction
 from app.db_pg import DATABASE_URL_ENV, pg_transaction
 from app.db_portable import BusinessConnection
 from app.material_thumbs import (
@@ -54,6 +54,7 @@ from app.storage import (
     LocalStorageAdapter,
     StorageAdapter,
     StorageBackendUnavailable,
+    StoredObject,
     cloud_storage_config_from_settings,
     create_local_storage_from_environment,
     create_storage_adapter,
@@ -164,9 +165,9 @@ class CompleteUploadResponse(BaseModel):
     analysis_task_status: str | None
 
 
-def get_media_storage(conn: BusinessReadConn) -> StorageAdapter:
+def get_media_storage(conn: BusinessConnection) -> StorageAdapter:
     """业务主存储：源参考视频（拆解需要 HTTPS URL）、人物图片、多视角
-    图与首帧。
+    图与首帧。API 与 Worker 共用的入口，调用方自己决定连接的借法。
 
     CW-031：正式服务（``active_storage_provider="cos"`` 或客户生产）只允许
     云端存储，缺配置/配置不完整一律 503，绝不回退本地持久盘。本函数是 API
@@ -292,7 +293,18 @@ def get_video_probe() -> VideoProbe:
     return FFprobeVideoProbe()
 
 
-MediaStorage = Annotated[StorageAdapter, Depends(get_media_storage)]
+def get_request_media_storage() -> StorageAdapter:
+    """请求级存储依赖：只借一条连接读配置，读完立即归还。
+
+    不能把 ``get_media_storage`` 直接做成请求级依赖——它借的那条读事务会横跨
+    整个请求，素材上传、口播兼容转码以分钟计，闲置超 60 秒被护栏击杀，依赖清理
+    阶段提交失败，已经成功的请求以 500 收场（2026-12-04、2026-12-18 两次事故的
+    残余路径）。
+    """
+    return read_in_short_business_transaction(get_media_storage)
+
+
+MediaStorage = Annotated[StorageAdapter, Depends(get_request_media_storage)]
 InjectedVideoProbe = Annotated[VideoProbe, Depends(get_video_probe)]
 
 
@@ -487,30 +499,37 @@ class _ObjectStreamingResponse(StreamingResponse):
                         await run_in_threadpool(resource_close)
 
 
-def _object_range(value: str | None, size: int) -> tuple[int, int, bool]:
-    if value is None:
+def _object_range(value: str | None, size: int, *, viral: bool = False) -> tuple[int, int, bool]:
+    if value is None and not (viral and size <= 0):
         return 0, size - 1, False
     try:
-        if size <= 0 or len(value) > 100 or not value.startswith("bytes=") or "," in value:
+        if size <= 0 or value is None or not value.startswith("bytes=") or "," in value:
             raise ValueError
         first, separator, last = value[6:].partition("-")
-        if not separator or (first and not first.isascii()) or (last and not last.isascii()):
+        if not separator:
+            raise ValueError
+        # 爆款播放器沿用 int() 接受的数字格式，资产下载只接受有限长度的 ASCII 数字。
+        if not viral and (
+            len(value) > 100
+            or not value.isascii()
+            or (first and not first.isdecimal())
+            or (last and not last.isdecimal())
+        ):
             raise ValueError
         if first:
-            if not first.isdecimal() or (last and not last.isdecimal()):
-                raise ValueError
             start, end = int(first), min(int(last), size - 1) if last else size - 1
         else:
-            if not last.isdecimal() or int(last) <= 0:
+            suffix = int(last)
+            if suffix <= 0:
                 raise ValueError
-            start, end = max(0, size - int(last)), size - 1
+            start, end = max(0, size - suffix), size - 1
         if start < 0 or start >= size or end < start:
             raise ValueError
     except ValueError as exc:
         raise HTTPException(
             416,
-            detail={"code": "OBJECT_RANGE_INVALID"},
-            headers={"Content-Range": f"bytes */{size}"},
+            detail={"code": "VIRAL_MEDIA_RANGE_INVALID" if viral else "OBJECT_RANGE_INVALID"},
+            headers={"Content-Range": f"bytes */{max(0, size) if viral else size}"},
         ) from exc
     return start, end, True
 
@@ -548,46 +567,57 @@ def read_stored_object(
     range_header: str | None = None,
     cache_control: str | None = None,
     disposition: Literal["attachment", "inline"] = "attachment",
+    authorized_viral: StoredObject | None = None,
 ) -> Response:
     """Read one stored object with range support.
 
     ``disposition`` 默认 ``attachment``（客户素材下载的既有行为）；管理端
     「查看成片」（方案 P2-2）走 ``inline``，让浏览器在页内展示而不是另存。
     """
-    try:
-        stored = storage.head_object(object_key)
-        if stored is None:
-            raise HTTPException(status_code=404, detail={"code": "OBJECT_NOT_FOUND"})
-        if stored.size < 0 or stored.size > MAX_OBJECT_DOWNLOAD_BYTES:
-            raise HTTPException(413, detail={"code": "OBJECT_TOO_LARGE"})
-    except StorageBackendUnavailable as exc:
-        raise HTTPException(
-            status_code=503,
-            detail={"code": "STORAGE_PROVIDER_UNAVAILABLE"},
-        ) from exc
-    start, end, partial = _object_range(range_header, stored.size)
+    # 爆款先 head 再按 URI 复核可见性，沿用已授权的对象和播放器的按需拉流协议。
+    stored = authorized_viral
+    viral = stored is not None
+    if stored is None:
+        try:
+            stored = storage.head_object(object_key)
+            if stored is None:
+                raise HTTPException(status_code=404, detail={"code": "OBJECT_NOT_FOUND"})
+            if stored.size < 0 or stored.size > MAX_OBJECT_DOWNLOAD_BYTES:
+                raise HTTPException(413, detail={"code": "OBJECT_TOO_LARGE"})
+        except StorageBackendUnavailable as exc:
+            raise HTTPException(503, detail={"code": "STORAGE_PROVIDER_UNAVAILABLE"}) from exc
+    start, end, partial = _object_range(range_header, stored.size, viral=viral)
     length = end - start + 1
-    filename = quote(Path(object_key).name, safe="")
     headers = {
-        "X-Content-Type-Options": "nosniff",
-        "Content-Disposition": f"{disposition}; filename*=UTF-8''{filename}",
         "Accept-Ranges": "bytes",
         "Content-Length": str(length),
         "Cache-Control": cache_control or "private, no-store",
     }
+    if not viral:
+        filename = quote(Path(object_key).name, safe="")
+        headers["X-Content-Type-Options"] = "nosniff"
+        headers["Content-Disposition"] = f"{disposition}; filename*=UTF-8''{filename}"
     if partial:
         headers["Content-Range"] = f"bytes {start}-{end}/{stored.size}"
     if length == 0:
         return Response(content=b"", media_type=stored.content_type, headers=headers)
-    source = _bounded_object_chunks(
-        storage.iter_object(
+    if viral:
+        source = storage.iter_object(object_key, start=start, end=end)
+    else:
+        source = storage.iter_object(
             object_key, start=start, end=end, chunk_size=OBJECT_DOWNLOAD_CHUNK_BYTES
-        ),
-        length,
-    )
+        )
+        source = _bounded_object_chunks(source, length)
     from app.viral_resource_metering import measured_object_chunks
 
     source = measured_object_chunks(source, namespace=storage.cache_namespace, key=stored.key)
+    if viral:
+        return StreamingResponse(
+            source,
+            status_code=206 if partial else 200,
+            media_type=stored.content_type,
+            headers=headers,
+        )
     try:
         first = next(source)
     except StorageBackendUnavailable as exc:
@@ -819,17 +849,36 @@ async def put_local_object(
         # 门禁拒绝随短事务回滚后，独立落一条审计事实（get_database 原承担的职责）
         persist_security_denial(exc)
         raise
+    return await store_local_upload(
+        request, storage, object_key, expected_content_type, expected_size
+    )
+
+
+async def store_local_upload(
+    request: Request,
+    storage: StorageAdapter,
+    object_key: str,
+    expected_content_type: str | None,
+    expected_size: int | None,
+    *,
+    material: bool = False,
+) -> Response:
+    """意图授权已提交，读取请求体和落盘均在事务外。"""
+    max_bytes = expected_size if material and expected_size is not None else MAX_UPLOAD_BYTES
     content_length = request.headers.get("content-length")
-    if content_length and content_length.isdigit() and int(content_length) > MAX_UPLOAD_BYTES:
+    if content_length and content_length.isdigit() and int(content_length) > max_bytes:
         raise HTTPException(status_code=413, detail={"code": "PAYLOAD_TOO_LARGE"})
+    content_type = request.headers.get("content-type", "application/octet-stream")
+    type_mismatch = expected_content_type is not None and content_type != expected_content_type
+    if material and type_mismatch:
+        raise HTTPException(status_code=415, detail={"code": "CONTENT_TYPE_MISMATCH"})
     content_buffer = bytearray()
     async for chunk in request.stream():
-        if len(content_buffer) + len(chunk) > MAX_UPLOAD_BYTES:
+        if len(content_buffer) + len(chunk) > max_bytes:
             raise HTTPException(status_code=413, detail={"code": "PAYLOAD_TOO_LARGE"})
         content_buffer.extend(chunk)
     content = bytes(content_buffer)
-    content_type = request.headers.get("content-type", "application/octet-stream")
-    if expected_content_type is not None and content_type != expected_content_type:
+    if type_mismatch:
         raise HTTPException(status_code=415, detail={"code": "CONTENT_TYPE_MISMATCH"})
     if expected_size is not None and len(content) != expected_size:
         raise HTTPException(status_code=409, detail={"code": "UPLOAD_SIZE_MISMATCH"})

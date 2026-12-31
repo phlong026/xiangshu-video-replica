@@ -1,5 +1,6 @@
 import { webcrypto } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { measureStudio } from "./test/measureStudio";
 import { sampleFactsShot } from "./test/shotFacts";
 
 const nativeDownload = vi.hoisted(() => ({
@@ -21,6 +22,7 @@ import {
   CUSTOMER_SESSION_EXPIRED_EVENT,
   CUSTOMER_SESSION_REPLACED_EVENT,
   CUSTOMER_SESSION_REVOKED_EVENT,
+  cancelGenerationBatch,
   cancelOralTask,
   cancelSourceFrameTask,
   chooseProjectMainCharacterVersion,
@@ -28,6 +30,7 @@ import {
   compileGenerationPrompt,
   completeMaterialUpload,
   completeVideoUpload,
+  confirmFirstFrame,
   confirmOralVoice,
   confirmSourceFrame,
   createGenerationBatch,
@@ -42,6 +45,7 @@ import {
   createScriptVersion,
   createVideoUploadIntent,
   customerVisibleErrorMessage,
+  deleteStudioSavedScript,
   downloadCharacterAsset,
   downloadGenerationResult,
   downloadGenerationTaskResult,
@@ -69,9 +73,12 @@ import {
   getMaterialCachedPreview,
   getMaterialCachedPreviews,
   getMaterialCacheUsage,
+  getOralResultLink,
   getOralTask,
+  getProject,
   getScriptFromAudioTask,
   getSettings,
+  getStudioDraft,
   hideMaterial,
   initiateUploadedReplicaPipeline,
   listCharacterSceneLooksPage,
@@ -82,6 +89,7 @@ import {
   listOralVoices,
   listProjectCharacterVersions,
   listProjects,
+  listReplicaPipelineCharacters,
   listReplicaPipelines,
   listSavedGenerationPrompts,
   listSimpleCharacterLibraryPage,
@@ -92,6 +100,7 @@ import {
   REQUEST_TIMEOUT_MS,
   readAnalysisPayload,
   readFirstFrameCandidates,
+  readFirstFrameSelectionPayload,
   readReplicaPromptShots,
   readReplicaPromptSpokenScript,
   readShotCardPayload,
@@ -111,6 +120,7 @@ import {
   SESSION_EXPIRED_EVENT,
   saveGenerationPrompt,
   saveShotCards,
+  saveStudioDraft,
   selectCharacterReferences,
   setCustomerSessionToken,
   setInternalAccessToken,
@@ -127,6 +137,58 @@ import {
   waitForScriptRewriteTask,
   waitForSourceFrameTask,
 } from "./api";
+
+it("工作台基准：草稿读写、资产改名和删除分别保留版本、编码、正文与当前凭据", async () => {
+  const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+    Response.json({ revision: 8, deleted: true }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const token = crypto.randomUUID();
+  const detach = attachCustomerSessionToken(token);
+  try {
+    await measureStudio(
+      "workspace-api",
+      async () => {
+        await getStudioDraft("copy");
+        await saveStudioDraft("copy", { text: "庭院" }, false, 0);
+        await renameOralVoice("a/b ?", "本人的声音");
+        await deleteStudioSavedScript("a/b ?");
+      },
+      () => ({ requests: fetchMock.mock.calls.length }),
+    );
+    const calls = fetchMock.mock.calls.slice(-4);
+    expect(
+      calls.map(([url, init]) => [
+        new URL(url).pathname,
+        init.method ?? "GET",
+        init.body && JSON.parse(String(init.body)),
+      ]),
+    ).toEqual([
+      ["/api/studio/drafts/copy", "GET", undefined],
+      [
+        "/api/studio/drafts/copy",
+        "PUT",
+        {
+          payload: { text: "庭院" },
+          script_confirmed: false,
+          expected_revision: 0,
+        },
+      ],
+      ["/api/oral/voices/a%2Fb%20%3F", "PATCH", { title: "本人的声音" }],
+      ["/api/studio/saved-scripts/a%2Fb%20%3F", "DELETE", undefined],
+    ]);
+    for (const [, init] of calls) {
+      const headers = new Headers(init.headers);
+      expect(headers.get("Authorization")).toBe(`Bearer ${token}`);
+      expect(headers.get("Content-Type")).toBe(
+        init.body ? "application/json" : null,
+      );
+    }
+  } finally {
+    detach();
+    vi.unstubAllGlobals();
+  }
+});
 
 describe("上传复刻发起契约", () => {
   afterEach(() => {
@@ -172,6 +234,23 @@ describe("上传复刻发起契约", () => {
 describe("复刻任务列表页结构", () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it("上传项目查询场景时传编码后的 project_id，爆款查询不带项目", async () => {
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify({ characters: [] }), {
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await listReplicaPipelineCharacters();
+    await listReplicaPipelineCharacters("project/a");
+
+    const path = "http://127.0.0.1:8000/api/viral/replica-pipelines/characters";
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(path);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(`${path}?project_id=project%2Fa`);
+  });
+
   it("页响应缺少 items 时在 API 边界拒绝，不让上层误清其他任务", async () => {
     vi.stubGlobal(
       "fetch",
@@ -185,9 +264,96 @@ describe("复刻任务列表页结构", () => {
       "复刻任务列表响应格式错误",
     );
   });
+
+  // 参数名必须与服务端形参同名：服务端读的是 project_id，不认驼峰，也不会报错——
+  // 名字对不上时过滤被静默忽略，会拿到别的项目的一键记录。
+  it("按项目查复刻任务时用 project_id 带进查询串", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ items: [], nextCursor: null, total: 0 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await listReplicaPipelines({ limit: 1, projectId: "project-1" });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "http://127.0.0.1:8000/api/viral/replica-pipelines?limit=1&project_id=project-1",
+    );
+  });
 });
 
 describe("长视频轮询的账号生命周期", () => {
+  it("工作台基准：七种任务同号互不串用，同类并发共享，终态后可重查", async () => {
+    const fetcher = vi.fn().mockImplementation(async () => ({
+      ok: true,
+      json: async () => ({ id: "same", status: "SUCCEEDED", result: {} }),
+    }));
+    vi.stubGlobal("fetch", fetcher);
+    const queries = [
+      waitForAnalysisTask,
+      waitForReplicaPromptTask,
+      waitForScriptRewriteTask,
+      waitForGenerationReconcileOperation,
+      waitForSourceFrameTask,
+      waitForCharacterSheetTask,
+      waitForFirstFrameTask,
+    ];
+    await measureStudio(
+      "shared-poll",
+      async () => {
+        const start = fetcher.mock.calls.length;
+        await Promise.all(
+          queries.flatMap((query) =>
+            Array.from({ length: 25 }, () => query("same")),
+          ),
+        );
+        const calls = fetcher.mock.calls.slice(start);
+        expect(calls).toHaveLength(queries.length);
+        expect(new Set(calls.map(([url]) => url)).size).toBe(queries.length);
+      },
+      () => ({ requests: fetcher.mock.calls.length }),
+    );
+  });
+
+  it("拆解状态回调报错不影响其他订阅者，失败后同号可重新查询", async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          id: "same",
+          status: "FAILED",
+          request_id: "r",
+          error_code: "X",
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: "same", status: "SUCCEEDED" }),
+      });
+    vi.stubGlobal("fetch", fetcher);
+    const received = vi.fn();
+    const responses = await Promise.allSettled([
+      waitForReplicaPromptTask("same", () => {
+        throw new Error("view unmounted");
+      }),
+      waitForReplicaPromptTask("same", received),
+    ]);
+    for (const response of responses)
+      expect(response).toMatchObject({
+        status: "rejected",
+        reason: { taskId: "same", requestId: "r", code: "X" },
+      });
+    expect(received).toHaveBeenCalledOnce();
+    await expect(waitForReplicaPromptTask("same")).resolves.toMatchObject({
+      status: "SUCCEEDED",
+    });
+    expect(received).toHaveBeenCalledOnce();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -1283,6 +1449,30 @@ describe("批量素材预览授权", () => {
     );
   });
 
+  it.each(["单条", "批量"])(
+    "%s预览在读取缓存期间取消时不再请求授权",
+    async (mode) => {
+      vi.stubGlobal("caches", undefined);
+      const fetcher = vi.fn(async () => {
+        throw new DOMException("已取消", "AbortError");
+      });
+      vi.stubGlobal("fetch", fetcher);
+      const controller = new AbortController();
+      const options = { signal: controller.signal };
+      const pending =
+        mode === "单条"
+          ? getMaterialCachedPreview("user", "batch-a", options)
+          : getMaterialBatchPreviews(
+              "user",
+              [{ id: "batch-a", populate: false }],
+              options,
+            );
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      expect(fetcher).not.toHaveBeenCalled();
+    },
+  );
+
   it("中止信号取消批量请求", async () => {
     const f = await batchFixture();
     const controller = new AbortController();
@@ -2011,6 +2201,32 @@ describe("人物 IP 口播资产 API", () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       "http://127.0.0.1:8000/api/oral/tasks?limit=20&offset=20",
     );
+  });
+
+  it("口播成片直链通过当前会话按原生任务 ID 发起无请求体 POST", async () => {
+    const link = { url: "https://example.invalid/video.mp4" };
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.json(link),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const token = crypto.randomUUID();
+    const detach = attachCustomerSessionToken(token);
+    try {
+      await expect(getOralResultLink("oral 1")).resolves.toEqual(link);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(new URL(url).pathname).toBe(
+        "/api/oral/tasks/oral%201/result-link",
+      );
+      expect(init.method).toBe("POST");
+      expect(init.body).toBeUndefined();
+      expect(new Headers(init.headers).get("Authorization")).toBe(
+        `Bearer ${token}`,
+      );
+    } finally {
+      detach();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("口播详情按编码后的原生任务 ID 读取", async () => {
@@ -2879,6 +3095,115 @@ describe("generation workflow API", () => {
     vi.useRealTimers();
   });
 
+  it("工作台基准：连续读取批次列表和详情、重试任务、取消排队批次", async () => {
+    const token = `web-session:${crypto.randomUUID()}`;
+    setCustomerSessionToken(token);
+    const batch = { id: "batch/1 ?", status: "QUEUED" };
+    const page = { items: [batch], total: 2, next_cursor: "next/+" };
+    const task = { id: "task/1 ?", status: "PENDING" };
+    const detail = { ...batch, tasks: [task] };
+    const retry = { idempotency_key: "retry-key", retry_reason: "重新归档" };
+    const fetchMock = vi.fn(async (url: string, _init: RequestInit) => {
+      if (url.includes("?")) return Response.json(page);
+      if (url.endsWith("/retry")) return Response.json(task);
+      if (url.endsWith("/cancel"))
+        return Response.json({ id: "batch/2", status: "CANCELLED" });
+      return Response.json(detail);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    let result: unknown;
+    await measureStudio(
+      "generation-api",
+      async () => {
+        const start = fetchMock.mock.calls.length;
+        result = [
+          await listGenerationBatches({
+            projectId: "project/1",
+            createdByUserId: "user 1",
+            status: "QUEUED",
+            needsAttention: false,
+            limit: 10,
+            cursor: "a+/=",
+          }),
+          await getGenerationBatch(batch.id),
+          await retryGenerationTask(task.id, retry),
+          await cancelGenerationBatch("batch/2"),
+        ];
+        expect(fetchMock.mock.calls.length - start).toBe(4);
+      },
+      () => ({ requests: fetchMock.mock.calls.length }),
+    );
+    expect(result).toEqual([page, detail, task, undefined]);
+    const base = "http://127.0.0.1:8000/api";
+    const calls = fetchMock.mock.calls.slice(-4);
+    expect(
+      calls.map(([url, init]) => [
+        url,
+        init.method ?? "GET",
+        init.body && JSON.parse(String(init.body)),
+      ]),
+    ).toEqual([
+      [
+        `${base}/generation-batches?project_id=project%2F1&created_by_user_id=user+1&status=QUEUED&needs_attention=false&limit=10&cursor=a%2B%2F%3D`,
+        "GET",
+        undefined,
+      ],
+      [`${base}/generation-batches/batch%2F1%20%3F`, "GET", undefined],
+      [`${base}/generation-tasks/task%2F1%20%3F/retry`, "POST", retry],
+      [`${base}/generation-batches/batch%2F2/cancel`, "POST", undefined],
+    ]);
+    for (const [, init] of calls) {
+      const headers = new Headers(init.headers);
+      expect(headers.get("Authorization")).toBe(`Bearer ${token}`);
+      expect(headers.get("X-Customer-Web")).toBe("1");
+      expect(headers.has("X-Dev-User-Id")).toBe(false);
+      expect(headers.get("Content-Type")).toBe(
+        init.body ? "application/json" : null,
+      );
+    }
+  });
+
+  it("重试冲突和取消越权保留服务端错误码，每次操作只发送一次请求", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          { detail: { code: "TASK_SUPERSEDED" } },
+          { status: 409, headers: { "X-Request-Id": "req-1" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            detail: {
+              code: "BATCH_CANCEL_FORBIDDEN",
+              message: "只能取消自己提交的任务。",
+            },
+          },
+          { status: 403 },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(
+      retryGenerationTask("task", {
+        idempotency_key: "retry-key",
+        retry_reason: "重新归档",
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "TASK_SUPERSEDED",
+      message:
+        "上游内容已变化，请重新确认后再试（错误代码：TASK_SUPERSEDED）；问题编号：req-1",
+    });
+    await expect(cancelGenerationBatch("batch")).rejects.toMatchObject({
+      status: 403,
+      code: "BATCH_CANCEL_FORBIDDEN",
+      message: "取消任务失败：只能取消自己提交的任务。（403）",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("archives an existing direct result and starts an HTTP download without reading MP4 bytes", async () => {
     setCustomerSessionToken("test-customer-session");
     const fetchMock = vi
@@ -3494,6 +3819,34 @@ describe("generation workflow API", () => {
     },
   );
 
+  // 1 秒内但第一镜头更早结束的画面同样会被拦（服务端按第一镜头时间窗判断）。
+  // 「首帧不是视频开头」对它不成立：客户明明选的是 1 秒内的画面，会以为系统出错。
+  it("keeps the alignment copy true for a frame inside 1 second but past the first shot", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 409,
+        json: async () => ({
+          detail: { code: "FIRST_FRAME_ALIGNMENT_REQUIRED", message: "x" },
+        }),
+      }),
+    );
+
+    const error = await compileGenerationPrompt("project-1", {
+      script_version_id: "script-1",
+      shot_card_version_id: "shot-1",
+      first_frame_asset_id: "frame-1",
+      output_duration_seconds: 15,
+      resolution: "768P",
+      ratio: "adaptive",
+    }).catch((requestError: unknown) => requestError);
+
+    expect((error as Error).message).toBe(
+      "这张画面不能直接当作开场：请在「开场衔接」里写明如何从这张画面开始，或改选视频开头第一镜头里的画面，再合成。",
+    );
+  });
+
   // 服务端在 409 详情里带上 stale_reasons（到底是哪一环变旧）。只报“上游内容已变化”
   // 等于没说：用户不知道该回哪一步，这里必须把原因翻成环节名和下一步动作。
   // 动作对 stale_reasons 敏感：拆解更新→必须先重存分镜；提示词被取代→改用最新版。
@@ -3722,6 +4075,54 @@ describe("character reference and first-frame binding", () => {
     );
   });
 
+  it("仅接受首帧过期响应里的完整复用提示，并在确认时提交三个版本", async () => {
+    const reuse = {
+      analysis_version_id: "analysis-3",
+      candidates_version_id: "candidates-2",
+      shot_card_version_id: "shot-3",
+    };
+    const payload = {
+      first_frame_candidates_version_id: "candidates-2",
+      first_frame_asset_id: "frame-1",
+      reuse,
+    };
+    const stale = (code: string, value: unknown) =>
+      Response.json({ detail: { code, reuse: value } }, { status: 409 });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("unavailable", { status: 409 }))
+      .mockResolvedValueOnce(stale("OTHER", reuse))
+      .mockResolvedValueOnce(
+        stale("FIRST_FRAME_CANDIDATES_STALE", {
+          ...reuse,
+          shot_card_version_id: "",
+        }),
+      )
+      .mockResolvedValueOnce(stale("FIRST_FRAME_CANDIDATES_STALE", reuse))
+      .mockResolvedValueOnce(Response.json({ payload }));
+    vi.stubGlobal("fetch", fetchMock);
+    for (let i = 0; i < 3; i++) {
+      await expect(getLatestProjectFirstFrames("p")).resolves.toEqual({
+        version: null,
+        stale: true,
+      });
+    }
+    await expect(getLatestProjectFirstFrames("p")).resolves.toEqual({
+      version: null,
+      stale: true,
+      reuse,
+    });
+    const result = await confirmFirstFrame("p", "frame-1", { reuse });
+    expect(readFirstFrameSelectionPayload(result)).toEqual(payload);
+    expect(fetchMock.mock.calls[4][0]).toMatch(/first-frames\/confirm$/);
+    expect(JSON.parse(fetchMock.mock.calls[4][1].body)).toEqual({
+      first_frame_asset_id: "frame-1",
+      first_frame_candidates_version_id: "candidates-2",
+      reuse_analysis_version_id: "analysis-3",
+      reuse_shot_card_version_id: "shot-3",
+    });
+  });
+
   it("maps a stale latest generation and sends the frozen binding on regeneration", async () => {
     const generatedVersion = {
       id: "first-frame-candidates-1",
@@ -3765,6 +4166,7 @@ describe("character reference and first-frame binding", () => {
       replace_scene: false,
       character_version_id: "character-version-1",
       character_reference_selection_id: "reference-selection-1",
+      shot_card_version_id: "saved-opening-1",
     });
 
     expect(fetchMock).toHaveBeenNthCalledWith(
@@ -3783,6 +4185,7 @@ describe("character reference and first-frame binding", () => {
       quantity: 1,
       character_version_id: "character-version-1",
       character_reference_selection_id: "reference-selection-1",
+      shot_card_version_id: "saved-opening-1",
     });
     expect(submitted.idempotency_key).toMatch(/^first-frame-/);
   });
@@ -4042,6 +4445,21 @@ describe("listGenerationBatches", () => {
 describe("createProject", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("按项目 ID 补读首屏外的项目，不创建副本", async () => {
+    const project = { id: "project/old", reference_asset_id: "original" };
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => project,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(getProject(project.id)).resolves.toEqual(project);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toMatch(
+      /\/api\/projects\/project%2Fold$/,
+    );
+    expect(fetchMock.mock.calls[0]?.[1]?.method ?? "GET").toBe("GET");
   });
 
   it("creates a project through the authenticated API without X-Dev-User-Id (CW-015)", async () => {

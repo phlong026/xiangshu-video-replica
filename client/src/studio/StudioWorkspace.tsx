@@ -1,10 +1,12 @@
 import {
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   createIndependentVideoTask,
@@ -16,7 +18,6 @@ import {
   type GenerationBatch,
   type GenerationPriceQuote,
   type GenerationRatio,
-  getAssetDownloadUrl,
   getGenerationBatch,
   getGenerationPriceQuote,
   getIndependentCapabilities,
@@ -56,10 +57,7 @@ import {
 } from "./CreationPages";
 import { createCloudDraftQueue } from "./cloudDraftQueue";
 import { StudioContext, useStudio } from "./context";
-import {
-  beginCopyExtractionProgress,
-  endCopyExtractionProgress,
-} from "./copyExtractionProgress";
+import { createCopyExtractionProgress } from "./copyExtractionProgress";
 import { clearCreationDraftResidue } from "./draftResidue";
 import { LiveWorkspacePanel } from "./LiveWorkspacePanel";
 import { LongReplicaPage } from "./LongReplicaPage";
@@ -75,14 +73,18 @@ import {
   loadProjectDraft,
   loadSavedScriptList,
   loadStudioData,
-  mergePolledTasks,
+  loadStudioEntities,
+  loadViralVideos,
+  mergeTaskPoll,
   persistCloudDraft,
   persistSavedScript,
+  previewStudioAssets,
   publishScriptVersion,
   refreshStaleTasks,
   reloadStats,
   reloadTasks,
-  sameTasks,
+  type ScriptExtractionResult,
+  selectTasks,
   studioAssetFromMaterial,
 } from "./live";
 import {
@@ -102,29 +104,30 @@ import {
 } from "./quoteConfirmation";
 import { constrainReferenceVideoPrompt } from "./referencePrompt";
 import {
+  blankScript,
   buildOralInput,
-  createDraft,
   createState,
-  DEFAULT_MAX_REFERENCE_AUDIOS,
-  DEFAULT_MAX_REFERENCE_IMAGES,
-  DEFAULT_MAX_REFERENCE_VIDEOS,
+  createStudioWorkspaceState,
   draftCopyAnchor,
+  frameAsset,
   hasCopyResult,
   isReferenceAsset,
-  MAX_REFERENCE_MEDIA_SECONDS,
-  MIN_REFERENCE_MEDIA_SECONDS,
   mergeStudioAssets,
   navigateStudioState,
   normalizeOralDraft,
   normalizeStudioPage,
   patchStudioDraft,
-  resolveSubmittedRatio,
-  resolveVideoMode,
+  referenceAssetsById,
+  referenceSelectionIssue,
+  replaceAssets,
   studioHashForState,
   studioRouteFromHash,
   validateReferences,
+  videoIntent,
   withImportedProject,
+  withPersonScenes,
 } from "./state";
+import { taskIsActive } from "./taskResults";
 import type {
   LivePanel,
   PickerKind,
@@ -134,9 +137,11 @@ import type {
   StudioDraft,
   StudioPage,
   StudioState,
+  StudioStore,
   StudioTask,
 } from "./types";
 import { Button, Empty, Hint, Icon, Media, StudioDialog } from "./ui";
+import { draftReferences, useDraftReferences } from "./useDraftReferences";
 import { WorkspaceSearch } from "./WorkspaceSearch";
 import "./studio.css";
 
@@ -145,7 +150,18 @@ type Props = WorkspaceShellProps & {
   initialState?: StudioState;
 };
 
-type QuoteStatus = "idle" | "loading" | "ready" | "error";
+type StudioQuote =
+  | { status: "idle" | "loading" }
+  | { status: "error"; message: string }
+  | { status: "oral"; value: OralPrice }
+  | { status: "video"; value: GenerationPriceQuote };
+
+const idleQuote: StudioQuote = { status: "idle" };
+const loadingQuote: StudioQuote = { status: "loading" };
+const quoteError = (message: string): StudioQuote => ({
+  status: "error",
+  message,
+});
 
 type GenerationQuoteInput = {
   resolution: "768P" | "2K";
@@ -153,7 +169,20 @@ type GenerationQuoteInput = {
   quantity: number;
 };
 
-type SubmissionEnvelope = { fingerprint: string; key: string };
+type GenerationKind = "数字人口播" | "视频生成";
+type Submission = {
+  attempt?: symbol;
+  request?: { fingerprint: string; key: string };
+};
+
+// 报价不参与幂等指纹。仅业务内容变化或确认受理后才换键。
+function submissionKey(submission: Submission, input: object) {
+  const fingerprint = JSON.stringify(input);
+  if (submission.request?.fingerprint !== fingerprint)
+    submission.request = { fingerprint, key: crypto.randomUUID() };
+  return submission.request.key;
+}
+
 type WalletSummary = Pick<
   StudioAccountSummary,
   "walletStatus" | "availableCredits"
@@ -216,24 +245,24 @@ function quoteMatchesInput(
 
 function videoQuoteInput(
   draft: StudioDraft,
-  durationMax: number,
+  capabilities?: IndependentCapabilities,
 ): GenerationQuoteInput {
+  const resolution = draft.resolution === "2K" ? "2K" : "768P";
   return {
-    resolution: draft.resolution === "2K" ? "2K" : "768P",
-    // P1-4：非法时长钳位（与复刻路径同口径），不再静默回落 8 秒——
-    // 报价与提交同源归一，用户看到的时长即实际生成时长。
-    // 上限随长档 capabilities（16-30 秒）与分辨率（2K 恒 15）联动。
-    duration_seconds: normalizeCustomerDuration(draft.duration, durationMax),
+    resolution,
+    duration_seconds: normalizeCustomerDuration(
+      draft.duration,
+      customerDurationMax(capabilities, resolution),
+    ),
     quantity: draft.count === 2 || draft.count === 4 ? draft.count : 1,
   };
 }
 
-const emptyData: StudioData = {
+const emptyData: StudioStore = {
   people: [],
   assets: [],
   materials: [],
   videos: [],
-  tasks: [],
   projects: [],
   errors: [],
   loading: true,
@@ -247,6 +276,43 @@ const ORAL_SUBTITLE_PRESET = {
   st_primary_color: "#FFFFFF",
   st_outline_color: "#000000",
 };
+
+function extractionPatch(
+  draft: StudioDraft,
+  result: ScriptExtractionResult,
+  restoring: boolean,
+  copySource: StudioDraft["copyExtractionSource"],
+): Partial<StudioDraft> {
+  const sameSource =
+    draft.projectId === result.projectId &&
+    (draft.sourceAssetId ?? draft.sourceId) === result.sourceAssetId;
+  const script = sameSource ? draft.script : blankScript();
+  const edited = hasCopyResult(script);
+  const receipt = draft.copyExtractionReceipt;
+  return {
+    projectId: result.projectId,
+    sourceId: result.sourceAssetId,
+    sourceAssetId: result.sourceAssetId,
+    copyExtractionSource: copySource,
+    copyExtractionReceipt:
+      restoring && receipt?.taskId === result.taskId && !receipt.pending
+        ? receipt
+        : {
+            taskId: result.taskId,
+            chargedCredits: result.chargedCredits,
+            reused: result.reused,
+          },
+    copyExtractionError: undefined,
+    scriptEdited: true,
+    script: {
+      ...script,
+      original: result.text,
+      text: edited ? script.text : "",
+      resultKind: edited ? "manual" : "extracted",
+      confirmed: false,
+    },
+  };
+}
 
 function savedDraftScope(accountId: string, draft: StudioDraft) {
   return JSON.stringify([accountId, draft]);
@@ -338,19 +404,35 @@ export function StudioWorkspace({
   );
   // Review is an explicit development entry; failed requests never enable it.
   const review = Boolean(import.meta.env.DEV && reviewData);
-  const [state, setState] = useState<StudioState>(() => {
-    if (initialState)
-      return {
-        ...initialState,
-        page: normalizeStudioPage(initialState.page),
-        returnTo: initialState.returnTo
-          ? normalizeStudioPage(initialState.returnTo)
-          : undefined,
-        draft: normalizeOralDraft(initialState.draft),
-      };
-    const route = studioRouteFromHash(window.location.hash);
-    return { ...createState(route.page), ...route };
+  const [workspace, setWorkspace] = useState(() => {
+    const initial = (): StudioState => {
+      if (initialState)
+        return {
+          ...initialState,
+          page: normalizeStudioPage(initialState.page),
+          returnTo: initialState.returnTo
+            ? normalizeStudioPage(initialState.returnTo)
+            : undefined,
+          draft: normalizeOralDraft(initialState.draft),
+        };
+      const route = studioRouteFromHash(window.location.hash);
+      return { ...createState(route.page), ...route };
+    };
+    return createStudioWorkspaceState(currentUser.id, initial());
   });
+  const state = useSyncExternalStore(
+    workspace.subscribe,
+    workspace.getSnapshot,
+  );
+  const { update: setState, readDraft } = workspace;
+  const activeWorkspace = useRef(workspace);
+  useLayoutEffect(() => {
+    activeWorkspace.current = workspace;
+  }, [workspace]);
+  const isCurrentWorkspace = useCallback(
+    () => mountedRef.current && activeWorkspace.current === workspace,
+    [workspace],
+  );
   useEffect(() => {
     const [path, query = ""] = window.location.hash
       .replace(/^#(?:studio\/)?/, "")
@@ -362,15 +444,36 @@ export function StudioWorkspace({
       window.history.replaceState(null, "", studioHashForState(state));
     }
   }, [state]);
-  const studioPageRef = useRef(state.page);
-  studioPageRef.current = state.page;
-  const [data, setData] = useState<StudioData>(() =>
-    review && reviewData ? reviewData : emptyData,
+  const fixture = review ? reviewData : undefined;
+  const initialStore = () => {
+    if (!fixture) return emptyData;
+    const { tasks: _tasks, generationBatches: _batches, ...initial } = fixture;
+    return initial;
+  };
+  const [store, setData] = useState<StudioStore>(initialStore);
+  const tasks = useMemo(
+    () => selectTasks(store.taskFacts, fixture?.tasks),
+    [store.taskFacts, fixture?.tasks],
   );
+  const data = useMemo<StudioData>(
+    () => ({ ...store, tasks, generationBatches: store.taskFacts?.batches }),
+    [store, tasks],
+  );
+  const activeCount = useMemo(() => tasks.filter(taskIsActive).length, [tasks]);
+  if (workspace.accountId !== currentUser.id) {
+    const next = createState(state.page);
+    // 换号后清空内容，但正在手动写稿的用户可以继续在同一输入框编辑。
+    if (state.page === "copy" && hasCopyResult(state.draft.script))
+      next.draft.script.resultKind = "manual";
+    setWorkspace(createStudioWorkspaceState(currentUser.id, next));
+    setData(initialStore());
+  }
   // 任务轮询在定时器闭包里读取最新任务清单（含「加载更多」出来的历史任务）。
-  const tasksRef = useRef(data.tasks);
-  tasksRef.current = data.tasks;
-  const [revision, setRevision] = useState(0);
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const [revision, setRevision] = useState<{
+    preserveTasksFor?: typeof workspace;
+  }>({});
   const [notice, setNotice] = useState("");
   const noticeTimerRef = useRef<number>(undefined);
   const [picker, setPicker] = useState<PickerKind>();
@@ -382,12 +485,24 @@ export function StudioWorkspace({
   const [handoffBatch, setHandoffBatch] = useState<GenerationBatch | null>(
     null,
   );
-  const [generation, setGeneration] = useState<StudioTask["type"]>();
+  const confirmation = useRef<ShowConfirmation | null>(null);
   const generationRef = useRef<StudioTask["type"] | undefined>(undefined);
   const generationDialogRevisionRef = useRef(0);
   const mountedRef = useRef(true);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const menuCloseRef = useRef<HTMLButtonElement>(null);
+  const accountButtonRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!menuOpen) return;
+    menuCloseRef.current?.focus();
+    const mobile = window.matchMedia?.("(max-width: 800px)");
+    const closeOnDesktop = () => {
+      if (!mobile?.matches) setMenuOpen(false);
+    };
+    mobile?.addEventListener("change", closeOnDesktop);
+    return () => mobile?.removeEventListener("change", closeOnDesktop);
+  }, [menuOpen]);
   const closeMenu = () => {
     setMenuOpen(false);
     menuButtonRef.current?.focus();
@@ -430,45 +545,31 @@ export function StudioWorkspace({
     profile: customerAccount?.profile ?? null,
     profileLoadError: customerAccount?.profileLoadError ?? "",
   };
-  const [oralBudget, setOralBudget] = useState<{
-    seconds: number;
-    credits: number;
-  }>();
-  const [oralQuote, setOralQuote] = useState<OralPrice | null>(null);
-  const [oralPriceFen, setOralPriceFen] = useState<number | null>(null);
-  const [oralPriceCredits, setOralPriceCredits] = useState<number | null>(null);
-  const [oralQuoteStatus, setOralQuoteStatus] = useState<QuoteStatus>("idle");
-  const [oralQuoteError, setOralQuoteError] = useState("");
-  const [oralQuoteRevision, setOralQuoteRevision] = useState(0);
   const [oralSubmitting, setOralSubmitting] = useState(false);
   // ---- 视频生成（C2 独立创作）----
-  const [videoCapabilities, setVideoCapabilities] =
-    useState<IndependentCapabilities>();
-  const [videoCapabilitiesStatus, setVideoCapabilitiesStatus] = useState<
-    "loading" | "ready" | "error"
-  >(review ? "ready" : "loading");
+  const [capability, setCapability] = useState<
+    "loading" | "error" | IndependentCapabilities | undefined
+  >(review ? undefined : "loading");
+  const videoCapabilitiesStatus =
+    typeof capability === "string" ? capability : "ready";
+  const videoCapabilities =
+    typeof capability === "object" ? capability : undefined;
   const [videoCapabilitiesRevision, setVideoCapabilitiesRevision] = useState(0);
-  const [referenceAssetsPending, setReferenceAssetsPending] = useState(false);
-  const [referenceAssetsError, setReferenceAssetsError] = useState(false);
-  const [videoQuote, setVideoQuote] = useState<GenerationPriceQuote | null>(
-    null,
-  );
-  const [videoQuoteStatus, setVideoQuoteStatus] = useState<QuoteStatus>("idle");
-  const [videoQuoteError, setVideoQuoteError] = useState("");
-  const [videoQuoteRevision, setVideoQuoteRevision] = useState(0);
+  const [referenceAssetsStatus, setReferenceAssetsStatus] = useState<
+    "loading" | "error" | "idle"
+  >("idle");
+  const referenceAssetsPending = referenceAssetsStatus === "loading";
+  const referenceAssetsError = referenceAssetsStatus === "error";
   const [videoSubmitting, setVideoSubmitting] = useState(false);
   const [videoSubmitError, setVideoSubmitError] = useState("");
   const [videoSubmitRejected, setVideoSubmitRejected] = useState(false);
   const operationRef = useRef(0);
   const loadedPeopleRef = useRef(new Set<string>());
-  const dataAccountRef = useRef(workspaceUser.id);
   const restoredAssetsRef = useRef<StudioAsset[]>([]);
-  const oralSubmittingRef = useRef(false);
-  const videoSubmittingRef = useRef(false);
-  const oralSubmitAttemptRef = useRef(0);
-  const videoSubmitAttemptRef = useRef(0);
-  const oralSubmissionRef = useRef<SubmissionEnvelope | null>(null);
-  const videoSubmissionRef = useRef<SubmissionEnvelope | null>(null);
+  const submissions = useRef<Record<GenerationKind, Submission>>({
+    数字人口播: {},
+    视频生成: {},
+  });
   const currentUserRoleRef = useRef(currentUser.role);
   const permissionGenerationRef = useRef(0);
   // LEFTOVER-ON-OPEN：读回来但还没回填的上次草稿，等用户决定恢复还是放弃。
@@ -490,8 +591,6 @@ export function StudioWorkspace({
     permissionGenerationRef.current += 1;
     operationRef.current += 1;
     generationDialogRevisionRef.current += 1;
-    oralSubmitAttemptRef.current += 1;
-    videoSubmitAttemptRef.current += 1;
   }
   const notify = useCallback((message: string) => {
     window.clearTimeout(noticeTimerRef.current);
@@ -581,12 +680,18 @@ export function StudioWorkspace({
   // ---- 云端草稿（C7）----
   // 编辑后防抖自动保存；恢复只在用户尚未做任何编辑时生效，绝不覆盖进行中的输入。
   const DRAFT_AUTOSAVE_DELAY_MS = 2000;
-  const latestDraftRef = useRef(state.draft);
-  generationRef.current = generation;
+  const replaceDraft = useCallback(
+    (draft: StudioDraft, updateRoute = false) => {
+      const next = setState((previous) => ({ ...previous, draft }));
+      if (updateRoute)
+        window.history.replaceState(null, "", studioHashForState(next));
+    },
+    [setState],
+  );
   const closeGenerationDialog = useCallback(() => {
     generationDialogRevisionRef.current += 1;
     generationRef.current = undefined;
-    setGeneration(undefined);
+    confirmation.current?.();
   }, []);
   useEffect(() => {
     mountedRef.current = true;
@@ -613,30 +718,38 @@ export function StudioWorkspace({
     }),
   );
   const saveOperationRef = useRef(0);
-  const saveMountedRef = useRef(false);
+  const [progress] = useState(createCopyExtractionProgress);
+  useLayoutEffect(() => progress.reset, [progress]);
   const saveAccountRef = useRef(currentUser.id);
   const draftAccountGenerationRef = useRef(0);
   const savePermissionGenerationRef = useRef(permissionGenerationRef.current);
-  const saveScopeRef = useRef(savedDraftScope(currentUser.id, state.draft));
+  // 外部传入的草稿可原地修改，每轮渲染重算一次完整快照。
   const renderedSaveScope = savedDraftScope(currentUser.id, state.draft);
+  const saveScopeRef = useRef(renderedSaveScope);
   const renderedPermissionGeneration = permissionGenerationRef.current;
   useLayoutEffect(() => {
-    if (
-      saveAccountRef.current === currentUser.id &&
-      saveScopeRef.current === renderedSaveScope &&
-      savePermissionGenerationRef.current === renderedPermissionGeneration
-    )
-      return;
-    if (saveAccountRef.current !== currentUser.id) {
+    const accountChanged = saveAccountRef.current !== currentUser.id;
+    const accessChanged =
+      accountChanged ||
+      savePermissionGenerationRef.current !== renderedPermissionGeneration;
+    if (!accessChanged && saveScopeRef.current === renderedSaveScope) return;
+    if (accessChanged) progress.reset();
+    if (accountChanged) {
       // 单独记录换号，既挡住 A→B→A 的旧回执，也不把普通编辑当成换号。
       draftAccountGenerationRef.current += 1;
+      operationRef.current += 1;
+      referenceAssetsRequestRef.current += 1;
+      referenceAssetsDraftIdRef.current = undefined;
+      restoredAssetsRef.current = [];
+      setReferenceAssetsStatus("idle");
+      closeGenerationDialog();
+      setLivePanel(undefined);
+      setHandoffBatch(null);
+      setPicker(undefined);
       lastDraftRevisionRef.current = undefined;
       setDiscardBusy(false);
     }
-    if (
-      saveAccountRef.current !== currentUser.id ||
-      currentUserRoleRef.current === "auditor"
-    ) {
+    if (accountChanged || currentUserRoleRef.current === "auditor") {
       draftTouchedRef.current = false;
     }
     window.clearTimeout(draftSaveTimerRef.current);
@@ -645,13 +758,17 @@ export function StudioWorkspace({
     saveScopeRef.current = renderedSaveScope;
     savePermissionGenerationRef.current = renderedPermissionGeneration;
     saveOperationRef.current += 1;
-  }, [currentUser.id, renderedPermissionGeneration, renderedSaveScope]);
+  }, [
+    currentUser.id,
+    renderedPermissionGeneration,
+    renderedSaveScope,
+    closeGenerationDialog,
+    progress,
+  ]);
   const referenceAssetsRequestRef = useRef(0);
-  const referenceAssetsDraftRef = useRef<StudioDraft | undefined>(undefined);
+  const referenceAssetsDraftIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    saveMountedRef.current = true;
     return () => {
-      saveMountedRef.current = false;
       saveOperationRef.current += 1;
       window.clearTimeout(draftSaveTimerRef.current);
     };
@@ -666,42 +783,31 @@ export function StudioWorkspace({
       ),
     [cloudDraftQueue],
   );
+  // 入队、实际写入、处理回执都要检查同一版本。跨账号或角色往返后旧保存不可复活。
+  const currentSaveGuard = useCallback((accountId: string, scope: string) => {
+    const operation = saveOperationRef.current;
+    const permission = permissionGenerationRef.current;
+    return () =>
+      mountedRef.current &&
+      currentUserRoleRef.current !== "auditor" &&
+      permissionGenerationRef.current === permission &&
+      saveOperationRef.current === operation &&
+      saveAccountRef.current === accountId &&
+      saveScopeRef.current === scope;
+  }, []);
   const scheduleDraftSave = useCallback(
     (draft: StudioDraft) => {
       if (review || currentUserRoleRef.current === "auditor") return;
       const accountId = currentUser.id;
-      const expectedScope = savedDraftScope(accountId, draft);
-      const operation = saveOperationRef.current;
-      const permissionGeneration = permissionGenerationRef.current;
+      const scope = saveScopeRef.current;
+      const isCurrent = currentSaveGuard(accountId, scope);
       window.clearTimeout(draftSaveTimerRef.current);
       draftSaveTimerRef.current = window.setTimeout(() => {
-        if (
-          !saveMountedRef.current ||
-          currentUserRoleRef.current === "auditor" ||
-          permissionGenerationRef.current !== permissionGeneration ||
-          operation !== saveOperationRef.current ||
-          accountId !== saveAccountRef.current ||
-          expectedScope !== saveScopeRef.current
-        )
-          return;
-        void persistCloudDraftForScope(draft, accountId, () =>
-          Boolean(
-            saveMountedRef.current &&
-              currentUserRoleRef.current !== "auditor" &&
-              permissionGenerationRef.current === permissionGeneration &&
-              operation === saveOperationRef.current &&
-              accountId === saveAccountRef.current &&
-              expectedScope === saveScopeRef.current,
-          ),
-        ).catch((cause: unknown) => {
-          if (
-            saveMountedRef.current &&
-            currentUserRoleRef.current !== "auditor" &&
-            permissionGenerationRef.current === permissionGeneration &&
-            operation === saveOperationRef.current &&
-            accountId === saveAccountRef.current &&
-            expectedScope === saveScopeRef.current
-          ) {
+        if (!isCurrent()) return;
+        void cloudDraftQueue
+          .persist(scope, draft, accountId, isCurrent)
+          .catch((cause: unknown) => {
+            if (!isCurrent()) return;
             const code = (cause as { code?: string } | null)?.code;
             if (code === "STUDIO_DRAFT_TOMBSTONED") {
               // 云端刚被放弃（T35 墓碑围栏）：本窗口停止自动保存，内容留在本机，
@@ -716,42 +822,36 @@ export function StudioWorkspace({
               return;
             }
             notify("云端草稿保存失败，内容仍在本机，请稍后继续编辑。");
-          }
-        });
+          });
       }, DRAFT_AUTOSAVE_DELAY_MS);
     },
-    [review, currentUser.id, notify, persistCloudDraftForScope],
+    [review, currentUser.id, notify, currentSaveGuard, cloudDraftQueue],
   );
 
   useEffect(() => {
     if (currentUser.role !== "auditor") return;
     window.clearTimeout(draftSaveTimerRef.current);
     draftSaveTimerRef.current = undefined;
-    generationRef.current = undefined;
-    oralSubmissionRef.current = null;
-    videoSubmissionRef.current = null;
-    oralSubmittingRef.current = false;
-    videoSubmittingRef.current = false;
+    closeGenerationDialog();
+    submissions.current = { 数字人口播: {}, 视频生成: {} };
     setPicker(undefined);
-    setGeneration(undefined);
     setOralSubmitting(false);
     setVideoSubmitting(false);
-  }, [currentUser.role]);
+  }, [currentUser.role, closeGenerationDialog]);
 
   const restoreDraftAssets = useCallback(
     async (draft: StudioDraft) => {
       const request = ++referenceAssetsRequestRef.current;
-      referenceAssetsDraftRef.current = draft;
-      setReferenceAssetsPending(true);
-      setReferenceAssetsError(false);
+      referenceAssetsDraftIdRef.current = draft.id;
+      setReferenceAssetsStatus("loading");
       try {
         const restored = await loadDraftMaterials(draft);
         if (
           request !== referenceAssetsRequestRef.current ||
-          latestDraftRef.current.id !== draft.id
+          readDraft().id !== draft.id
         )
           return;
-        setReferenceAssetsPending(false);
+        setReferenceAssetsStatus("idle");
         restoredAssetsRef.current = restored.assets;
         setData((previous) => ({
           ...previous,
@@ -763,21 +863,20 @@ export function StudioWorkspace({
       } catch {
         if (
           request !== referenceAssetsRequestRef.current ||
-          latestDraftRef.current.id !== draft.id
+          readDraft().id !== draft.id
         )
           return;
-        setReferenceAssetsPending(false);
-        setReferenceAssetsError(true);
+        setReferenceAssetsStatus("error");
       }
     },
-    [notify],
+    [notify, readDraft],
   );
 
   const retryReferenceAssets = useCallback(() => {
-    const draft = referenceAssetsDraftRef.current;
-    if (!draft || draft.id !== latestDraftRef.current.id) return;
+    const draft = readDraft();
+    if (referenceAssetsDraftIdRef.current !== draft.id) return;
     void restoreDraftAssets(draft);
-  }, [restoreDraftAssets]);
+  }, [restoreDraftAssets, readDraft]);
 
   // Draft recovery is opt-in. A transient read failure is not an empty draft.
   useEffect(() => {
@@ -788,6 +887,7 @@ export function StudioWorkspace({
     const permission = permissionGenerationRef.current;
     const current = () =>
       active &&
+      isCurrentWorkspace() &&
       role === currentUserRoleRef.current &&
       permission === permissionGenerationRef.current;
     const previousRevision = lastDraftRevisionRef.current;
@@ -806,8 +906,7 @@ export function StudioWorkspace({
           route.copyAnchor === draftCopyAnchor(restore.draft)
         ) {
           const draft = normalizeOralDraft(restore.draft);
-          latestDraftRef.current = draft;
-          setState((previous) => ({ ...previous, draft }));
+          replaceDraft(draft);
           void restoreDraftAssets(draft);
         } else if (shouldPromptRestore(restore)) {
           setPendingRestore({ ...restore, accountId: currentUser.id });
@@ -816,10 +915,15 @@ export function StudioWorkspace({
       .catch(() => {
         if (current()) setDraftReadErrorAccount(currentUser.id);
       });
+    const initialScripts = workspace.getSnapshot().savedScripts;
     void loadSavedScriptList()
       .then((saved) => {
         if (current() && saved.length)
-          setState((previous) => ({ ...previous, savedScripts: saved }));
+          setState((previous) =>
+            previous.savedScripts === initialScripts
+              ? { ...previous, savedScripts: saved }
+              : previous,
+          );
       })
       .catch(() => {});
     return () => {
@@ -831,6 +935,10 @@ export function StudioWorkspace({
     currentUser.id,
     currentUser.role,
     draftReadRevision,
+    workspace,
+    isCurrentWorkspace,
+    replaceDraft,
+    setState,
     restoreDraftAssets,
   ]);
 
@@ -889,6 +997,7 @@ export function StudioWorkspace({
   /** 页面级重来入口（复刻页「开始新的复刻」等）用的放弃：即发即忘，
    * 失败只提示，不阻塞页面自己的清空动作。 */
   const discardSavedDraft = () => {
+    if (!isCurrentWorkspace()) return;
     if (review || currentUserRoleRef.current === "auditor") return;
     const accountGeneration = draftAccountGenerationRef.current;
     draftTouchedRef.current = false;
@@ -909,24 +1018,17 @@ export function StudioWorkspace({
     setRestoreError("");
     lastDraftRevisionRef.current = restore.revision;
     const draft = normalizeOralDraft(restore.draft);
-    latestDraftRef.current = draft;
-    setState((previous) => {
-      const next = { ...previous, draft };
-      window.history.replaceState(null, "", studioHashForState(next));
-      return next;
-    });
+    replaceDraft(draft, true);
     notify("已恢复上次云端草稿，请核对内容并确认终稿。");
     void restoreDraftAssets(draft);
   };
 
+  const captureAccount = () => isCurrentWorkspace;
   // 放弃只删「上次存下的那份」，不动用户这次已经敲进去的内容——
   // 提示还挂着时用户完全可能已经开始写新的了。
   const discardPendingRestore = () => {
     if (currentUserRoleRef.current === "auditor" || discardBusy) return;
-    const accountGeneration = draftAccountGenerationRef.current;
-    const isCurrentAccount = () =>
-      mountedRef.current &&
-      accountGeneration === draftAccountGenerationRef.current;
+    const isCurrentAccount = captureAccount();
     setDiscardBusy(true);
     setRestoreError("");
     void discardStoredDraft()
@@ -946,91 +1048,26 @@ export function StudioWorkspace({
   // 自动保存始终跟随最新草稿：导入项目、任务快照回填等不经 patchDraft 的
   // 路径也在这里并入追踪。
   useEffect(() => {
-    latestDraftRef.current = state.draft;
-    const restoringDraft = referenceAssetsDraftRef.current;
-    if (restoringDraft && restoringDraft.id !== state.draft.id) {
+    const restoringDraftId = referenceAssetsDraftIdRef.current;
+    if (restoringDraftId && restoringDraftId !== state.draft.id) {
       referenceAssetsRequestRef.current += 1;
-      referenceAssetsDraftRef.current = undefined;
-      setReferenceAssetsPending(false);
-      setReferenceAssetsError(false);
+      referenceAssetsDraftIdRef.current = undefined;
+      setReferenceAssetsStatus("idle");
     }
     if (draftTouchedRef.current) scheduleDraftSave(state.draft);
   }, [state.draft, scheduleDraftSave]);
-  // 获取服务端按秒预算；按实际成功时长结算，最多扣受理时预留的积分。
-  useEffect(() => {
-    void oralQuoteRevision;
-    setOralQuote(null);
-    if (review || generation !== "数字人口播") {
-      setOralPriceFen(null);
-      setOralQuoteStatus("idle");
-      setOralQuoteError("");
-      return;
-    }
-    let active = true;
-    setOralPriceFen(null);
-    setOralQuoteStatus("loading");
-    setOralQuoteError("");
-    void getOralPrice({ script_text: state.draft.script.text })
-      .then((price) => {
-        if (active) {
-          if (!isCurrentQuote(price)) {
-            setOralQuoteStatus("error");
-            setOralQuoteError("口播报价已失效，请重新获取并确认。");
-            return;
-          }
-          setOralQuote(price);
-          setOralPriceFen(price.unit_price_fen);
-          setOralPriceCredits(price.unit_credits ?? null);
-          setOralBudget(
-            price.budget_seconds !== undefined &&
-              price.estimated_credits !== undefined
-              ? {
-                  seconds: price.budget_seconds,
-                  credits: price.estimated_credits,
-                }
-              : undefined,
-          );
-          setOralQuoteStatus("ready");
-        }
-      })
-      .catch((cause: unknown) => {
-        if (active) {
-          setOralPriceFen(null);
-          setOralQuoteStatus("error");
-          setOralQuoteError(
-            customerVisibleErrorMessage(cause, "口播报价读取失败，请重试。"),
-          );
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [review, generation, oralQuoteRevision, state.draft.script.text]);
-
-  const retryOralQuote = useCallback(
-    () => setOralQuoteRevision((value) => value + 1),
-    [],
-  );
-
   // 视频生成能力探测（扩展模式是否开放、单批上限）；审核模式不探测。
   // biome-ignore lint/correctness/useExhaustiveDependencies: 修订号专门用于用户点击后重新发起能力请求。
   useEffect(() => {
     if (review) return;
     let active = true;
-    setVideoCapabilities(undefined);
-    setVideoCapabilitiesStatus("loading");
+    setCapability("loading");
     void getIndependentCapabilities()
       .then((capabilities) => {
-        if (active) {
-          setVideoCapabilities(capabilities);
-          setVideoCapabilitiesStatus("ready");
-        }
+        if (active) setCapability(capabilities);
       })
       .catch(() => {
-        if (active) {
-          setVideoCapabilities(undefined);
-          setVideoCapabilitiesStatus("error");
-        }
+        if (active) setCapability("error");
       });
     return () => {
       active = false;
@@ -1042,239 +1079,46 @@ export function StudioWorkspace({
     [],
   );
 
-  // 视频生成确认弹窗：按分辨率/时长/条数拉取按秒报价；草稿参数变化自动刷新。
-  // P1-4：与提交/报价同源钳位（4–30，2K 恒 15），三处不得再出现「非法 → 8」旁路。
-  const videoResolution: GenerationQuoteInput["resolution"] =
-    state.draft.resolution === "2K" ? "2K" : "768P";
-  const videoDurationMax = customerDurationMax(
-    videoCapabilities,
-    videoResolution,
-  );
-  const videoDuration = normalizeCustomerDuration(
-    state.draft.duration,
-    videoDurationMax,
-  );
-  const videoCount =
-    state.draft.count === 2 || state.draft.count === 4 ? state.draft.count : 1;
-  const currentVideoQuoteInput: GenerationQuoteInput = {
-    resolution: videoResolution,
-    duration_seconds: videoDuration,
-    quantity: videoCount,
-  };
-  const videoQuoteReady =
-    videoQuoteStatus === "ready" &&
-    quoteMatchesInput(videoQuote, currentVideoQuoteInput);
-  // 套餐折扣（后端「取更优」后随报价带出）：费用行标注折后口径。
-  const videoQuoteDiscountZhe = videoQuoteReady
-    ? formatDiscountZhe(videoQuote?.discount_rate)
-    : null;
-  const videoQuoteDiscountSource = videoQuoteReady
-    ? discountSourceLabel(videoQuote?.discount_source)
-    : null;
-  // 长档费率可由后台独立配置，不能用固定倍数替代当前报价。
-  const videoQuoteTierNote =
-    videoQuoteReady && videoQuote?.price_tier === "16-30s"
-      ? "长视频档独立定价，按输出秒数和生成数量计费"
-      : null;
-  const videoQuoteDiscountNote = videoQuoteDiscountZhe
-    ? `已享${videoQuoteDiscountZhe}优惠${videoQuoteDiscountSource ? `（${videoQuoteDiscountSource}）` : ""}`
-    : null;
-  useEffect(() => {
-    void videoQuoteRevision;
-    if (review || generation !== "视频生成") {
-      setVideoQuote(null);
-      setVideoQuoteStatus("idle");
-      setVideoQuoteError("");
-      return;
-    }
-    let active = true;
-    setVideoQuote(null);
-    setVideoQuoteStatus("loading");
-    setVideoQuoteError("");
-    const input = {
-      resolution: videoResolution,
-      duration_seconds: videoDuration,
-      quantity: videoCount,
-    };
-    void getGenerationPriceQuote(input)
-      .then((quote) => {
-        if (!active) return;
-        if (!quoteMatchesInput(quote, input)) {
-          setVideoQuoteStatus("error");
-          setVideoQuoteError("视频报价参数与当前生成参数不一致，请重新获取。");
-          return;
-        }
-        setVideoQuote(quote);
-        setVideoQuoteStatus("ready");
-      })
-      .catch((cause: unknown) => {
-        if (active) {
-          setVideoQuote(null);
-          setVideoQuoteStatus("error");
-          setVideoQuoteError(
-            customerVisibleErrorMessage(cause, "视频报价读取失败，请重试。"),
-          );
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [
-    review,
-    generation,
-    videoDuration,
-    videoResolution,
-    videoCount,
-    videoQuoteRevision,
-  ]);
+  // 同一时刻只有一个确认弹窗，重取报价只依赖当前模式的计价参数。
 
-  const retryVideoQuote = useCallback(
-    () => setVideoQuoteRevision((value) => value + 1),
-    [],
-  );
-
-  useEffect(
-    () =>
-      watchQuoteExpiry(videoQuote, () => {
-        setVideoQuote(null);
-        setVideoQuoteStatus("error");
-        setVideoQuoteError("视频报价已过期，请重新获取并确认后再提交。");
-      }),
-    [videoQuote],
-  );
-
-  useEffect(
-    () =>
-      watchQuoteExpiry(oralQuote, () => {
-        setOralQuote(null);
-        setOralQuoteStatus("error");
-        setOralQuoteError("口播报价已过期，请重新获取并确认后再提交。");
-      }),
-    [oralQuote],
-  );
-
-  const submitOralTask = async () => {
-    if (currentUserRoleRef.current === "auditor") {
-      notify("当前账号为只读权限，不能提交生成。");
-      return;
-    }
-    if (
-      oralSubmittingRef.current ||
-      generationRef.current !== "数字人口播" ||
-      oralQuoteStatus !== "ready" ||
-      oralPriceFen === null ||
-      !isCurrentQuote(oralQuote)
-    ) {
-      if (!oralSubmittingRef.current) {
-        setOralQuoteStatus("error");
-        setOralQuoteError("请重新获取并确认口播报价后再提交。");
-        notify("请先取得有效口播报价后再提交。");
-      }
-      return;
-    }
+  // 权限失效要静默丢弃响应。仅编辑上下文变化时仍要提示已经受理的任务。
+  const submissionContext = (kind: GenerationKind, draft: StudioDraft) => {
     const dialogRevision = generationDialogRevisionRef.current;
     const permissionGeneration = permissionGenerationRef.current;
-    const attempt = ++oralSubmitAttemptRef.current;
-    const draft = latestDraftRef.current;
     const draftFingerprint = JSON.stringify(draft);
-    const page = studioPageRef.current;
+    const page = workspace.getSnapshot().page;
     const stillAuthorized = () =>
-      mountedRef.current &&
+      isCurrentWorkspace() &&
       currentUserRoleRef.current !== "auditor" &&
       permissionGenerationRef.current === permissionGeneration;
     const isCurrent = () =>
       stillAuthorized() &&
       generationDialogRevisionRef.current === dialogRevision &&
-      generationRef.current === "数字人口播" &&
-      studioPageRef.current === page &&
-      JSON.stringify(latestDraftRef.current) === draftFingerprint;
-    oralSubmittingRef.current = true;
-    setOralSubmitting(true);
-    try {
-      const input = buildOralInput(draft);
-      const request = {
-        identityId: input.ipId,
-        avatarId: input.avatarId,
-        title: draft.script.title.trim() || "未命名口播",
-        mode: "TTS" as const,
-        voiceId: input.voiceId,
-        scriptText: draft.script.text,
-        ...(input.subtitles ? { subtitle: ORAL_SUBTITLE_PRESET } : {}),
-      };
-      const fingerprint = JSON.stringify(request);
-      if (oralSubmissionRef.current?.fingerprint !== fingerprint) {
-        oralSubmissionRef.current = {
-          fingerprint,
-          key: crypto.randomUUID(),
-        };
-      }
-      const result = await createOralTask({
-        ...request,
-        idempotencyKey: oralSubmissionRef.current.key,
-        quoteToken: oralQuote.quote_token,
-        maxCredits: oralQuote.max_credits,
-      });
-      // 权限类失效（卸载、切成只读审计员、权限世代变化）仍然完全静默，不能给
-      // 已失去权限的会话弹提示或跳转。
-      if (!stillAuthorized()) return;
-      if (isCurrent()) {
-        oralSubmissionRef.current = null;
-        closeGenerationDialog();
-        if (result.status === "FAILED") {
-          notify("口播任务提交未成功，请核对素材后重试。");
-        } else {
-          notify("口播任务已提交，可在任务中心查看进度。");
-          navigate("tasks");
-          refresh();
-        }
-      } else if (result.status !== "FAILED") {
-        // 仅界面上下文变了（弹窗被关闭重开、草稿被改）：服务端已受理并预扣，
-        // 不能静默吞掉（FIX-11）。保留幂等键：同内容再次提交会回放原任务而不是
-        // 重复扣费；内容改了则指纹不同，本来就是一次新的提交。
-        notify("口播任务已提交，可在任务中心查看进度。");
-        refresh();
-      }
-    } catch (cause: unknown) {
-      if (isCurrent()) {
-        notify(
-          customerVisibleErrorMessage(cause, "口播任务提交失败，请稍后重试。"),
-        );
-        if (isQuoteRejection(cause)) {
-          setOralQuote(null);
-          setOralQuoteStatus("error");
-          setOralQuoteError("报价已改变或过期，请重新获取并确认后再提交。");
-        }
-        // 服务端已给出需要多少积分；把钱包侧栏一并打开，省掉用户自己找入口。
-        if (isInsufficientCredits(cause)) openLive("wallet");
-      }
-    } finally {
-      if (oralSubmitAttemptRef.current === attempt) {
-        oralSubmittingRef.current = false;
-        setOralSubmitting(false);
-      }
-    }
+      generationRef.current === kind &&
+      workspace.getSnapshot().page === page &&
+      JSON.stringify(readDraft()) === draftFingerprint;
+    return { page, stillAuthorized, isCurrent };
   };
+
   const refresh = useCallback(() => {
-    setRevision((value) => value + 1);
+    setRevision({});
     setWalletRevision((value) => value + 1);
   }, []);
 
   // 一句话需求 → 标准六段式：复用服务端提示词优化（按次计费），提交被结构
-  // 门禁拦下时由 submitVideoTask 自动调用一次。
+  // 门禁拦下时由 submitGeneration 自动调用一次。
   const autoOptimizeReferencePrompt = async (
     draft: StudioDraft,
   ): Promise<string | null> => {
+    const { resolution, duration_seconds } = videoQuoteInput(
+      draft,
+      videoCapabilities,
+    );
     let result = await createPromptOptimization({
       route: "reference",
-      duration_seconds: normalizeCustomerDuration(
-        draft.duration,
-        customerDurationMax(
-          videoCapabilities,
-          draft.resolution === "2K" ? "2K" : "768P",
-        ),
-      ),
+      duration_seconds,
       ratio: draft.ratio as GenerationRatio,
-      resolution: draft.resolution === "2K" ? "2K" : "768P",
+      resolution,
       project_id: draft.projectId ?? null,
       references: draft.referenceIds.map((assetId) => ({
         asset_id: assetId,
@@ -1302,208 +1146,244 @@ export function StudioWorkspace({
       return "视频生成能力读取失败，请先重试。";
     if (!videoCapabilities) return "视频生成能力尚未读取完成，请稍后重试。";
     if (!videoCapabilities.r2v_enabled) return "该模式暂未开放，敬请期待。";
-    const validation = validateReferences(
+    const validation = draftReferences(
       draft.referenceIds,
-      [...data.assets, ...data.materials],
-      {
-        maxReferenceImages: videoCapabilities.max_reference_images,
-        maxReferenceVideos: videoCapabilities.max_reference_videos,
-        maxReferenceAudios: videoCapabilities.max_reference_audios,
-      },
+      data,
+      videoCapabilities,
     );
     if (validation.issues[0]) return validation.issues[0];
     if (validation.referenceIds.length === 0) return "请至少选择一个参考素材";
     return undefined;
   };
 
-  const submitVideoTask = async (autoOptimizeRetried = false) => {
+  const sendOral = (
+    draft: StudioDraft,
+    submission: Submission,
+    price: OralPrice,
+  ) => {
+    const input = buildOralInput(draft);
+    const request = {
+      identityId: input.ipId,
+      avatarId: input.avatarId,
+      title: draft.script.title.trim() || "未命名口播",
+      mode: "TTS" as const,
+      voiceId: input.voiceId,
+      scriptText: draft.script.text,
+      ...(input.subtitles ? { subtitle: ORAL_SUBTITLE_PRESET } : {}),
+    };
+    return createOralTask({
+      ...request,
+      idempotencyKey: submissionKey(submission, request),
+      quoteToken: price.quote_token,
+      maxCredits: price.max_credits,
+    });
+  };
+  const sendVideo = (
+    draft: StudioDraft,
+    submission: Submission,
+    price: GenerationPriceQuote,
+    quoteInput: GenerationQuoteInput,
+  ) => {
+    const { mode, prompt, ratio } = videoIntent(state.page, draft);
+    if (mode === "l2v")
+      throw new Error("仅尾帧生成尚待验证，可先编辑或优化提示词。");
+    if (mode === "r2v") {
+      const error = referenceDraftError(draft);
+      if (error) throw new Error(error);
+    }
+    const request = {
+      display_name: draft.videoName?.trim() || "未命名视频",
+      mode,
+      prompt_text:
+        mode === "r2v" ? constrainReferenceVideoPrompt(prompt) : prompt,
+      first_frame_asset_id:
+        mode === "i2v" ? (draft.firstFrameId ?? null) : null,
+      last_frame_asset_id:
+        mode === "i2v" && videoCapabilities?.last_frame_enabled !== false
+          ? (draft.tailFrameId ?? null)
+          : null,
+      reference_asset_ids: mode === "r2v" ? draft.referenceIds : [],
+      output_duration_seconds: quoteInput.duration_seconds,
+      resolution: quoteInput.resolution,
+      ratio,
+      quantity: quoteInput.quantity,
+      provider: defaultBatchProvider(),
+    };
+    return createIndependentVideoTask({
+      ...request,
+      idempotency_key: submissionKey(submission, request),
+      quote_token: price.quote_token,
+      max_credits: price.max_credits,
+    });
+  };
+
+  const submitGeneration = async (
+    kind: GenerationKind,
+    quote: StudioQuote,
+    rejectQuote: (message: string) => void,
+    autoOptimizeRetried = false,
+  ) => {
+    const oralQuote = quote.status === "oral" ? quote.value : null;
+    const videoQuote = quote.status === "video" ? quote.value : null;
     if (currentUserRoleRef.current === "auditor") {
       notify("当前账号为只读权限，不能提交生成。");
       return;
     }
-    if (videoSubmittingRef.current || generationRef.current !== "视频生成")
-      return;
-    const draft = latestDraftRef.current;
-    if (draft.replicaPreparationPending) {
-      notify("请先完成复刻准备并交接新提示词与采用首帧。");
-      return;
+    const submission = submissions.current[kind];
+    if (submission.attempt) return;
+    const draft = readDraft();
+    const oral = kind === "数字人口播";
+    let send: () => Promise<Pick<GenerationBatch, "id" | "status">>;
+    if (oral) {
+      if (
+        generationRef.current !== kind ||
+        oralQuote?.unit_price_fen == null ||
+        !isCurrentQuote(oralQuote)
+      ) {
+        rejectQuote("请重新获取并确认口播报价后再提交。");
+        notify("请先取得有效口播报价后再提交。");
+        return;
+      }
+      send = () => sendOral(draft, submission, oralQuote);
+    } else {
+      if (generationRef.current !== kind) return;
+      if (draft.replicaPreparationPending) {
+        notify("请先完成复刻准备并交接新提示词与采用首帧。");
+        return;
+      }
+      if (draft.promptBindingsStale) {
+        notify("请先核对当前提示词与参考素材的绑定。");
+        return;
+      }
+      const input = videoQuoteInput(draft, videoCapabilities);
+      if (!quoteMatchesInput(videoQuote, input)) {
+        rejectQuote("请重新获取并确认当前参数的视频报价后再提交。");
+        notify("请先取得与当前参数一致的视频报价后再提交。");
+        return;
+      }
+      send = () => sendVideo(draft, submission, videoQuote, input);
+      setVideoSubmitError("");
+      setVideoSubmitRejected(false);
     }
-    const draftFingerprint = JSON.stringify(draft);
-    const page = studioPageRef.current;
-    const dialogRevision = generationDialogRevisionRef.current;
-    const permissionGeneration = permissionGenerationRef.current;
-    const attempt = ++videoSubmitAttemptRef.current;
-    const stillAuthorized = () =>
-      mountedRef.current &&
-      currentUserRoleRef.current !== "auditor" &&
-      permissionGenerationRef.current === permissionGeneration;
-    const isCurrent = () =>
-      stillAuthorized() &&
-      generationDialogRevisionRef.current === dialogRevision &&
-      generationRef.current === "视频生成" &&
-      studioPageRef.current === page &&
-      JSON.stringify(latestDraftRef.current) === draftFingerprint;
-    if (draft.promptBindingsStale) {
-      notify("请先核对当前提示词与参考素材的绑定。");
-      return;
-    }
-    const quoteInput = videoQuoteInput(
-      draft,
-      customerDurationMax(
-        videoCapabilities,
-        draft.resolution === "2K" ? "2K" : "768P",
-      ),
-    );
-    if (
-      videoQuoteStatus !== "ready" ||
-      !quoteMatchesInput(videoQuote, quoteInput)
-    ) {
-      setVideoQuoteStatus("error");
-      setVideoQuoteError("请重新获取并确认当前参数的视频报价后再提交。");
-      notify("请先取得与当前参数一致的视频报价后再提交。");
-      return;
-    }
-    videoSubmittingRef.current = true;
-    setVideoSubmitting(true);
-    setVideoSubmitError("");
-    setVideoSubmitRejected(false);
+    const { page, stillAuthorized, isCurrent } = submissionContext(kind, draft);
+    const setBusy = oral ? setOralSubmitting : setVideoSubmitting;
+    const attempt = Symbol();
+    submission.attempt = attempt;
+    setBusy(true);
+    const release = () => {
+      if (
+        submission.attempt !== attempt ||
+        submissions.current[kind] !== submission
+      )
+        return;
+      submission.attempt = undefined;
+      setBusy(false);
+    };
     try {
-      const mode = resolveVideoMode(
-        state.page,
-        Boolean(draft.firstFrameId),
-        Boolean(draft.tailFrameId),
-      );
-      if (mode === "l2v")
-        throw new Error("仅尾帧生成尚待验证，可先编辑或优化提示词。");
-      if (mode === "r2v") {
-        const error = referenceDraftError(draft);
-        if (error) throw new Error(error);
-      }
-      const request = {
-        display_name: draft.videoName?.trim() || "未命名视频",
-        mode,
-        prompt_text:
-          mode === "r2v"
-            ? constrainReferenceVideoPrompt(draft.referencePrompt ?? "")
-            : draft.prompt,
-        first_frame_asset_id:
-          mode === "i2v" ? (draft.firstFrameId ?? null) : null,
-        last_frame_asset_id:
-          mode === "i2v" && videoCapabilities?.last_frame_enabled !== false
-            ? (draft.tailFrameId ?? null)
-            : null,
-        reference_asset_ids: mode === "r2v" ? draft.referenceIds : [],
-        output_duration_seconds: normalizeCustomerDuration(
-          draft.duration,
-          customerDurationMax(
-            videoCapabilities,
-            draft.resolution === "2K" ? "2K" : "768P",
-          ),
-        ),
-        resolution:
-          draft.resolution === "2K" ? ("2K" as const) : ("768P" as const),
-        ratio: resolveSubmittedRatio(mode, draft.ratio),
-        quantity: draft.count === 2 || draft.count === 4 ? draft.count : 1,
-        provider: defaultBatchProvider(),
-      };
-      const fingerprint = JSON.stringify(request);
-      if (videoSubmissionRef.current?.fingerprint !== fingerprint) {
-        videoSubmissionRef.current = {
-          fingerprint,
-          key: crypto.randomUUID(),
-        };
-      }
-      const result = await createIndependentVideoTask({
-        ...request,
-        idempotency_key: videoSubmissionRef.current.key,
-        quote_token: videoQuote.quote_token,
-        max_credits: videoQuote.max_credits,
-      });
+      const result = await send();
       if (!stillAuthorized()) return;
-      if (isCurrent()) {
-        videoSubmissionRef.current = null;
+      const current = isCurrent();
+      const failed = oral && result.status === "FAILED";
+      if (current) {
+        submission.request = undefined;
         closeGenerationDialog();
-        patchDraft({ videoBatchId: result.id });
-        notify("视频生成任务已提交，可在预览区查看进度。");
-        refresh();
-      } else {
-        // 同口播：任务已创建并预扣，界面上下文变了也要告知用户（FIX-11）；
-        // 保留幂等键，同参数再次提交回放原批次。
-        notify("视频生成任务已提交，可在任务中心查看进度。");
-        refresh();
-      }
-    } catch (cause: unknown) {
-      if (isCurrent()) {
-        // 参考生视频「一句话需求直接生成」：结构门禁（422）拦下后自动按参考
-        // 素材生成标准六段式提示词（含 1 次优化计费，已 notify），然后重提一次；
-        // 仍不成立才交回常规错误处理，避免用户手动来回点。
-        const retryMode = resolveVideoMode(
-          page,
-          Boolean(draft.firstFrameId),
-          Boolean(draft.tailFrameId),
-        );
-        const errorCode = (cause as { code?: string }).code;
-        const errorStatus = (cause as { status?: number }).status;
-        if (
-          !autoOptimizeRetried &&
-          retryMode === "r2v" &&
-          errorStatus === 422 &&
-          (errorCode === "H3_STRUCTURE_INVALID" ||
-            errorCode === "SHOT_SEQUENCE_INVALID")
-        ) {
-          notify(
-            "提示词还不是标准六段式：正在按参考素材自动生成标准提示词（含 1 次提示词优化计费），完成后自动提交。",
-          );
-          // 释放提交锁：重提发生在本次尝试的 catch 里，锁还握在本次手上，
-          // 不先放掉会在 submitVideoTask 的并发守卫处静默返回。
-          videoSubmittingRef.current = false;
-          setVideoSubmitting(false);
-          try {
-            const optimized = await autoOptimizeReferencePrompt(draft);
-            if (!isCurrent()) return;
-            if (optimized) {
-              patchDraft({ referencePrompt: optimized });
-              void submitVideoTask(true);
-              return;
-            }
-            notify(
-              "自动优化未能生成标准提示词，请手动点击「生成标准提示词」后重试。",
-            );
-          } catch (optimizeCause: unknown) {
-            notify(
-              customerVisibleErrorMessage(
-                optimizeCause,
-                "自动优化失败，请手动生成标准提示词后再提交。",
-              ),
-            );
-          }
+        if (failed) {
+          notify("口播任务提交未成功，请核对素材后重试。");
+          return;
         }
-        const message = customerVisibleErrorMessage(
+        if (!oral) patchDraft({ videoBatchId: result.id });
+      } else if (failed) return;
+      // 编辑或重开弹窗不影响已受理的预扣，保留旧键供同内容重放。
+      notify(
+        oral
+          ? "口播任务已提交，可在任务中心查看进度。"
+          : current
+            ? "视频生成任务已提交，可在预览区查看进度。"
+            : "视频生成任务已提交，可在任务中心查看进度。",
+      );
+      if (oral && current) navigate("tasks");
+      refresh();
+    } catch (cause: unknown) {
+      if (!isCurrent()) return;
+      if (isQuoteRejection(cause))
+        rejectQuote("报价已改变或过期，请重新获取并确认后再提交。");
+      if (oral) {
+        notify(
+          customerVisibleErrorMessage(cause, "口播任务提交失败，请稍后重试。"),
+        );
+        if (isInsufficientCredits(cause)) openLive("wallet");
+        return;
+      }
+      // 参考生视频「一句话需求直接生成」：结构门禁（422）拦下后自动按参考
+      // 素材生成标准六段式提示词（含 1 次优化计费，已 notify），然后重提一次；
+      // 仍不成立才交回常规错误处理，避免用户手动来回点。
+      const errorCode = (cause as { code?: string }).code;
+      const errorStatus = (cause as { status?: number }).status;
+      if (
+        !autoOptimizeRetried &&
+        page === "reference" &&
+        errorStatus === 422 &&
+        (errorCode === "H3_STRUCTURE_INVALID" ||
+          errorCode === "SHOT_SEQUENCE_INVALID")
+      ) {
+        notify(
+          "提示词还不是标准六段式：正在按参考素材自动生成标准提示词（含 1 次提示词优化计费），完成后自动提交。",
+        );
+        try {
+          const optimized = await autoOptimizeReferencePrompt(draft);
+          if (!isCurrent()) return;
+          if (optimized) {
+            patchDraft({ referencePrompt: optimized });
+            // 优化按次计费，等待期间保持锁定，只在自动重提前交出提交权。
+            release();
+            void submitGeneration(kind, quote, rejectQuote, true);
+            return;
+          }
+          notify(
+            "自动优化未能生成标准提示词，请手动点击「生成标准提示词」后重试。",
+          );
+        } catch (optimizeCause: unknown) {
+          notify(
+            customerVisibleErrorMessage(
+              optimizeCause,
+              "自动优化失败，请手动生成标准提示词后再提交。",
+            ),
+          );
+        }
+      }
+
+      setVideoSubmitError(
+        customerVisibleErrorMessage(
           cause,
           "视频生成任务提交失败，请稍后重试。",
-        );
-        setVideoSubmitError(message);
-        // Validation runs before task creation and billing; transport errors
-        // remain uncertain and keep the existing idempotent retry guidance.
-        if (isQuoteRejection(cause)) {
-          setVideoQuote(null);
-          setVideoQuoteStatus("error");
-          setVideoQuoteError("报价已改变或过期，请重新获取并确认后再提交。");
-        }
-        setVideoSubmitRejected(
-          isQuoteRejection(cause) ||
-            (cause instanceof Error &&
-              "status" in cause &&
-              cause.status === 422),
-        );
-      }
+        ),
+      );
+      setVideoSubmitRejected(
+        isQuoteRejection(cause) ||
+          (cause instanceof Error && "status" in cause && cause.status === 422),
+      );
     } finally {
-      if (videoSubmitAttemptRef.current === attempt) {
-        videoSubmittingRef.current = false;
-        setVideoSubmitting(false);
-      }
+      release();
     }
   };
+
+  // 仅合并同一工作台、同一账号在本轮启动时的同步读取。重新入页、聚焦和到期补查都重新请求。
+  const opening = useRef<{
+    accountId: string;
+    request: ReturnType<typeof loadViralVideos>;
+  } | null>(null);
+  const readHomepage = useCallback(() => {
+    if (opening.current?.accountId !== currentUser.id) {
+      opening.current = {
+        accountId: currentUser.id,
+        request: loadViralVideos(),
+      };
+      queueMicrotask(() => {
+        opening.current = null;
+      });
+    }
+    return opening.current.request;
+  }, [currentUser.id]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: revision explicitly requests a full reload.
   useEffect(() => {
@@ -1512,31 +1392,70 @@ export function StudioWorkspace({
     // profile refresh. Its person cache must be invalidated at the same time.
     loadedPeopleRef.current.clear();
     let active = true;
-    const sameAccount = dataAccountRef.current === workspaceUser.id;
-    dataAccountRef.current = workspaceUser.id;
-    setData((previous) => ({
-      ...(sameAccount ? previous : emptyData),
-      loading: true,
-    }));
-    const coreLoad = loadStudioData(workspaceUser, { includeViral: true });
+    const options = { includeViral: true, readHomepage };
+    const entitiesOnly = revision.preserveTasksFor === workspace;
+    const start = dataRef.current.taskFacts;
+    setData((previous) => ({ ...previous, loading: true }));
+    const coreLoad: Promise<StudioStore> = entitiesOnly
+      ? loadStudioEntities(options)
+      : loadStudioData(workspaceUser, options);
     void coreLoad
       .then((result) => {
         if (active)
-          setData((previous) => ({
-            ...result,
-            videos: previous.videos,
-            assets: mergeStudioAssets(result.assets, restoredAssetsRef.current),
-          }));
+          setData((previous) => {
+            // 刷新期间发生翻页或批次操作时，列表、投影和分页一起保留。
+            const detailFirst =
+              !entitiesOnly &&
+              !start &&
+              previous.taskFacts &&
+              !previous.taskFacts.batches &&
+              result.taskFacts;
+            const preserveTasks =
+              entitiesOnly || (previous.taskFacts !== start && !detailFirst);
+            return {
+              ...emptyData,
+              ...result,
+              videos: previous.videos,
+              assets: mergeStudioAssets(
+                result.assets,
+                restoredAssetsRef.current,
+              ),
+              ...(detailFirst && {
+                taskFacts: {
+                  ...mergeTaskPoll(
+                    { ...previous, taskFacts: start },
+                    previous,
+                    {
+                      taskFacts: detailFirst,
+                      pagination: result.pagination,
+                    },
+                  ).taskFacts,
+                  order: undefined,
+                },
+              }),
+              ...(preserveTasks && {
+                taskFacts: previous.taskFacts,
+                pagination: {
+                  ...result.pagination,
+                  generationTasks: previous.pagination?.generationTasks,
+                  replicaTasks: previous.pagination?.replicaTasks,
+                  oralTasks: previous.pagination?.oralTasks,
+                },
+              }),
+            };
+          });
       })
       .catch((cause: unknown) => {
         if (active)
-          setData({
-            ...emptyData,
+          setData((previous) => ({
+            ...(entitiesOnly || previous.taskFacts !== start
+              ? previous
+              : emptyData),
             loading: false,
             errors: [
               customerVisibleErrorMessage(cause, "工作区暂不可用，请重试。"),
             ],
-          });
+          }));
       });
     return () => {
       active = false;
@@ -1544,7 +1463,7 @@ export function StudioWorkspace({
     // MATERIAL-PERF-C（P0-5）：bootstrap 只随 user.id 重跑——profile 异步到达
     // 只改 display_name/username，若随整个 workspaceUser 依赖会把首屏全量
     // 加载整体重跑一遍（double bootstrap，第一遍全部作废）。
-  }, [review, workspaceUser.id, revision]);
+  }, [review, workspaceUser.id, revision, readHomepage]);
 
   // Discard in-flight responses after account/role changes and avoid overlapping polls.
   useEffect(() => {
@@ -1561,23 +1480,19 @@ export function StudioWorkspace({
       if (document.hidden || running || !current()) return;
       running = true;
       retryWallet();
-      const tasks = reloadTasks(currentUser, tasksRef.current).then(
-        async (firstPage) => {
-          if (!current()) return;
-          const stale = await refreshStaleTasks(tasksRef.current, firstPage);
-          if (!current()) return;
-          setData((previous) => {
-            if (!current()) return previous;
-            const merged = mergePolledTasks(previous.tasks, [
-              ...firstPage,
-              ...stale,
-            ]);
-            return sameTasks(previous.tasks, merged)
-              ? previous
-              : { ...previous, tasks: merged };
-          });
-        },
-      );
+      const start = dataRef.current;
+      const tasks = reloadTasks(currentUser).then(async (page) => {
+        if (!current()) return;
+        const stale = await refreshStaleTasks(
+          dataRef.current.tasks,
+          selectTasks(page.taskFacts),
+          page.taskFacts.replicaUnavailable,
+        );
+        if (!current()) return;
+        setData((previous) =>
+          current() ? mergeTaskPoll(start, previous, page, stale) : previous,
+        );
+      });
       const stats = reloadStats().then((result) => {
         if (current() && result)
           setData((previous) =>
@@ -1614,40 +1529,9 @@ export function StudioWorkspace({
           loadedPeopleRef.current.delete(personToLoad);
           return;
         }
-        setData((previous) => ({
-          ...previous,
-          assets: [
-            ...previous.assets.filter(
-              (asset) => !result.assets.some((item) => item.id === asset.id),
-            ),
-            ...result.assets,
-          ],
-          people: previous.people.map((person) =>
-            person.id === personToLoad
-              ? {
-                  ...person,
-                  sceneLookCount: result.assets.filter(
-                    (asset) => asset.source === "人物库场景造型",
-                  ).length,
-                  photoIds: result.assets
-                    .filter((asset) => !asset.composite)
-                    .map((asset) => asset.id),
-                  photoCount: result.total,
-                }
-              : person,
-          ),
-          pagination: {
-            ...previous.pagination,
-            scenes: {
-              ...previous.pagination?.scenes,
-              [personToLoad]: {
-                loaded: result.loaded,
-                total: result.total,
-              },
-            },
-          },
-          errors: [...previous.errors, ...result.errors],
-        }));
+        setData((previous) =>
+          withPersonScenes(previous, personToLoad, result, "open"),
+        );
         if (result.errors.length) loadedPeopleRef.current.delete(personToLoad);
       })
       .catch((cause: unknown) => {
@@ -1674,58 +1558,40 @@ export function StudioWorkspace({
       window.removeEventListener("hashchange", onHashChange);
       window.removeEventListener("popstate", onHashChange);
     };
-  }, [livePanel, refresh]);
+  }, [livePanel, refresh, setState]);
 
-  const navigate: StudioContextValue["navigate"] = (page, patch = {}) => {
-    operationRef.current += 1;
-    setState((previous) => {
-      const nextState = navigateStudioState(previous, page, patch);
-      window.history.pushState(null, "", studioHashForState(nextState));
-      return nextState;
-    });
-    setMenuOpen(false);
-    setShowSearch(false);
-    if (livePanel) refresh();
-    setLivePanel(undefined);
-    window.scrollTo?.({ top: 0 });
-  };
+  const navigate = useCallback<StudioContextValue["navigate"]>(
+    (page, patch = {}) => {
+      if (!isCurrentWorkspace()) return;
+      operationRef.current += 1;
+      const next = setState((previous) =>
+        navigateStudioState(previous, page, patch),
+      );
+      window.history.pushState(null, "", studioHashForState(next));
+      if (menuOpen) setMenuOpen(false);
+      if (showSearch) setShowSearch(false);
+      if (livePanel) {
+        refresh();
+        setLivePanel(undefined);
+      }
+      window.scrollTo?.({ top: 0 });
+    },
+    [isCurrentWorkspace, setState, menuOpen, showSearch, livePanel, refresh],
+  );
   const patchDraft = (
     patch: Partial<StudioDraft>,
     options?: { persistNow?: boolean },
   ) => {
-    if (currentUserRoleRef.current === "auditor") return;
-    if (Object.hasOwn(patch, "ipId") && patch.ipId !== state.draft.ipId)
+    if (!isCurrentWorkspace() || currentUserRoleRef.current === "auditor")
+      return;
+    const current = readDraft();
+    if (Object.hasOwn(patch, "ipId") && patch.ipId !== current.ipId)
       notify(
         "人物已更换，请重新选择该人物的分身和声音，并核对文案中的自我介绍。",
       );
     draftTouchedRef.current = true;
-    const previousDraft = latestDraftRef.current;
-    const next = patchStudioDraft(previousDraft, patch);
-    if (patch.ipId && patch.ipId !== previousDraft.ipId) {
-      const owner = data.people.find((person) => person.id === patch.ipId);
-      // Explicit handoffs may select an asset together with its verified owner.
-      if (
-        patch.avatarId &&
-        owner?.avatars.some(
-          (avatar) =>
-            avatar.id === patch.avatarId &&
-            avatar.ready &&
-            avatar.origin === "视频制作",
-        )
-      )
-        next.avatarId = patch.avatarId;
-      if (
-        patch.voiceId &&
-        owner?.voices.some(
-          (voice) => voice.id === patch.voiceId && voice.confirmed,
-        )
-      )
-        next.voiceId = patch.voiceId;
-      next.script = { ...next.script, confirmed: false };
-    }
-    // 同一事件内换来源后立即提取，异步回填门禁必须读取新作用域。
-    latestDraftRef.current = next;
-    setState((previous) => ({ ...previous, draft: next }));
+    const next = patchStudioDraft(current, patch, data.people);
+    replaceDraft(next);
     // persistNow：跳转类调用（复刻页「去 AI 视频创作」）要求立即落库——
     // 用户下一屏就可能刷新或退出，这份草稿不能停在 2 秒防抖窗口里。
     // 与自动保存共用同一条云草稿队列；先清掉排队中的旧防抖保存，避免它
@@ -1734,12 +1600,11 @@ export function StudioWorkspace({
       const accountId = currentUser.id;
       const permissionGeneration = permissionGenerationRef.current;
       const operation = saveOperationRef.current;
-      const draft = next;
       window.clearTimeout(draftSaveTimerRef.current);
       draftSaveTimerRef.current = undefined;
-      void persistCloudDraftForScope(draft, accountId, () =>
+      void persistCloudDraftForScope(next, accountId, () =>
         Boolean(
-          saveMountedRef.current &&
+          mountedRef.current &&
             currentUserRoleRef.current !== "auditor" &&
             permissionGenerationRef.current === permissionGeneration &&
             // 放弃草稿会递增 saveOperationRef（T35）：立即落库的跳转保存
@@ -1751,40 +1616,45 @@ export function StudioWorkspace({
           notify("云端草稿保存失败，内容仍在本机，请稍后继续编辑。");
       });
     }
+    return next;
   };
-  const extractionDraftId = state.draft.id;
-  const extractionProjectId = state.draft.projectId;
+  const patchDraftRef = useRef(patchDraft);
+  patchDraftRef.current = patchDraft;
   const deliveredExtractionTasksRef = useRef(new Set<string>());
-  const extractionAssetId = state.draft.sourceAssetId;
+  const {
+    id: extractionDraftId,
+    projectId: extractionProjectId,
+    sourceAssetId: extractionAssetId,
+  } = state.draft;
   const restoringTaskId = state.draft.copyExtractionReceipt?.pending
     ? state.draft.copyExtractionReceipt.taskId
     : undefined;
   useEffect(() => {
+    const initial = progress.getSnapshot();
     if (
       review ||
+      currentUserRoleRef.current === "auditor" ||
       !extractionProjectId ||
       !extractionAssetId ||
-      extractingRef.current
+      initial.active
     ) {
       return;
     }
     let active = true;
-    const restorationAccount = saveAccountRef.current;
-    const restorationPermission = permissionGenerationRef.current;
+    let request: ReturnType<typeof progress.begin> | undefined;
+    // 查询期间若启动过手动提取，即使已经结束，也不能用旧查询覆盖新稿。
     const restorationStillCurrent = () =>
+      (request ? request.isCurrent() : progress.getSnapshot() === initial) &&
       active &&
-      saveMountedRef.current &&
-      saveAccountRef.current === restorationAccount &&
-      permissionGenerationRef.current === restorationPermission &&
+      mountedRef.current &&
+      saveAccountRef.current === currentUser.id &&
+      permissionGenerationRef.current === renderedPermissionGeneration &&
       currentUserRoleRef.current !== "auditor" &&
-      latestDraftRef.current.id === extractionDraftId &&
-      latestDraftRef.current.projectId === extractionProjectId &&
-      latestDraftRef.current.sourceAssetId === extractionAssetId;
+      readDraft().id === extractionDraftId &&
+      readDraft().projectId === extractionProjectId &&
+      readDraft().sourceAssetId === extractionAssetId;
     let timer: number | undefined;
-    let reportedRunning = false;
-    // 恢复轮询必须有界（上线审查 P1-2）：worker 崩溃会把任务永远停在 RUNNING，
-    // 无上限的 2s 轮询会一直打到页面关闭，且 extractingRef 永不复位、手动提取
-    // 被静默锁死。口径对齐 live.ts awaitScriptFromAudioTask：2s × 150 = 5 分钟。
+    // 与主动提取一致，最多轮询 5 分钟，超时释放提交锁。
     const maxRestoreAttempts = 150;
     let restoreAttempts = 0;
     const restore = async () => {
@@ -1794,32 +1664,20 @@ export function StudioWorkspace({
           extractionAssetId,
           restoringTaskId,
         );
-        if (
-          !restorationStillCurrent() ||
-          !task ||
-          (extractingRef.current && !reportedRunning)
-        )
-          return;
-        const current = latestDraftRef.current;
-        if (
-          current.id !== extractionDraftId ||
-          current.projectId !== extractionProjectId ||
-          current.sourceAssetId !== extractionAssetId ||
-          task.sourceAssetId !== extractionAssetId
-        ) {
+        if (!restorationStillCurrent()) return;
+        if (!task || task.sourceAssetId !== extractionAssetId) {
+          request?.finish();
           return;
         }
+        const current = readDraft();
         if (task.status === "PENDING" || task.status === "RUNNING") {
-          extractingRef.current = true;
-          beginCopyExtractionProgress("正在恢复上次文案提取任务…");
-          if (!reportedRunning) {
-            reportedRunning = true;
+          if (!request) {
+            request = progress.begin("正在恢复上次文案提取任务…");
             notify("已恢复上次文案提取任务，正在后台继续处理…");
           }
           restoreAttempts += 1;
           if (restoreAttempts >= maxRestoreAttempts) {
-            extractingRef.current = false;
-            endCopyExtractionProgress();
+            request.finish();
             notify(
               "上次文案提取任务长时间未完成，已停止自动等待，可稍后点击「提取文案」重试。",
             );
@@ -1828,42 +1686,28 @@ export function StudioWorkspace({
           timer = window.setTimeout(() => void restore(), 2_000);
           return;
         }
+        request?.finish();
         if (task.status === "SUCCEEDED") {
-          extractingRef.current = false;
-          endCopyExtractionProgress();
           const deliveryKey = JSON.stringify([saveAccountRef.current, task.id]);
           if (deliveredExtractionTasksRef.current.has(deliveryKey)) return;
           // 正文随本人任务直出（2026-11-11 共享文案缓存退役）：任务成功即含
           // 转写结果，无需再回「获取文案」补一次交付。
           const text = task.result?.text ?? "";
           if (text.trim()) {
-            const restored = patchStudioDraft(current, {
-              sourceId: extractionAssetId,
-              projectId: extractionProjectId,
-              sourceAssetId: extractionAssetId,
-              copyExtractionError: undefined,
-              copyExtractionReceipt:
-                current.copyExtractionReceipt?.taskId === task.id &&
-                !current.copyExtractionReceipt.pending
-                  ? current.copyExtractionReceipt
-                  : {
-                      taskId: task.id,
-                      chargedCredits: task.chargedCredits,
-                    },
-              script: {
-                ...current.script,
-                original: text,
-                text: hasCopyResult(current.script) ? current.script.text : "",
-                resultKind: hasCopyResult(current.script)
-                  ? "manual"
-                  : "extracted",
-                confirmed: false,
-              },
-              scriptEdited: true,
-            });
-            draftTouchedRef.current = true;
-            latestDraftRef.current = restored;
-            setState((previous) => ({ ...previous, draft: restored }));
+            patchDraftRef.current(
+              extractionPatch(
+                current,
+                {
+                  text,
+                  taskId: task.id,
+                  chargedCredits: task.chargedCredits,
+                  projectId: extractionProjectId,
+                  sourceAssetId: extractionAssetId,
+                },
+                true,
+                current.copyExtractionSource,
+              ),
+            );
             notify(
               current.script.text.trim()
                 ? "文案提取已完成，已保留你的编辑并补回来源原文。"
@@ -1876,14 +1720,11 @@ export function StudioWorkspace({
           task.status === "FAILED" ||
           task.status === "SUBMISSION_UNCERTAIN"
         ) {
-          extractingRef.current = false;
-          endCopyExtractionProgress();
           notify(task.errorMessage || "上次文案提取失败，可点击提取文案重试。");
         }
       } catch (cause: unknown) {
-        extractingRef.current = false;
-        if (active) {
-          if (reportedRunning) endCopyExtractionProgress();
+        if (restorationStillCurrent()) {
+          request?.finish();
           notify(
             customerVisibleErrorMessage(
               cause,
@@ -1897,20 +1738,22 @@ export function StudioWorkspace({
     return () => {
       active = false;
       window.clearTimeout(timer);
-      if (reportedRunning) {
-        endCopyExtractionProgress();
-        extractingRef.current = false;
-      }
+      request?.finish();
     };
   }, [
     review,
+    currentUser.id,
+    renderedPermissionGeneration,
+    progress,
     extractionDraftId,
     extractionProjectId,
     extractionAssetId,
     restoringTaskId,
+    readDraft,
     notify,
   ]);
   const openLive: StudioContextValue["openLive"] = (panel, character) => {
+    if (!isCurrentWorkspace()) return;
     if (panel === "analysis") {
       navigate("replica");
       return;
@@ -1945,6 +1788,7 @@ export function StudioWorkspace({
     setLivePanel(panel);
   };
   const importProject = async (project: Project) => {
+    if (!isCurrentWorkspace()) return;
     const operation = ++operationRef.current;
     try {
       const imported = await loadProjectDraft(project);
@@ -1966,10 +1810,8 @@ export function StudioWorkspace({
     }
   };
   const requestGeneration = (kind: StudioTask["type"]) => {
-    if (
-      kind === "视频生成" &&
-      latestDraftRef.current.replicaPreparationPending
-    ) {
+    if (!isCurrentWorkspace()) return;
+    if (kind === "视频生成" && readDraft().replicaPreparationPending) {
       notify("请先完成复刻准备并交接新提示词与采用首帧。");
       return;
     }
@@ -1978,36 +1820,12 @@ export function StudioWorkspace({
       return;
     }
     try {
-      if (kind === "数字人口播") {
-        const input = buildOralInput(state.draft);
-        const person = data.people.find((item) => item.id === input.ipId);
-        if (
-          !person?.avatars.some(
-            (avatar) =>
-              avatar.id === input.avatarId &&
-              avatar.ready &&
-              avatar.origin === "视频制作",
-          )
-        )
-          throw new Error("请选择当前人物已就绪的口播分身");
-        if (
-          !person.voices.some(
-            (voice) => voice.id === input.voiceId && voice.confirmed,
-          )
-        )
-          throw new Error("请选择当前人物已确认的声音");
-      }
+      if (kind === "数字人口播") buildOralInput(state.draft, data.people);
       if (kind === "视频生成") {
-        const mode = resolveVideoMode(
+        const { mode, prompt: promptText } = videoIntent(
           state.page,
-          Boolean(state.draft.firstFrameId),
-          Boolean(state.draft.tailFrameId),
+          state.draft,
         );
-        // 参考生视频用六段式正文（referencePrompt），文/图生视频用集成描述（prompt）。
-        const promptText =
-          mode === "r2v"
-            ? (state.draft.referencePrompt ?? "")
-            : state.draft.prompt;
         if (!promptText.trim()) {
           throw new Error("请先填写提示词");
         }
@@ -2015,10 +1833,7 @@ export function StudioWorkspace({
           throw new Error("请先填写视频名称");
         }
         if (mode === "i2v") {
-          const firstFrameId = state.draft.firstFrameId;
-          const frame =
-            data.assets.find((asset) => asset.id === firstFrameId) ??
-            data.materials.find((asset) => asset.id === firstFrameId);
+          const frame = frameAsset(data, state.draft.firstFrameId);
           if (!frame) throw new Error("请选择首帧图片");
           if (
             videoCapabilities &&
@@ -2049,26 +1864,17 @@ export function StudioWorkspace({
           }
         }
       }
-      if (kind === "数字人口播") {
-        setOralPriceFen(null);
-        setOralQuoteStatus("loading");
-        setOralQuoteError("");
-      }
-      if (kind === "视频生成") {
-        setVideoQuote(null);
-        setVideoQuoteStatus("loading");
-        setVideoQuoteError("");
-      }
       generationDialogRevisionRef.current += 1;
       generationRef.current = kind;
       setVideoSubmitError("");
       setVideoSubmitRejected(false);
-      setGeneration(kind);
+      confirmation.current?.(kind);
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : "请检查生成原材料");
     }
   };
   const saveDraft = () => {
+    if (!isCurrentWorkspace()) return;
     if (currentUserRoleRef.current === "auditor") {
       notify("当前账号为只读权限，不能保存或确认创作内容。");
       return;
@@ -2085,22 +1891,15 @@ export function StudioWorkspace({
     const draft = state.draft;
     const accountId = currentUser.id;
     const expectedScope = savedDraftScope(accountId, draft);
-    const operation = ++saveOperationRef.current;
-    const permissionGeneration = permissionGenerationRef.current;
-    window.clearTimeout(draftSaveTimerRef.current);
-    const isCurrentSave = () =>
-      saveMountedRef.current &&
-      currentUserRoleRef.current !== "auditor" &&
-      permissionGenerationRef.current === permissionGeneration &&
-      saveOperationRef.current === operation &&
-      saveAccountRef.current === accountId &&
-      saveScopeRef.current === expectedScope;
+    cancelPendingDraftSave();
+    const isCurrentSave = currentSaveGuard(accountId, expectedScope);
     if (state.page === "video" || state.page === "reference") {
       if (review) {
         notify("已保留在本次工作区，可继续切换页面。");
         return;
       }
-      void persistCloudDraftForScope(draft, accountId, isCurrentSave)
+      void cloudDraftQueue
+        .persist(expectedScope, draft, accountId, isCurrentSave)
         .then(() => {
           if (!isCurrentSave()) return;
           draftTouchedRef.current = false;
@@ -2173,29 +1972,35 @@ export function StudioWorkspace({
       });
   };
   const confirmFinalDraft = () => {
+    if (!isCurrentWorkspace()) return;
     if (currentUserRoleRef.current === "auditor") {
       notify("当前账号为只读权限，不能保存或确认创作内容。");
       return;
     }
     const script = { ...state.draft.script, confirmed: true };
-    const draft = patchStudioDraft(state.draft, { script });
     const accountId = currentUser.id;
     const previousScope = savedDraftScope(accountId, state.draft);
+    // 同批次已切换时仍确认用户看到的原稿，不能把原稿正文写入新项目。
+    const draft =
+      readDraft() === state.draft
+        ? patchDraft({ script })
+        : patchStudioDraft(state.draft, { script });
+    if (!draft || review) return;
     const confirmedScope = savedDraftScope(accountId, draft);
-    patchDraft({ script });
-    if (review) return;
     // 立即持久化终稿（不等防抖），并软发布到项目脚本版本。
     const permissionGeneration = permissionGenerationRef.current;
-    void persistCloudDraftForScope(draft, accountId, () =>
-      Boolean(
-        saveMountedRef.current &&
-          currentUserRoleRef.current !== "auditor" &&
-          permissionGenerationRef.current === permissionGeneration &&
-          saveAccountRef.current === accountId &&
-          (saveScopeRef.current === previousScope ||
-            saveScopeRef.current === confirmedScope),
-      ),
-    ).catch(() => {});
+    void cloudDraftQueue
+      .persist(confirmedScope, draft, accountId, () =>
+        Boolean(
+          mountedRef.current &&
+            currentUserRoleRef.current !== "auditor" &&
+            permissionGenerationRef.current === permissionGeneration &&
+            saveAccountRef.current === accountId &&
+            (saveScopeRef.current === previousScope ||
+              saveScopeRef.current === confirmedScope),
+        ),
+      )
+      .catch(() => {});
     if (!state.draft.projectId) return;
     void publishScriptVersion(state.draft.projectId, script.text).then(
       (result) => {
@@ -2212,13 +2017,13 @@ export function StudioWorkspace({
       },
     );
   };
-  const extractingRef = useRef(false);
   const extractScriptFromUpload = (
     importedProjectId?: string,
     importedAssetId?: string,
     preparedTaskId?: string,
     options?: Parameters<StudioContextValue["extractScriptFromUpload"]>[3],
   ) => {
+    if (!isCurrentWorkspace()) return;
     if (review) {
       notify("审核示例不调用真实接口。");
       return;
@@ -2227,8 +2032,8 @@ export function StudioWorkspace({
       notify("当前账号为只读权限，不能提交生成。");
       return;
     }
-    if (extractingRef.current) {
-      const draft = latestDraftRef.current;
+    if (progress.getSnapshot().active) {
+      const draft = readDraft();
       if (
         options?.task &&
         (options.task.status === "PENDING" ||
@@ -2247,24 +2052,25 @@ export function StudioWorkspace({
       notify("文案提取任务进行中，请等待当前任务完成。");
       return;
     }
+    const currentDraft = readDraft();
     const explicitSource =
       importedProjectId !== undefined || importedAssetId !== undefined;
     // sourceId 存的是展示用来源（资产 ID 或爆款视频 ID），不能当项目 ID 用：
     // 早先 `projectId ?? sourceId` 会拿爆款 ID 去请求 /api/projects/{id}，必然 404。
     const projectId = explicitSource
       ? importedProjectId
-      : state.draft.projectId;
+      : currentDraft.projectId;
     const assetId = explicitSource
       ? importedAssetId
-      : (state.draft.sourceAssetId ??
+      : (currentDraft.sourceAssetId ??
         projectSourceAssetId(
           data.projects.find((project) => project.id === projectId),
         ));
     if (
       !explicitSource &&
-      state.draft.sourceId &&
+      currentDraft.sourceId &&
       assetId &&
-      state.draft.sourceId !== assetId
+      currentDraft.sourceId !== assetId
     ) {
       // 当前来源是爆款视频（草稿里还残留着上一个项目）：再点「提取文案」会去转写
       // 旧项目的视频并收转写费。来源对不上就停下，让用户回到该视频重新提取。
@@ -2278,51 +2084,47 @@ export function StudioWorkspace({
       openLive("projects");
       return;
     }
-    let extractionScope = JSON.stringify([
-      latestDraftRef.current.id,
-      latestDraftRef.current.projectId,
-      latestDraftRef.current.sourceId,
-      latestDraftRef.current.sourceAssetId,
-    ]);
+    const sourceKey = (draft: StudioDraft) =>
+      JSON.stringify([
+        draft.id,
+        draft.projectId,
+        draft.sourceId,
+        draft.sourceAssetId,
+      ]);
+    let extractionScope = sourceKey(currentDraft);
     const extractionAccount = currentUser.id;
-    const extractionDraftId = latestDraftRef.current.id;
+    const extractionDraftId = currentDraft.id;
     const scopeStillCurrent = () => {
-      const draft = latestDraftRef.current;
+      const draft = readDraft();
       return (
-        saveMountedRef.current &&
+        mountedRef.current &&
         saveAccountRef.current === extractionAccount &&
         permissionGenerationRef.current === permissionGeneration &&
         currentUserRoleRef.current !== "auditor" &&
-        (JSON.stringify([
-          draft.id,
-          draft.projectId,
-          draft.sourceId,
-          draft.sourceAssetId,
-        ]) === extractionScope ||
+        (sourceKey(draft) === extractionScope ||
           (explicitSource &&
             draft.id === extractionDraftId &&
             draft.projectId === projectId &&
             (draft.sourceAssetId ?? draft.sourceId) === assetId))
       );
     };
-    extractingRef.current = true;
     const permissionGeneration = permissionGenerationRef.current;
-    const copySource = latestDraftRef.current.copyExtractionSource;
+    const copySource = currentDraft.copyExtractionSource;
     patchDraft({ copyExtractionError: undefined });
-    beginCopyExtractionProgress(
+    const request = progress.begin(
       options?.task ? "正在读取提取任务…" : "正在提交转写任务…",
     );
     navigate("copy", {
       returnTo: copySource?.viral ? "viral-detail" : "workbench",
-      copyAnchor: draftCopyAnchor(latestDraftRef.current),
+      copyAnchor: draftCopyAnchor(readDraft()),
     });
     const rememberAccepted: NonNullable<
       Parameters<typeof extractScriptFromUploadLive>[3]
     > = (task) => {
-      if (!scopeStillCurrent()) return;
+      if (!request.isCurrent() || !scopeStillCurrent()) return;
       const acceptedProject = task.project_id;
       const acceptedAsset = task.source_asset_id;
-      const nextDraft = latestDraftRef.current;
+      const nextDraft = readDraft();
       patchDraft(
         {
           projectId: acceptedProject,
@@ -2335,20 +2137,15 @@ export function StudioWorkspace({
         },
         { persistNow: true },
       );
-      extractionScope = JSON.stringify([
-        nextDraft.id,
-        acceptedProject,
-        acceptedAsset,
-        acceptedAsset,
-      ]);
-      const nextAnchor = draftCopyAnchor(latestDraftRef.current);
-      setState((previous) => {
-        if (previous.page !== "copy" || previous.copyAnchor === nextAnchor)
-          return previous;
-        const next = { ...previous, copyAnchor: nextAnchor };
-        window.history.replaceState(null, "", studioHashForState(next));
-        return next;
-      });
+      extractionScope = sourceKey(readDraft());
+      const nextAnchor = draftCopyAnchor(readDraft());
+      const current = workspace.getSnapshot();
+      if (current.page !== "copy" || current.copyAnchor === nextAnchor) return;
+      const next = setState((previous) => ({
+        ...previous,
+        copyAnchor: nextAnchor,
+      }));
+      window.history.replaceState(null, "", studioHashForState(next));
     };
     if (
       options?.task?.status === "PENDING" ||
@@ -2359,94 +2156,68 @@ export function StudioWorkspace({
     // 再提交一次会撞上「一个项目至多一条在制任务」而 409。
     void (
       options?.task
-        ? awaitScriptFromAudioTask(options.task.id, options.task)
+        ? awaitScriptFromAudioTask(
+            options.task.id,
+            options.task,
+            request.update,
+          )
         : preparedTaskId
-          ? awaitScriptFromAudioTask(preparedTaskId)
+          ? awaitScriptFromAudioTask(preparedTaskId, undefined, request.update)
           : extractScriptFromUploadLive(
               projectId,
               assetId,
               Boolean(options?.restart),
               rememberAccepted,
+              request.update,
             )
     )
-      .then(
-        ({
-          text: taskText,
-          taskId,
-          chargedCredits,
-          reused,
-          projectId: taskProjectId,
-          sourceAssetId: taskAssetId,
-        }) => {
-          extractingRef.current = false;
-          endCopyExtractionProgress();
-          if (!scopeStillCurrent()) {
-            // FIX-11：任务已被服务端受理、转写费已产生，用户此时切走不能静默丢弃结果。
-            // 共享文案缓存退役后正文随本人任务直出，重试必成功——提示用户回原视频
-            // 重新提取即可（新任务按本人计一次转写费，不再依赖免费 claim 取回）。
-            // M3：登出/切换账号同样不能静默——费已花在原账号上，提示回原账号取回。
-            setWalletRevision((value) => value + 1);
-            if (saveAccountRef.current === extractionAccount) {
-              notify(
-                "文案已提取完成。已切换来源，请回到原视频或原项目查看结果。",
-              );
-            } else {
-              notify(
-                "转写任务已完成。请登录原账号后回到原视频或原项目查看结果。",
-              );
-            }
-            return;
-          }
-          const currentDraft = latestDraftRef.current;
-          if (!taskText.trim()) {
-            // 正文为空说明这次转写没有产出有效文本（如视频无语音），不能把空文案
-            // 写进草稿假装交付完成。
-            const message =
-              "未识别到有效口播，请确认视频包含清晰的人声后再试。";
-            patchDraft({ copyExtractionError: message });
-            notify(message);
-            return;
-          }
-          const text = taskText;
-          const sameSource =
-            currentDraft.projectId === (taskProjectId ?? projectId) &&
-            (currentDraft.sourceAssetId ?? currentDraft.sourceId) ===
-              (taskAssetId ?? assetId);
-          const currentScript = sameSource
-            ? currentDraft.script
-            : createDraft().script;
-          deliveredExtractionTasksRef.current.add(
-            JSON.stringify([extractionAccount, taskId]),
-          );
-          patchDraft(
-            {
-              projectId: taskProjectId ?? projectId,
-              sourceId: taskAssetId ?? assetId,
-              sourceAssetId: taskAssetId ?? assetId,
-              copyExtractionSource: copySource,
-              copyExtractionReceipt: { taskId, chargedCredits, reused },
-              copyExtractionError: undefined,
-              scriptEdited: true,
-              script: {
-                ...currentScript,
-                original: text,
-                text: hasCopyResult(currentScript) ? currentScript.text : "",
-                resultKind: hasCopyResult(currentScript)
-                  ? "manual"
-                  : "extracted",
-                confirmed: false,
-              },
-            },
-            { persistNow: true },
-          );
+      .then((result) => {
+        if (!request.finish() || !scopeStillCurrent()) {
+          // FIX-11：任务已被服务端受理、转写费已产生，用户此时切走不能静默丢弃结果。
+          // 共享文案缓存退役后正文随本人任务直出，重试必成功——提示用户回原视频
+          // 重新提取即可（新任务按本人计一次转写费，不再依赖免费 claim 取回）。
+          // M3：登出/切换账号同样不能静默——费已花在原账号上，提示回原账号取回。
           setWalletRevision((value) => value + 1);
-          notify("文案已提取，请核对原文并选择二创方式。");
-        },
-      )
+          if (saveAccountRef.current === extractionAccount) {
+            notify(
+              "文案已提取完成。已切换来源，请回到原视频或原项目查看结果。",
+            );
+          } else {
+            notify(
+              "转写任务已完成。请登录原账号后回到原视频或原项目查看结果。",
+            );
+          }
+          return;
+        }
+        if (!result.text.trim()) {
+          // 正文为空说明这次转写没有产出有效文本（如视频无语音），不能把空文案
+          // 写进草稿假装交付完成。
+          const message = "未识别到有效口播，请确认视频包含清晰的人声后再试。";
+          patchDraft({ copyExtractionError: message });
+          notify(message);
+          return;
+        }
+        deliveredExtractionTasksRef.current.add(
+          JSON.stringify([extractionAccount, result.taskId]),
+        );
+        patchDraft(
+          extractionPatch(
+            readDraft(),
+            {
+              ...result,
+              projectId: result.projectId ?? projectId,
+              sourceAssetId: result.sourceAssetId ?? assetId,
+            },
+            false,
+            copySource,
+          ),
+          { persistNow: true },
+        );
+        setWalletRevision((value) => value + 1);
+        notify("文案已提取，请核对原文并选择二创方式。");
+      })
       .catch((cause: unknown) => {
-        extractingRef.current = false;
-        endCopyExtractionProgress();
-        if (!scopeStillCurrent()) {
+        if (!request.finish() || !scopeStillCurrent()) {
           // M3/Codex r-P2：切账号后轮询用当前账号令牌，读原账号任务会鉴权失败
           // 落进本分支——费已花在原账号，同样不能静默，给出回原账号取回的指引。
           if (saveAccountRef.current !== extractionAccount) {
@@ -2466,15 +2237,27 @@ export function StudioWorkspace({
       });
   };
   const patchState = useCallback<StudioContextValue["patchState"]>(
-    (patch) =>
+    (patch) => {
+      if (!isCurrentWorkspace()) return;
       setState((previous) => ({
         ...previous,
         ...patch,
         draft: normalizeOralDraft(patch.draft ?? previous.draft),
-      })),
-    [],
+      }));
+    },
+    [isCurrentWorkspace, setState],
+  );
+  const updateData = useCallback<StudioContextValue["updateData"]>(
+    (change) => {
+      if (isCurrentWorkspace()) setData(change);
+    },
+    [isCurrentWorkspace],
   );
   const context: StudioContextValue = {
+    captureAccount,
+    readDraft,
+    extractionProgress: progress,
+    readHomepage,
     state,
     data,
     review,
@@ -2489,7 +2272,7 @@ export function StudioWorkspace({
     navigate,
     patchDraft,
     patchState,
-    updateData: setData,
+    updateData,
     notify,
     openPicker: setPicker,
     openLive,
@@ -2511,26 +2294,65 @@ export function StudioWorkspace({
       : creationPages.has(state.page)
         ? "replica"
         : state.page;
-  const activeCount = data.tasks.filter((task) =>
-    ["running", "queued"].includes(task.status),
-  ).length;
+  const consumeHandoff = () => {
+    setHandoffBatch(null);
+    setWalletRevision((value) => value + 1);
+    // 交接只更新其它实体。已读取的批次及其翻页游标由工作台保留。
+    if (!data.loading) setRevision({ preserveTasksFor: workspace });
+  };
   const closeLive = () => {
     operationRef.current += 1;
     setLivePanel(undefined);
     refresh();
   };
-  const visibleNavGroups =
-    currentUser.role === "admin"
-      ? [
-          ...navGroups,
-          {
-            label: "系统",
-            pages: [
-              { id: "settings" as const, title: "系统设置", icon: "settings" },
-            ],
-          },
-        ]
-      : navGroups;
+  const navigation = useMemo(() => {
+    const visibleNavGroups =
+      currentUser.role === "admin"
+        ? [
+            ...navGroups,
+            {
+              label: "系统",
+              pages: [
+                {
+                  id: "settings" as const,
+                  title: "系统设置",
+                  icon: "settings",
+                },
+              ],
+            },
+          ]
+        : navGroups;
+    return (
+      <nav aria-label="主要导航">
+        {visibleNavGroups.map((group, index) => (
+          <div
+            className="studio-nav-group"
+            key={group.label || `main-${index}`}
+          >
+            {group.label && (
+              <span className="studio-nav-label">{group.label}</span>
+            )}
+            {group.pages.map((item) => (
+              <button
+                type="button"
+                key={item.id}
+                aria-current={activeNav === item.id ? "page" : undefined}
+                className={activeNav === item.id ? "is-active" : ""}
+                title={sidebarCollapsed ? item.title : undefined}
+                onClick={() => navigate(item.id)}
+              >
+                <Icon name={item.icon} />
+                <span>{item.title}</span>
+                {item.id === "tasks" && activeCount > 0 && (
+                  <small>{activeCount}</small>
+                )}
+              </button>
+            ))}
+          </div>
+        ))}
+      </nav>
+    );
+  }, [currentUser.role, activeNav, activeCount, sidebarCollapsed, navigate]);
 
   const creationWorkspace =
     ["replica", "long-replica", "replacement", "video", "reference"].includes(
@@ -2550,10 +2372,29 @@ export function StudioWorkspace({
             onClick={closeMenu}
           />
         )}
-        <aside className="studio-sidebar" id="studio-sidebar">
+        <aside
+          className="studio-sidebar"
+          id="studio-sidebar"
+          onKeyDown={(event) => {
+            const first = menuCloseRef.current;
+            const last = accountButtonRef.current;
+            // 宽屏侧栏常驻，不限制键盘离开导航。
+            if (!first?.offsetWidth || !last) return;
+            if (event.key === "Escape") {
+              closeMenu();
+              return;
+            }
+            if (event.key !== "Tab") return;
+            if (event.target === (event.shiftKey ? first : last)) {
+              event.preventDefault();
+              (event.shiftKey ? last : first).focus();
+            }
+          }}
+        >
           {menuOpen && (
             <button
               type="button"
+              ref={menuCloseRef}
               className="studio-menu-close"
               aria-label="关闭导航"
               onClick={closeMenu}
@@ -2570,36 +2411,10 @@ export function StudioWorkspace({
           >
             <BrandIdentity />
           </button>
-          <nav aria-label="主要导航">
-            {visibleNavGroups.map((group, index) => (
-              <div
-                className="studio-nav-group"
-                key={group.label || `main-${index}`}
-              >
-                {group.label && (
-                  <span className="studio-nav-label">{group.label}</span>
-                )}
-                {group.pages.map((item) => (
-                  <button
-                    type="button"
-                    key={item.id}
-                    aria-current={activeNav === item.id ? "page" : undefined}
-                    className={activeNav === item.id ? "is-active" : ""}
-                    title={sidebarCollapsed ? item.title : undefined}
-                    onClick={() => navigate(item.id)}
-                  >
-                    <Icon name={item.icon} />
-                    <span>{item.title}</span>
-                    {item.id === "tasks" && activeCount > 0 && (
-                      <small>{activeCount}</small>
-                    )}
-                  </button>
-                ))}
-              </div>
-            ))}
-          </nav>
+          {navigation}
           <button
             type="button"
+            ref={accountButtonRef}
             className={`studio-account-entry ${state.page === "profile" ? "is-active" : ""}`}
             aria-label={`用户档案，${currentUser.username}`}
             onClick={() => navigate("profile")}
@@ -2631,7 +2446,7 @@ export function StudioWorkspace({
               className="studio-menu-button"
               onClick={() => setMenuOpen((value) => !value)}
             >
-              <Icon name="more" />
+              <Icon name="menu" />
             </button>
             <form
               className="studio-global-search"
@@ -2726,10 +2541,7 @@ export function StudioWorkspace({
                 customerWallet={customerWallet}
                 handoffBatch={handoffBatch}
                 onClose={closeLive}
-                onHandoffConsumed={() => {
-                  setHandoffBatch(null);
-                  refresh();
-                }}
+                onHandoffConsumed={consumeHandoff}
                 onProjectSelected={(project) => {
                   void importProject(project);
                 }}
@@ -2737,6 +2549,7 @@ export function StudioWorkspace({
               />
             ) : (
               <StudioPageContent
+                key={currentUser.id}
                 page={state.page}
                 accountSummary={accountSummary}
                 customerAccount={customerAccount}
@@ -2764,157 +2577,15 @@ export function StudioWorkspace({
         {picker && (
           <StudioPicker kind={picker} onClose={() => setPicker(undefined)} />
         )}
-        {generation && (
-          <StudioDialog
-            title={`生成确认 · ${generation}`}
-            onClose={closeGenerationDialog}
-          >
-            <Hint>
-              {review
-                ? "当前为效果审核，不会创建真实生成任务，也不会扣费。"
-                : generation === "数字人口播"
-                  ? "将创建一条数字人口播任务，提交前请核对文案与声音。"
-                  : generation === "视频生成"
-                    ? "将按提示词与参数创建视频生成任务，按秒计费，提交前请核对。"
-                    : "此独立创作接口尚未接入。现有项目复刻可通过已实现的生成流程报价与提交。"}
-            </Hint>
-            {generation === "视频生成" ? (
-              <label className="studio-generation-name">
-                <span>视频名称</span>
-                <input
-                  aria-label="视频名称"
-                  maxLength={120}
-                  value={state.draft.videoName ?? ""}
-                  onChange={(event) =>
-                    patchDraft({ videoName: event.target.value })
-                  }
-                  placeholder="请输入视频名称"
-                />
-              </label>
-            ) : null}
-            <dl className="studio-details">
-              <div>
-                <dt>作品</dt>
-                <dd>
-                  {generation === "视频生成" ? (
-                    state.draft.videoName?.trim() || "未命名视频"
-                  ) : generation === "数字人口播" ? (
-                    <input
-                      aria-label="作品名称"
-                      className="studio-generation-title"
-                      maxLength={120}
-                      onChange={(event) =>
-                        patchDraft({
-                          script: {
-                            ...state.draft.script,
-                            title: event.target.value,
-                          },
-                        })
-                      }
-                      placeholder="未命名口播"
-                      value={state.draft.script.title}
-                    />
-                  ) : (
-                    state.draft.script.title || "未命名创作"
-                  )}
-                </dd>
-              </div>
-              <div>
-                <dt>费用</dt>
-                <dd>
-                  {generation === "数字人口播" &&
-                  oralQuoteStatus === "ready" &&
-                  oralPriceFen !== null
-                    ? oralPriceCredits !== null
-                      ? `${oralPriceCredits} 积分/秒${oralBudget ? `，预计 ${oralBudget.seconds} 秒，预留 ${oralBudget.credits} 积分` : ""}（按成功时长结算，多余退回，最高不超过本次预留）`
-                      : `${(oralPriceFen / 100).toFixed(2)} 元/秒`
-                    : generation === "视频生成" && videoQuoteReady
-                      ? videoQuote.estimated_credits !== undefined
-                        ? `${videoQuote.estimated_credits} 积分（${videoQuote.unit_credits} 积分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
-                        : `${(videoQuote.estimated_price_fen / 100).toFixed(2)} 元（${videoQuote.unit_price_fen_per_second} 分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
-                      : oralQuoteStatus === "loading" ||
-                          videoQuoteStatus === "loading"
-                        ? "正在读取服务端报价…"
-                        : "待服务端报价"}
-                </dd>
-              </div>
-              <div>
-                <dt>提交状态</dt>
-                <dd>
-                  {generation === "视频生成" && videoSubmitError
-                    ? videoSubmitRejected
-                      ? "提交被拒绝 · 未创建任务 · 未扣费"
-                      : "提交未成功确认，请核对任务及流水"
-                    : "尚未提交 · 未扣费"}
-                </dd>
-              </div>
-            </dl>
-            {generation === "视频生成" && videoSubmitError ? (
-              <div className="settings-error" role="alert">
-                {videoSubmitError}
-              </div>
-            ) : null}
-            {generation === "数字人口播" && oralQuoteError ? (
-              <div className="settings-error" role="alert">
-                <p>{oralQuoteError}</p>
-                <Button onClick={retryOralQuote} variant="outline">
-                  重新获取口播报价
-                </Button>
-              </div>
-            ) : null}
-            {generation === "视频生成" && videoQuoteError ? (
-              <div className="settings-error" role="alert">
-                <p>{videoQuoteError}</p>
-                <Button onClick={retryVideoQuote} variant="outline">
-                  重新获取视频报价
-                </Button>
-              </div>
-            ) : null}
-            {review ||
-            generation === "人物置换" ||
-            generation === "视频复刻" ? (
-              <Button variant="primary" disabled>
-                确认费用并提交
-              </Button>
-            ) : generation === "视频生成" ? (
-              <Button
-                variant="primary"
-                disabled={
-                  videoSubmitting ||
-                  !videoQuoteReady ||
-                  !state.draft.videoName?.trim()
-                }
-                onClick={() => void submitVideoTask()}
-              >
-                {videoSubmitting ? "提交中…" : "确认费用并提交"}
-              </Button>
-            ) : (
-              <Button
-                disabled={
-                  oralSubmitting ||
-                  oralQuoteStatus !== "ready" ||
-                  oralPriceFen === null
-                }
-                variant="primary"
-                onClick={() => void submitOralTask()}
-              >
-                {oralSubmitting ? "提交中…" : "确认费用并提交"}
-              </Button>
-            )}
-            {!review &&
-              generation !== "数字人口播" &&
-              generation !== "视频生成" && (
-                <Button
-                  onClick={() => {
-                    closeGenerationDialog();
-                    navigate("replica");
-                  }}
-                >
-                  进入视频拆解
-                </Button>
-              )}
-          </StudioDialog>
-        )}
+        <GenerationConfirmation
+          ref={confirmation}
+          closeGenerationDialog={closeGenerationDialog}
+          onSubmit={submitGeneration}
+          oralSubmitting={oralSubmitting}
+          videoSubmitting={videoSubmitting}
+          videoSubmitError={videoSubmitError}
+          videoSubmitRejected={videoSubmitRejected}
+        />
         {showSearch && (
           <StudioDialog title="搜索工作区" onClose={() => setShowSearch(false)}>
             <WorkspaceSearch
@@ -2925,6 +2596,271 @@ export function StudioWorkspace({
         )}
       </div>
     </StudioContext.Provider>
+  );
+}
+
+type ShowConfirmation = (kind?: StudioTask["type"]) => void;
+
+// 弹窗只在确认时交出报价，打开、重试、过期和关闭都无需刷新创作页。
+function GenerationConfirmation({
+  ref,
+  closeGenerationDialog,
+  onSubmit,
+  oralSubmitting,
+  videoSubmitting,
+  videoSubmitError,
+  videoSubmitRejected,
+}: {
+  ref: React.Ref<ShowConfirmation>;
+  closeGenerationDialog: () => void;
+  onSubmit: (
+    kind: GenerationKind,
+    quote: StudioQuote,
+    reject: (message: string) => void,
+  ) => Promise<void>;
+  oralSubmitting: boolean;
+  videoSubmitting: boolean;
+  videoSubmitError: string;
+  videoSubmitRejected: boolean;
+}) {
+  const { state, videoCapabilities, review, patchDraft, navigate } =
+    useStudio();
+  const [generation, setGeneration] = useState<StudioTask["type"]>();
+  const [quote, setQuote] = useState<StudioQuote>(idleQuote);
+  const [quoteRevision, setQuoteRevision] = useState(0);
+  useImperativeHandle(
+    ref,
+    () => (kind) => {
+      setQuote(
+        kind === "数字人口播" || kind === "视频生成" ? loadingQuote : idleQuote,
+      );
+      setGeneration(kind);
+    },
+    [],
+  );
+  const { resolution, duration_seconds, quantity } = videoQuoteInput(
+    state.draft,
+    videoCapabilities,
+  );
+  const videoInput = useMemo(
+    () =>
+      generation === "视频生成"
+        ? { resolution, duration_seconds, quantity }
+        : undefined,
+    [generation, resolution, duration_seconds, quantity],
+  );
+  const oralScript =
+    generation === "数字人口播" ? state.draft.script.text : undefined;
+  const oralQuote = quote.status === "oral" ? quote.value : null;
+  const videoQuote = quote.status === "video" ? quote.value : null;
+  const videoQuoteReady =
+    videoInput && quoteMatchesInput(videoQuote, videoInput);
+  // 套餐折扣（后端「取更优」后随报价带出）：费用行标注折后口径。
+  const videoQuoteDiscountZhe = videoQuoteReady
+    ? formatDiscountZhe(videoQuote?.discount_rate)
+    : null;
+  const videoQuoteDiscountSource = videoQuoteReady
+    ? discountSourceLabel(videoQuote?.discount_source)
+    : null;
+  // 长档费率可由后台独立配置，不能用固定倍数替代当前报价。
+  const videoQuoteTierNote =
+    videoQuoteReady && videoQuote?.price_tier === "16-30s"
+      ? "长视频档独立定价，按输出秒数和生成数量计费"
+      : null;
+  const videoQuoteDiscountNote = videoQuoteDiscountZhe
+    ? `已享${videoQuoteDiscountZhe}优惠${videoQuoteDiscountSource ? `（${videoQuoteDiscountSource}）` : ""}`
+    : null;
+  useEffect(() => {
+    void quoteRevision;
+    if (!videoInput && oralScript === undefined) return;
+    if (review) {
+      setQuote(idleQuote);
+      return;
+    }
+    let active = true;
+    setQuote(loadingQuote);
+    async function load() {
+      try {
+        if (videoInput) {
+          const price = await getGenerationPriceQuote(videoInput);
+          if (active)
+            setQuote(
+              quoteMatchesInput(price, videoInput)
+                ? { status: "video", value: price }
+                : quoteError("视频报价参数与当前生成参数不一致，请重新获取。"),
+            );
+        } else if (oralScript !== undefined) {
+          const price = await getOralPrice({ script_text: oralScript });
+          if (active)
+            setQuote(
+              isCurrentQuote(price)
+                ? { status: "oral", value: price }
+                : quoteError("口播报价已失效，请重新获取并确认。"),
+            );
+        }
+      } catch (cause) {
+        if (active)
+          setQuote(
+            quoteError(
+              customerVisibleErrorMessage(
+                cause,
+                videoInput
+                  ? "视频报价读取失败，请重试。"
+                  : "口播报价读取失败，请重试。",
+              ),
+            ),
+          );
+      }
+    }
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [review, videoInput, oralScript, quoteRevision]);
+
+  useEffect(() => {
+    if (quote.status !== "oral" && quote.status !== "video") return;
+    const label = quote.status === "oral" ? "口播" : "视频";
+    return watchQuoteExpiry(quote.value, () => {
+      setQuote(quoteError(`${label}报价已过期，请重新获取并确认后再提交。`));
+    });
+  }, [quote]);
+  if (!generation) return null;
+  const ready =
+    generation === "视频生成"
+      ? videoQuoteReady && state.draft.videoName?.trim()
+      : generation === "数字人口播" && oralQuote?.unit_price_fen != null;
+  const submitting =
+    !review &&
+    (generation === "视频生成"
+      ? videoSubmitting
+      : generation === "数字人口播" && oralSubmitting);
+  return (
+    <StudioDialog
+      title={`生成确认 · ${generation}`}
+      onClose={closeGenerationDialog}
+    >
+      <Hint>
+        {review
+          ? "当前为效果审核，不会创建真实生成任务，也不会扣费。"
+          : generation === "数字人口播"
+            ? "将创建一条数字人口播任务，提交前请核对文案与声音。"
+            : generation === "视频生成"
+              ? "将按提示词与参数创建视频生成任务，按秒计费，提交前请核对。"
+              : "此独立创作接口尚未接入。现有项目复刻可通过已实现的生成流程报价与提交。"}
+      </Hint>
+      {generation === "视频生成" ? (
+        <label className="studio-generation-name">
+          <span>视频名称</span>
+          <input
+            aria-label="视频名称"
+            maxLength={120}
+            value={state.draft.videoName ?? ""}
+            onChange={(event) => patchDraft({ videoName: event.target.value })}
+            placeholder="请输入视频名称"
+          />
+        </label>
+      ) : null}
+      <dl className="studio-details">
+        <div>
+          <dt>作品</dt>
+          <dd>
+            {generation === "视频生成" ? (
+              state.draft.videoName?.trim() || "未命名视频"
+            ) : generation === "数字人口播" ? (
+              <input
+                aria-label="作品名称"
+                className="studio-generation-title"
+                maxLength={120}
+                onChange={(event) =>
+                  patchDraft({
+                    script: {
+                      ...state.draft.script,
+                      title: event.target.value,
+                    },
+                  })
+                }
+                placeholder="未命名口播"
+                value={state.draft.script.title}
+              />
+            ) : (
+              state.draft.script.title || "未命名创作"
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt>费用</dt>
+          <dd>
+            {generation === "数字人口播" && oralQuote?.unit_price_fen != null
+              ? oralQuote.unit_credits != null
+                ? `${oralQuote.unit_credits} 积分/秒${oralQuote.budget_seconds !== undefined && oralQuote.estimated_credits !== undefined ? `，预计 ${oralQuote.budget_seconds} 秒，预留 ${oralQuote.estimated_credits} 积分` : ""}（按成功时长结算，多余退回，最高不超过本次预留）`
+                : `${(oralQuote.unit_price_fen / 100).toFixed(2)} 元/秒`
+              : generation === "视频生成" && videoQuoteReady
+                ? videoQuote.estimated_credits !== undefined
+                  ? `${videoQuote.estimated_credits} 积分（${videoQuote.unit_credits} 积分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
+                  : `${(videoQuote.estimated_price_fen / 100).toFixed(2)} 元（${videoQuote.unit_price_fen_per_second} 分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
+                : quote.status === "loading"
+                  ? "正在读取服务端报价…"
+                  : "待服务端报价"}
+          </dd>
+        </div>
+        <div>
+          <dt>提交状态</dt>
+          <dd>
+            {generation === "视频生成" && videoSubmitError
+              ? videoSubmitRejected
+                ? "提交被拒绝 · 未创建任务 · 未扣费"
+                : "提交未成功确认，请核对任务及流水"
+              : "尚未提交 · 未扣费"}
+          </dd>
+        </div>
+      </dl>
+      {generation === "视频生成" && videoSubmitError ? (
+        <div className="settings-error" role="alert">
+          {videoSubmitError}
+        </div>
+      ) : null}
+      {quote.status === "error" &&
+      (generation === "数字人口播" || generation === "视频生成") ? (
+        <div className="settings-error" role="alert">
+          <p>{quote.message}</p>
+          <Button
+            onClick={() => setQuoteRevision((value) => value + 1)}
+            variant="outline"
+          >
+            {generation === "数字人口播"
+              ? "重新获取口播报价"
+              : "重新获取视频报价"}
+          </Button>
+        </div>
+      ) : null}
+      <Button
+        variant="primary"
+        disabled={review || !ready || submitting}
+        onClick={() => {
+          if (
+            !review &&
+            (generation === "视频生成" || generation === "数字人口播")
+          ) {
+            void onSubmit(generation, quote, (message) =>
+              setQuote(quoteError(message)),
+            );
+          }
+        }}
+      >
+        {submitting ? "提交中…" : "确认费用并提交"}
+      </Button>
+      {!review && generation !== "数字人口播" && generation !== "视频生成" && (
+        <Button
+          onClick={() => {
+            closeGenerationDialog();
+            navigate("replica");
+          }}
+        >
+          进入视频拆解
+        </Button>
+      )}
+    </StudioDialog>
   );
 }
 
@@ -3058,21 +2994,13 @@ function AudioMaterialPicker({
             item.asset_id &&
             item.allowed_uses.includes(purpose),
         );
-        const urls = await Promise.allSettled(
-          usable.map((item) =>
-            getAssetDownloadUrl(item.asset_id as string).then(
-              (response) => response.url,
-            ),
-          ),
+        const { assets } = await previewStudioAssets(
+          usable.map(studioAssetFromMaterial),
+          "picker",
         );
         if (operation !== operationRef.current) return;
-        const next = usable.map((item, index) => ({
-          ...studioAssetFromMaterial(item),
-          url:
-            urls[index]?.status === "fulfilled" ? urls[index].value : undefined,
-        }));
         setItems((current) =>
-          page === 1 ? next : mergeStudioAssets(current, next),
+          page === 1 ? assets : mergeStudioAssets(current, assets),
         );
         setHasMore(result.page * result.page_size < result.total);
         setStatus("ready");
@@ -3191,56 +3119,65 @@ function StudioPicker({
   kind: PickerKind;
   onClose: () => void;
 }) {
-  const {
-    state,
-    data,
-    patchDraft,
-    updateData,
-    navigate,
-    notify,
-    user,
-    videoCapabilities,
-  } = useStudio();
+  const { state, data, patchDraft, updateData, navigate, notify, user } =
+    useStudio();
   const readOnly = user.role === "auditor";
+  const referenceValidation = useDraftReferences();
   const [referenceMediaFilter, setReferenceMediaFilter] = useState<
     "all" | "image" | "video" | "audio"
   >("all");
   const [referenceFileQuery, setReferenceFileQuery] = useState("");
   const normalizedReferenceQuery = referenceFileQuery.trim().toLowerCase();
-  const matchesReferenceFilter = useCallback(
-    (asset: StudioAsset) =>
-      kind !== "reference" ||
-      ((referenceMediaFilter === "all" ||
-        asset.kind === referenceMediaFilter) &&
-        (!normalizedReferenceQuery ||
-          asset.name.toLowerCase().includes(normalizedReferenceQuery))),
-    [kind, normalizedReferenceQuery, referenceMediaFilter],
-  );
   const person = data.people.find((item) => item.id === state.draft.ipId);
   const usesCloudImages =
     kind === "reference" || kind === "first-frame" || kind === "tail-frame";
-  const cloudImageCandidates = useMemo(
-    () =>
-      usesCloudImages
-        ? data.materials.filter(
-            (material) =>
-              (kind === "reference" || material.kind === "image") &&
-              (kind !== "reference" || isReferenceAsset(material)) &&
-              matchesReferenceFilter(material) &&
-              !data.assets.some((asset) => asset.id === material.id) &&
-              (kind !== "reference" ||
-                !state.draft.referenceIds.includes(material.id)),
-          )
-        : [],
-    [
-      data.assets,
-      data.materials,
-      kind,
-      state.draft.referenceIds,
-      usesCloudImages,
-      matchesReferenceFilter,
-    ],
-  );
+  const { cloudImageCandidates, loadedAssets } = useMemo(() => {
+    if (!usesCloudImages)
+      return { cloudImageCandidates: [], loadedAssets: data.assets };
+    const loaded = new Set(data.assets.map((asset) => asset.id));
+    if (kind !== "reference")
+      return {
+        cloudImageCandidates: data.materials.filter(
+          (asset) => asset.kind === "image" && !loaded.has(asset.id),
+        ),
+        loadedAssets: data.assets,
+      };
+    const catalog = referenceAssetsById(data.assets, data.materials);
+    const selected = new Set(state.draft.referenceIds);
+    const cloudImageCandidates: StudioAsset[] = [];
+    for (const asset of catalog.values()) {
+      if (
+        !isReferenceAsset(asset) ||
+        selected.has(asset.id) ||
+        (referenceMediaFilter !== "all" &&
+          asset.kind !== referenceMediaFilter) ||
+        (normalizedReferenceQuery &&
+          !asset.name.toLowerCase().includes(normalizedReferenceQuery))
+      ) {
+        catalog.delete(asset.id);
+      } else if (!loaded.has(asset.id)) cloudImageCandidates.push(asset);
+    }
+    // 已加载项保留原顺序，仅同一物理资产可复用已签地址。
+    const loadedAssets = data.assets.flatMap((asset) => {
+      const latest = catalog.get(asset.id);
+      if (!latest) return [];
+      return !latest.url &&
+        asset.url &&
+        asset.assetId &&
+        latest.assetId === asset.assetId
+        ? [{ ...latest, url: asset.url }]
+        : [latest];
+    });
+    return { cloudImageCandidates, loadedAssets };
+  }, [
+    data.assets,
+    data.materials,
+    kind,
+    state.draft.referenceIds,
+    usesCloudImages,
+    referenceMediaFilter,
+    normalizedReferenceQuery,
+  ]);
   const cloudImagePageSize = 6;
   const [cloudImagePage, setCloudImagePage] = useState(1);
   const [cloudImageUrls, setCloudImageUrls] = useState<Record<string, string>>(
@@ -3262,26 +3199,17 @@ function StudioPicker({
   useEffect(() => {
     if (!usesCloudImages) return;
     const operation = ++cloudImageOperationRef.current;
-    const visible = visibleCloudImages;
-    void Promise.allSettled(
-      visible.map((asset) =>
-        asset.url
-          ? Promise.resolve(asset.url)
-          : asset.assetId
-            ? getAssetDownloadUrl(asset.assetId).then((result) => result.url)
-            : Promise.resolve(undefined),
-      ),
-    ).then((results) => {
+    const visible = visibleCloudImages.filter(
+      (asset) => !asset.url && asset.assetId,
+    );
+    void previewStudioAssets(visible, "picker").then(({ assets }) => {
       if (operation !== cloudImageOperationRef.current) return;
       const resolved = Object.fromEntries(
-        visible.flatMap((asset, index) => {
-          const result = results[index];
-          return result?.status === "fulfilled" && result.value
-            ? [[asset.id, result.value]]
-            : [];
-        }),
+        assets.flatMap((asset) =>
+          asset.assetId && asset.url ? [[asset.assetId, asset.url]] : [],
+        ),
       );
-      // REFERENCE-MATERIAL-PREVIEW：按 id 合并而不是整表替换——翻页后上一页已
+      // REFERENCE-MATERIAL-PREVIEW：按资产 ID 合并而不是整表替换——翻页后上一页已
       // 签发的地址必须保留，否则已选中的素材缩略图会随翻页变空。
       if (!Object.keys(resolved).length) return;
       setCloudImageUrls((previous) => ({ ...previous, ...resolved }));
@@ -3326,32 +3254,23 @@ function StudioPicker({
   // 视频生成的帧/参考选择额外提供素材库图片（C9 通道，用户归属）。
   const materials = visibleCloudImages.map((material) => ({
     ...material,
-    url: material.url ?? cloudImageUrls[material.id],
+    url:
+      material.url ??
+      (material.assetId ? cloudImageUrls[material.assetId] : undefined),
   }));
-  const referenceValidation = validateReferences(
-    state.draft.referenceIds,
-    [...data.assets, ...data.materials],
-    {
-      maxReferenceImages:
-        videoCapabilities?.max_reference_images ?? DEFAULT_MAX_REFERENCE_IMAGES,
-      maxReferenceVideos:
-        videoCapabilities?.max_reference_videos ?? DEFAULT_MAX_REFERENCE_VIDEOS,
-      maxReferenceAudios:
-        videoCapabilities?.max_reference_audios ?? DEFAULT_MAX_REFERENCE_AUDIOS,
-    },
-  );
-  const assets = [...materials, ...data.assets].filter((asset) =>
+  const candidates = [...materials, ...loadedAssets];
+  const assets =
     kind === "reference"
-      ? isReferenceAsset(asset) &&
-        matchesReferenceFilter(asset) &&
-        !state.draft.referenceIds.includes(asset.id)
-      : asset.kind === "image" &&
-        !asset.composite &&
-        (kind !== "avatar-photo" || asset.source === "人物库场景造型") &&
-        ((kind !== "image" && kind !== "avatar-photo") ||
-          !person ||
-          asset.personId === person.id),
-  );
+      ? candidates
+      : candidates.filter(
+          (asset) =>
+            asset.kind === "image" &&
+            !asset.composite &&
+            (kind !== "avatar-photo" || asset.source === "人物库场景造型") &&
+            ((kind !== "image" && kind !== "avatar-photo") ||
+              !person ||
+              asset.personId === person.id),
+        );
   return (
     <StudioDialog title={title[kind]} onClose={onClose}>
       <p>只带入本次需要的素材，取消不会修改当前创作。</p>
@@ -3457,11 +3376,8 @@ function StudioPicker({
                     type="button"
                     key={asset.id}
                     onClick={() => {
-                      // REFERENCE-MATERIAL-PREVIEW：云素材选中即写回 data.assets，
-                      // 不再要求「签名地址已就绪」——按页签发的地址是异步的，等它
-                      // 就绪才回写会让用户在签发完成前选中的素材永远没有预览。
-                      // 缺地址由参考页的批量解析补齐（mergeStudioAssets 保留已有 url）。
-                      if (usesCloudImages) {
+                      // 帧素材保留已签发地址，参考素材则在校验通过后写入最新资产。
+                      if (usesCloudImages && kind !== "reference") {
                         updateData((current) => ({
                           ...current,
                           assets: mergeStudioAssets(current.assets, [asset]),
@@ -3477,41 +3393,12 @@ function StudioPicker({
                           "已选择单张照片作为制作原料。照片尚不是口播分身，需完成制作后才能使用。",
                         );
                       } else if (kind === "reference") {
-                        if (referenceValidation.issues.length > 0) {
-                          notify("请先整理旧草稿中的无效参考素材。");
-                          return;
-                        }
-                        if (
-                          asset.kind !== "image" &&
-                          asset.durationSeconds !== undefined &&
-                          (asset.durationSeconds >
-                            MAX_REFERENCE_MEDIA_SECONDS ||
-                            asset.durationSeconds < MIN_REFERENCE_MEDIA_SECONDS)
-                        ) {
-                          notify(
-                            asset.kind === "video"
-                              ? `参考视频须为 ${MIN_REFERENCE_MEDIA_SECONDS}–${MAX_REFERENCE_MEDIA_SECONDS} 秒，请裁剪后再选取。`
-                              : `参考音频须为 ${MIN_REFERENCE_MEDIA_SECONDS}–${MAX_REFERENCE_MEDIA_SECONDS} 秒，请裁剪后再选取。`,
-                          );
-                          return;
-                        }
-                        const atKindLimit =
-                          asset.kind === "image"
-                            ? referenceValidation.imageCount >=
-                              referenceValidation.imageLimit
-                            : asset.kind === "video"
-                              ? referenceValidation.videoCount >=
-                                referenceValidation.videoLimit
-                              : referenceValidation.audioCount >=
-                                referenceValidation.audioLimit;
-                        if (atKindLimit) {
-                          notify(
-                            asset.kind === "image"
-                              ? `当前最多选择 ${referenceValidation.imageLimit} 张参考图。`
-                              : asset.kind === "video"
-                                ? `当前最多选择 ${referenceValidation.videoLimit} 个参考视频。`
-                                : `当前最多选择 ${referenceValidation.audioLimit} 个参考音频。`,
-                          );
+                        const issue = referenceSelectionIssue(
+                          referenceValidation,
+                          asset,
+                        );
+                        if (issue) {
+                          notify(issue);
                           return;
                         }
                         const nextReferences = validateReferences(
@@ -3522,6 +3409,10 @@ function StudioPicker({
                           notify(nextReferences.issues[0]);
                           return;
                         }
+                        updateData((current) => ({
+                          ...current,
+                          assets: replaceAssets(current.assets, [asset]),
+                        }));
                         select({
                           referenceIds: [
                             ...referenceValidation.referenceIds,

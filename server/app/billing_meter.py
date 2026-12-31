@@ -23,7 +23,16 @@ from app.usage_billing import (
     finish_operation,
 )
 
-_source: ContextVar[str | None] = ContextVar("billing_source", default=None)
+
+@dataclass(frozen=True)
+class _BillingSource:
+    source_id: str
+    user_id: str | None
+    kind: str | None
+    operation_id: str | None
+
+
+_source: ContextVar[_BillingSource | None] = ContextVar("billing_source", default=None)
 _collection: ContextVar[str | None] = ContextVar("billing_collection", default=None)
 _video: ContextVar[tuple[str, str] | None] = ContextVar("billing_video", default=None)
 _api_type: ContextVar[str | None] = ContextVar("billing_api_type", default=None)
@@ -78,8 +87,14 @@ def set_api_type(api_type: str) -> Iterator[None]:
 
 
 @contextmanager
-def billing_context(source_id: str) -> Iterator[None]:
-    token = _source.set(source_id)
+def billing_context(
+    source_id: str,
+    *,
+    user_id: str | None = None,
+    source_kind: str | None = None,
+    operation_id: str | None = None,
+) -> Iterator[None]:
+    token = _source.set(_BillingSource(source_id, user_id, source_kind, operation_id))
     try:
         yield
     finally:
@@ -101,7 +116,10 @@ def meter_call(service: str, *, units: float | int = 1) -> Iterator[MeteredCall]
         with pg_transaction() as raw:
             attempt = begin_source_attempt(
                 BusinessConnection.postgres(raw),
-                source,
+                source.source_id,
+                user_id=source.user_id,
+                source_kind=source.kind,
+                operation_id=source.operation_id,
                 service=service,
                 api_metadata=api_metadata if api_metadata else None,
             )

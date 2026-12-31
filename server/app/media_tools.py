@@ -130,6 +130,37 @@ def _has_exact_duration(video: _GeneratedVideoGeometry, seconds: int) -> bool:
     )
 
 
+# 「兼容件」（素材库与口播分身的可播放、可提交副本）的画幅上限。取口播接口既有的
+# 1920×1080 画幅约定：长边 ≤1920、短边 ≤1080，竖屏横屏同等对待。兼容件不需要
+# 4K——2026-12-18 生产实测，4K 素材按原分辨率转码时单个 ffmpeg 约 2GB，把 7.4GB
+# 的宿主拖进 OOM 与交换分区抖动；同一片段收到这一档并改用 veryfast 后约 284MB。
+COMPATIBLE_VIDEO_MAX_LONG_EDGE = 1920
+COMPATIBLE_VIDEO_MAX_SHORT_EDGE = 1080
+
+
+def compatible_video_size(width: int, height: int) -> tuple[int, int]:
+    """把显示画幅等比收在「长边 ≤1920、短边 ≤1080」以内，不放大。
+
+    入参必须是**显示方向**的宽高：手机竖拍视频常以横向编码加旋转元数据存储，
+    先按编码尺寸收窄会把画面塞进横屏画布。所以由 ``normalize_generated_video``
+    在交换宽高之后调用，调用方不要自行预算。
+    """
+    if width <= 0 or height <= 0:
+        raise MediaValidationFailed("源视频尺寸无效")
+    scale = min(
+        1.0,
+        COMPATIBLE_VIDEO_MAX_LONG_EDGE / max(width, height),
+        COMPATIBLE_VIDEO_MAX_SHORT_EDGE / min(width, height),
+    )
+    if scale == 1.0:
+        return width, height
+    # yuv420p 要求宽高为偶数。
+    return (
+        max(2, int(width * scale) // 2 * 2),
+        max(2, int(height * scale) // 2 * 2),
+    )
+
+
 def normalize_generated_video(
     content: bytes,
     *,
@@ -140,6 +171,8 @@ def normalize_generated_video(
     allow_mov: bool = False,
     target_duration_seconds: int | None = None,
     timeout_seconds: float = FFMPEG_TIMEOUT_SECONDS,
+    preset: str = "medium",
+    cap_within_hd: bool = False,
 ) -> NormalizedGeneratedVideo:
     """Fit existing MP4 display pixels into a square-pixel canvas without cropping.
 
@@ -148,6 +181,10 @@ def normalize_generated_video(
     probing and full decoding. Media bytes, tool diagnostics and temporary paths
     are never logged.
     The caller owns target resolution selection, archiving and billing.
+
+    ``preset`` 与 ``cap_within_hd`` 服务兼容件（播放/口播输入用的副本）：
+    ``cap_within_hd`` 在处理完旋转之后把显示画幅收在 1080p 档以内；成片归档
+    需要原始画幅，不要开。
     """
     if any(
         isinstance(value, bool) or not isinstance(value, int) or not 2 <= value <= 4096 or value % 2
@@ -159,6 +196,7 @@ def normalize_generated_video(
         or (max_duration_seconds is not None and max_duration_seconds <= 0)
         or not math.isfinite(timeout_seconds)
         or timeout_seconds <= 0
+        or preset not in {"medium", "veryfast"}
     ):
         raise MediaValidationFailed("视频规范化资源限制无效")
     if target_duration_seconds is not None and (
@@ -209,6 +247,11 @@ def normalize_generated_video(
                 source.height,
             ):
                 display_target_width, display_target_height = target_height, target_width
+            if cap_within_hd:
+                # 必须在旋转交换之后再收窄：按显示方向收，竖拍才不会被压成横屏加黑边。
+                display_target_width, display_target_height = compatible_video_size(
+                    display_target_width, display_target_height
+                )
             transformed = (
                 (allow_mov and (not is_mp4 or content[8:12] == b"qt  "))
                 or source.width != display_target_width
@@ -292,7 +335,7 @@ def normalize_generated_video(
                         "-threads",
                         "2",
                         "-preset",
-                        "medium",
+                        preset,
                         "-crf",
                         "18",
                         "-pix_fmt",

@@ -179,6 +179,29 @@ describe("CharacterVersionDialog", () => {
     ).toBeInTheDocument();
   });
 
+  it("创建版本时冻结所选生成模型", async () => {
+    renderDialog();
+    vi.mocked(api.createCharacterVersion).mockResolvedValue(
+      makeVersion({ status: "DRAFT" }),
+    );
+    vi.mocked(api.generateCharacterAssets).mockResolvedValue([]);
+
+    fireEvent.change(await screen.findByLabelText("角色版本生成模式"), {
+      target: { value: "nano-banana-pro-2k" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "创建版本并生成五视图" }),
+    );
+
+    await waitFor(() =>
+      expect(api.createCharacterVersion).toHaveBeenCalledWith("persona-1", {
+        provider: "apilio",
+        model: "nano-banana-pro-2k",
+        generation_params_json: {},
+      }),
+    );
+  });
+
   it("有活跃任务时轮询，任务完成后自动展示候选图", async () => {
     vi.useFakeTimers();
     try {

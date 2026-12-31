@@ -71,6 +71,9 @@ VARIABLE_PATH_CODES = (
     "SOURCE_FRAME_STORAGE_UNAVAILABLE",
     "SOURCE_FRAME_TASK_FAILED",
     "RECONCILE_OPERATION_FAILED",
+    # 视频任务回执不明时的码：mark_task_submission_uncertain 的参数默认值，带类型
+    # 标注，上面的 ``error_code =`` 正则扫不到（2026-12-20 补登记）。
+    "SUBMISSION_UNCERTAIN",
     "ORAL_TASK_FAILED",
     "ORAL_SUBMISSION_UNCERTAIN",
     "ORAL_ARCHIVE_FAILED",
@@ -162,6 +165,64 @@ def test_oral_status_mapped_failure_codes_have_advice() -> None:
 def test_every_variable_path_code_has_advice() -> None:
     missing = sorted(code for code in VARIABLE_PATH_CODES if code not in FAILURE_RUNBOOK)
     assert not missing, f"变量路径 error_code 缺少修复建议登记: {missing}"
+
+
+# 全自动复刻编排（replica_pipeline_tasks.stage_detail.failureCode）：编排阶段用
+# _failed("CODE", ...) 写失败码，不是 ``error_code =`` 字面量，上面的扫描器抓不到。
+# 单列模块清单扫 _failed 字面量与 failure_code 关键字；经 exc.code / detail.code
+# 透传的码列在 VARIABLE_PATH_CODES。
+PIPELINE_SCANNED_FILES = ("replica_pipeline_stages.py", "replica_pipeline_generation.py")
+PIPELINE_FAILED_PATTERN = re.compile(r'_failed\(\s*\n?\s*"([A-Z][A-Z0-9_]+)"')
+PIPELINE_FAILURE_CODE_PATTERN = re.compile(r'failure_code="([A-Z][A-Z0-9_]+)"')
+PIPELINE_VARIABLE_PATH_CODES = (
+    "REPLICA_PIPELINE_FAILED",
+    "COMPILE_FAILED",
+    "ANALYSIS_PRECHECK_FAILED",
+    "REPLICA_PIPELINE_CHARACTER_STALE",
+    "REPLICA_PIPELINE_CHARACTER_BINDING",
+    "REPLICA_AUTHORIZED_GENERATION_FAILED",
+    "REPLICA_AUTHORIZATION_MISMATCH",
+    "REPLICA_AUTHORIZATION_INVALID",
+    "SHOT_CARD_TIMELINE_INVALID",
+    "SCRIPT_SAVE_FAILED",
+    "ANALYSIS_CONTEXT_CONFLICT",
+    "ANALYSIS_FAILED",
+    "SOURCE_FRAME_FAILED",
+    "FIRST_FRAME_FAILED",
+    "STAGE_FAILED",
+    "REPLICA_VOICE_CONFLICT",
+    "TIMELINE_CONFIRMATION_REQUIRED",
+    "SCRIPT_TAG_INVALID",
+    "FIRST_FRAME_SHOT_CARD_MISMATCH",
+    "FIRST_FRAME_CONFIRMATION_REQUIRED",
+    "FIRST_FRAME_CANDIDATES_STALE",
+    "FIRST_FRAME_INPUT_INVALID",
+    "FIRST_FRAME_PROJECT_APPEARANCE_STALE",
+    "INSUFFICIENT_CREDITS",
+    "DURATION_OPTION_INVALID",
+    "SCRIPT_STALE",
+    "SHOT_CARD_STALE",
+    "SCRIPT_SHOT_CARD_MISMATCH",
+    "ASSET_PROJECT_MISMATCH",
+    "PROMPT_TEXT_TOO_LONG",
+    "DIALOGUE_MISMATCH",
+)
+
+
+def test_pipeline_failure_codes_have_advice() -> None:
+    scanned: set[str] = set()
+    for name in PIPELINE_SCANNED_FILES:
+        text = (APP_DIR / name).read_text(encoding="utf-8")
+        scanned.update(PIPELINE_FAILED_PATTERN.findall(text))
+        scanned.update(PIPELINE_FAILURE_CODE_PATTERN.findall(text))
+    # 防哑弹：两种写法都必须真的扫到码。
+    assert {"FIRST_FRAME_OPENING_UNVERIFIED", "GENERATION_BATCH_MISSING"} <= scanned
+    missing = sorted(code for code in scanned if code not in FAILURE_RUNBOOK)
+    assert not missing, f"编排失败码缺少修复建议登记: {missing}"
+    missing_variable = sorted(
+        code for code in PIPELINE_VARIABLE_PATH_CODES if code not in FAILURE_RUNBOOK
+    )
+    assert not missing_variable, f"编排变量路径失败码缺少修复建议登记: {missing_variable}"
 
 
 def test_every_entry_is_actionable_chinese() -> None:

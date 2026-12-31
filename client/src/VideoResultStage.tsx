@@ -8,6 +8,10 @@ import {
   type GenerationTaskSummary,
   type VideoDownloadResult,
 } from "./api";
+import { hasGenerationResultSource } from "./studio/taskResults";
+
+export { hasGenerationResultSource };
+
 import { formatTaskStatus } from "./taskStatusLabels";
 import { VideoPreview } from "./VideoPreview";
 
@@ -42,49 +46,6 @@ const REGENERATION_REASONS = [
   "口型与文案不同步",
   "其他原因",
 ] as const;
-
-const REPLICA_REVIEW_REASONS: Record<string, string> = {
-  REPLICA_ACTION_MISMATCH: "动作与分镜不一致",
-  REPLICA_CAMERA_MISMATCH: "运镜与分镜不一致",
-  REPLICA_TIMING_MISMATCH: "时间与分镜不一致",
-  REPLICA_SPEECH_MISMATCH: "台词与确认文案不一致",
-  REPLICA_REVIEW_UNAVAILABLE: "自动核对暂不可用，请人工检查",
-  REPLICA_REVIEW_INCOMPLETE: "自动核对未完成，请人工检查",
-};
-
-function ReplicaReviewNotice({ task }: { task: GenerationTask }) {
-  if (task.quality_status === "REPLICA_REVIEW_PASSED") {
-    return <p className="video-stage-provider-note">复刻核对通过</p>;
-  }
-  if (task.quality_status !== "REPLICA_REVIEW_REQUIRED") return null;
-  const messages = [
-    ...new Set(
-      (task.quality_issue_codes ?? []).map((issue) => {
-        const [code, shotId] = issue.split(":");
-        const reason = REPLICA_REVIEW_REASONS[code];
-        return reason
-          ? `${shotId ? `${shotId}：` : ""}${reason}`
-          : "部分内容需要人工复核";
-      }),
-    ),
-  ];
-  return (
-    <section
-      className="video-stage-review-note"
-      role="status"
-      aria-label="成片复核结果"
-    >
-      <strong>成片需复核</strong>
-      <ul>
-        {(messages.length ? messages : ["请对照分镜检查成片。"]).map(
-          (message) => (
-            <li key={message}>{message}</li>
-          ),
-        )}
-      </ul>
-    </section>
-  );
-}
 
 type VideoResultStageProps = {
   activeResultAction: string;
@@ -331,8 +292,6 @@ export function VideoResultStage({
         }
       />
 
-      {hasPreviewSource ? <ReplicaReviewNotice task={activeTask} /> : null}
-
       <div className="video-stage-result-grid">
         <div className="video-stage-player">
           {activeTask.provider === "fake_h3" ? (
@@ -403,6 +362,11 @@ export function VideoResultStage({
           className="video-stage-regenerate"
         >
           <strong>付费再次生成</strong>
+          {activeTask.prompt_snapshot?.final_composition === true && (
+            <p>
+              再次生成仍用原提示词。要使用最新普通话规则，请先重新合成最终稿。
+            </p>
+          )}
           <p>
             只复用该任务的冻结 Prompt，新建一次付费生成；金额快照：
             {formatCost(activeTask.estimated_cost)}
@@ -944,24 +908,19 @@ type TaskOutcome =
   | "needs_attention"
   | "superseded";
 
-export function hasGenerationResultSource(
-  task: Pick<
-    GenerationTask,
-    "direct_result_available" | "result_asset_id" | "archive_status"
-  >,
-): boolean {
-  return Boolean(
-    task.direct_result_available ||
-      (task.result_asset_id && task.archive_status === "ARCHIVED"),
-  );
-}
-
 // Legacy quality flags are audit facts, not failed deliveries. Only normalize
 // a complete task snapshot; a truncated history page must keep server status.
 export function generationBatchDisplayStatus(batch: {
   status: string;
   quantity: number;
-  tasks: GenerationTaskSummary[];
+  tasks: readonly Pick<
+    GenerationTaskSummary,
+    | "status"
+    | "superseded_by_task_id"
+    | "archive_status"
+    | "result_asset_id"
+    | "direct_result_available"
+  >[];
 }): string {
   const tasks = batch.tasks.filter((task) => !task.superseded_by_task_id);
   if (tasks.length !== batch.quantity || tasks.length === 0)

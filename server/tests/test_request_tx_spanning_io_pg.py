@@ -34,6 +34,8 @@ from test_viral_detail_billing_pg import (  # noqa: F401
 _TX_MODULES = (
     "app.auth",
     "app.customer_fence",
+    "app.material_routes",
+    "app.media_routes",
     "app.payment_routes",
     "app.viral_routes",
     "app.viral_search_refresh_routes",
@@ -151,7 +153,7 @@ class _SpyStorage:
 
     def iter_object(self, key: str, *, start: int = 0, end: int | None = None):
         self._holder.record(f"iter_object({key})")
-        yield b"abcd"
+        yield b"abcd"[start : end + 1 if end is not None else None]
 
 
 # ---------------------------------------------------------------------------
@@ -187,18 +189,44 @@ def test_viral_media_download_head_and_stream_outside_tx(
         session_epoch=_VIRAL_SIGNATURE_EPOCH,
         secret=settings_encryption_key(),
     )
-    monkeypatch.setattr(
-        "app.viral_routes.get_media_storage",
-        lambda conn: _SpyStorage(tx_depth, stored_uri=f"local://{key}", stored_key=key),
-    )
-
-    response = detail_client.get(
+    storage = _SpyStorage(tx_depth, stored_uri=f"local://{key}", stored_key=key)
+    monkeypatch.setattr("app.viral_routes.get_media_storage", lambda conn: storage)
+    url = (
         f"/api/viral/videos/media/file?key={quote(key)}&expires={expires}"
         f"&user_id={quote(uid)}&sig={signature}"
     )
+    response = detail_client.get(url)
     assert response.status_code == 200, response.text
     assert response.content == b"abcd"
-    assert tx_depth.samples, "探针未触发：存储 I/O 未被采样"
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["content-length"] == "4"
+    assert response.headers["cache-control"] == "private, max-age=3600"
+    assert "content-disposition" not in response.headers
+    assert "content-range" not in response.headers
+    assert tx_depth.samples == [(f"head_object({key})", 0), (f"iter_object({key})", 0)]
+    for value, expected, span in (
+        ("bytes=1-2", b"bc", "1-2"),
+        ("bytes=2-", b"cd", "2-3"),
+        ("bytes=-2", b"cd", "2-3"),
+        ("bytes=0-100", b"abcd", "0-3"),
+        ("bytes=+1-2", b"bc", "1-2"),
+    ):
+        response = detail_client.get(url, headers={"Range": value})
+        assert response.status_code == 206, response.text
+        assert response.content == expected
+        assert response.headers["content-range"] == f"bytes {span}/4"
+        assert response.headers["content-length"] == str(len(expected))
+    tx_depth.samples.clear()
+    for value in ("bytes=4-", "bytes=-0", "bytes=0-1,2-3", "garbage"):
+        response = detail_client.get(url, headers={"Range": value})
+        assert response.status_code == 416, response.text
+        assert response.json()["detail"]["code"] == "VIRAL_MEDIA_RANGE_INVALID"
+        assert response.headers["content-range"] == "bytes */4"
+    storage._stored.size = 0
+    response = detail_client.get(url)
+    assert response.status_code == 416, response.text
+    assert response.headers["content-range"] == "bytes */0"
+    assert tx_depth.samples == [(f"head_object({key})", 0)] * 5
     assert all(depth == 0 for _, depth in tx_depth.samples), tx_depth.samples
 
 
@@ -518,9 +546,34 @@ class _UploadSpyStorage:
 
     def __init__(self, holder: _TxDepth) -> None:
         self._holder = holder
+        self.writes: list[tuple[str, bytes, str | None]] = []
 
     def put_object(self, key, content, *, content_type=None):  # noqa: ANN001
         self._holder.record(f"put_object({key})")
+        self.writes.append((key, content, content_type))
+
+
+def _check_local_upload(client, url: str, headers: dict[str, str], *, material: bool) -> None:
+    for body, mime, status, code in (
+        (b"abc", "video/mp4", 409, "UPLOAD_SIZE_MISMATCH"),
+        (b"abc", "video/webm", 415, "CONTENT_TYPE_MISMATCH"),
+        (
+            b"abcde",
+            "video/mp4",
+            413 if material else 409,
+            "PAYLOAD_TOO_LARGE" if material else "UPLOAD_SIZE_MISMATCH",
+        ),
+        (
+            iter([b"abc", b"def"]),
+            "video/webm",
+            415 if material else 413,
+            "CONTENT_TYPE_MISMATCH" if material else "PAYLOAD_TOO_LARGE",
+        ),
+        (iter([b"abc", b"def"]), "video/mp4", 413, "PAYLOAD_TOO_LARGE"),
+    ):
+        response = client.put(url, content=body, headers={**headers, "content-type": mime})
+        assert response.status_code == status, response.text
+        assert response.json()["detail"]["code"] == code
 
 
 def test_sync_recharge_order_gateway_query_outside_tx(
@@ -593,7 +646,7 @@ def test_local_object_upload_stream_outside_tx(
     import json as _json
     from uuid import uuid4
 
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
 
     headers, uid = account(batch2_client, "tx_upload_user")
     project_id = f"tx-proj-{uuid4().hex[:8]}"
@@ -616,14 +669,19 @@ def test_local_object_upload_stream_outside_tx(
         )
         raw.commit()
 
-    batch2_client.app.dependency_overrides[get_media_storage] = lambda: _UploadSpyStorage(tx_depth)
-
+    storage = _UploadSpyStorage(tx_depth)
+    batch2_client.app.dependency_overrides[get_request_media_storage] = lambda: storage
+    url = f"/api/assets/local-objects/{object_key}"
     response = batch2_client.put(
-        f"/api/assets/local-objects/{object_key}",
+        url,
         content=b"abcd",
         headers={**headers, "content-type": "video/mp4"},
     )
     assert response.status_code == 204, response.text
+    assert storage.writes == [(object_key, b"abcd", "video/mp4")]
+    monkeypatch.setattr("app.media_routes.MAX_UPLOAD_BYTES", 5)
+    _check_local_upload(batch2_client, url, headers, material=False)
+    assert len(storage.writes) == 1
     assert all(depth == 0 for _, depth in tx_depth.samples), tx_depth.samples
     assert any(name.startswith("put_object(") for name, _ in tx_depth.samples), tx_depth.samples
 
@@ -637,7 +695,7 @@ def test_local_material_upload_stream_outside_tx(
     """素材本地上传：落盘时刻事务深度必须为 0（认证+意图校验走前置短事务）."""
     import json as _json
 
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
 
     headers, uid = account(batch2_client, "tx_material_user")
     with psycopg.connect(route_state) as raw:
@@ -650,14 +708,30 @@ def test_local_material_upload_stream_outside_tx(
         )
         raw.commit()
 
-    batch2_client.app.dependency_overrides[get_media_storage] = lambda: _UploadSpyStorage(tx_depth)
-
+    storage = _UploadSpyStorage(tx_depth)
+    batch2_client.app.dependency_overrides[get_request_media_storage] = lambda: storage
+    url = "/api/studio/materials/uploads/tx-asset-mat/content"
     response = batch2_client.put(
-        "/api/studio/materials/uploads/tx-asset-mat/content",
+        url,
         content=b"abcd",
         headers={**headers, "content-type": "video/mp4"},
     )
     assert response.status_code == 204, response.text
+    assert storage.writes == [("materials/x.mp4", b"abcd", "video/mp4")]
+    _check_local_upload(batch2_client, url, headers, material=True)
+    assert len(storage.writes) == 1
+
+    from app.storage import StorageBackendUnavailable
+
+    def unavailable(*args, **kwargs):
+        raise StorageBackendUnavailable("test")
+
+    monkeypatch.setattr(storage, "put_object", unavailable)
+    response = batch2_client.put(
+        url, content=b"abcd", headers={**headers, "content-type": "video/mp4"}
+    )
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"]["code"] == "STORAGE_PROVIDER_UNAVAILABLE"
     assert all(depth == 0 for _, depth in tx_depth.samples), tx_depth.samples
     assert any(name.startswith("put_object(") for name, _ in tx_depth.samples), tx_depth.samples
 
@@ -755,3 +829,62 @@ def test_refresh_cover_archive_timeout_degrades_gracefully(
         json={"platform": "douyin", "videoId": "v-tx-cvto"},
     )
     assert response.status_code == 200, response.text
+
+
+def test_request_storage_dependency_returns_connection_before_handler(
+    route_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """存储依赖只借一条连接读配置，读完立即归还.
+
+    直接把 ``get_media_storage`` 做成请求级依赖时，它借的读事务活到响应发完；
+    素材上传、口播兼容转码以分钟计，闲置超 60 秒被护栏击杀，依赖清理阶段提交失败，
+    已经成功的请求以 500 收场（2026-12-04、2026-12-18 两次事故的残余路径）。
+    上面两条上传用例用覆盖替掉了存储依赖，测不到这层接线，所以在这里直接盯住它。
+    """
+    from app import media_routes
+    from app.db_pg import DATABASE_URL_ENV
+
+    monkeypatch.setenv(DATABASE_URL_ENV, route_state)
+    backend_pids: list[int] = []
+
+    def fake_storage(conn):  # noqa: ANN001
+        backend_pids.append(
+            int(conn.execute("SELECT pg_backend_pid()").fetchone()["pg_backend_pid"])
+        )
+        return _CoverStubStorage()
+
+    monkeypatch.setattr(media_routes, "get_media_storage", fake_storage)
+
+    storage = media_routes.get_request_media_storage()
+
+    assert isinstance(storage, _CoverStubStorage)
+    assert len(backend_pids) == 1
+    with psycopg.connect(route_state) as probe:
+        states = [
+            row[0]
+            for row in probe.execute(
+                "SELECT state FROM pg_stat_activity WHERE pid = %s", (backend_pids[0],)
+            ).fetchall()
+        ]
+    assert "idle in transaction" not in states, states
+
+
+def test_storage_dependencies_do_not_borrow_request_transaction() -> None:
+    """三个存储依赖的依赖链里不得再出现请求级读事务（活到响应发完的那条）."""
+    from typing import get_args
+
+    from fastapi.dependencies.utils import get_dependant
+
+    from app.customer_fence import get_business_read_conn
+    from app.first_frame_routes import FirstFrameStorage
+    from app.media_routes import MediaStorage
+    from app.source_frame_routes import SourceFrameStorage
+
+    for alias in (MediaStorage, SourceFrameStorage, FirstFrameStorage):
+        pending = [get_dependant(path="guard", call=get_args(alias)[1].dependency)]
+        calls: list[object] = []
+        while pending:
+            dependant = pending.pop()
+            calls.append(dependant.call)
+            pending.extend(dependant.dependencies)
+        assert get_business_read_conn not in calls, alias

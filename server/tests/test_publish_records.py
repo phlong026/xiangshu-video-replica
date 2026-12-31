@@ -1483,3 +1483,64 @@ def test_request_sync_rejects_unsupported_platform(
     assert pg.execute(
         "SELECT sync_requested FROM publish_records WHERE id=%s", (record,)
     ).fetchone() == (0,)
+
+
+def test_company_expiry_after_claim_and_suspension_preserve_submitted(
+    pg: psycopg.Connection, lane_env: str
+) -> None:
+    from app.tenant_guard import freeze_schedules
+
+    account = seed_account(pg)
+    record = seed_record(pg, account_id=account, video_id=seed_asset(pg))
+    with pg.transaction():
+        pg.execute(
+            "INSERT INTO users(id,username,display_name,role) VALUES ('t','comp','甲','customer')"
+        )
+        pg.execute(
+            "INSERT INTO wallets(user_id,available_credits,reserved_credits) VALUES ('t',0,0)"
+        )
+        pg.execute(
+            "UPDATE users SET role='customer',account_type='SUB',parent_user_id='t' "
+            "WHERE id='employee_1'"
+        )
+        pg.execute(
+            "INSERT INTO tenants(id,name,slug,valid_until) VALUES "
+            "('t','甲','org',now()+interval '1 day')"
+        )
+        pg.execute(
+            "INSERT INTO tenant_memberships(user_id,tenant_id,member_type) "
+            "VALUES ('employee_1','t','ADMIN')"
+        )
+        pg.execute(
+            "INSERT INTO sub_account_permissions(user_id,allowed_businesses,"
+            "allow_api_keys,allow_publish_accounts) VALUES ('employee_1','[]',false,true)"
+        )
+    with open_txn() as conn:
+        work = claim_publish_work(conn, worker_id="claim")
+    assert work is not None
+    pg.execute("UPDATE tenants SET valid_until=now()-interval '1 second'")
+    with open_txn() as conn:
+        assert not mark_record_submitted(conn, record_id=record, lease_token=work.lease_token)
+    assert record_row(pg, record, "status") == ("failed",)
+    pg.execute("UPDATE tenants SET valid_until=now()+interval '1 day'")
+    with open_txn() as conn:
+        assert claim_publish_work(conn, worker_id="no-replay") is None
+    pending = seed_record(pg, account_id=account, video_id=seed_asset(pg))
+    with open_txn() as conn:
+        work = claim_publish_work(conn, worker_id="again")
+    assert work is not None
+    with open_txn() as conn:
+        assert mark_record_submitted(conn, record_id=pending, lease_token=work.lease_token)
+    queued = seed_record(pg, account_id=account, video_id=seed_asset(pg))
+    freeze_schedules(pg, ["employee_1"])
+    assert record_row(pg, pending, "status") == ("publishing",)
+    assert record_row(pg, queued, "status") == ("failed",)
+
+    with open_txn() as conn:
+        assert (
+            finalize_publish_work(
+                conn, work=work, result=PublishResult(platform="douyin", status="failed")
+            )
+            == "failed"
+        )
+    assert record_row(pg, pending, "status") == ("failed",)

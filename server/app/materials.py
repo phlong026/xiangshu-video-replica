@@ -26,6 +26,8 @@ from app.content_store import (
     delete_object_if_unreferenced,
     delete_object_outside_content_namespace,
     find_content_object,
+    registered_bytes_present,
+    repoint_content_object,
     retain_content_object,
     retain_existing_content_object,
 )
@@ -528,8 +530,10 @@ def probe_audio_duration(content: bytes, suffix: str = ".mp3") -> float | None:
         return None
 
 
-def _candidate_cte() -> str:
-    return """
+def _candidate_cte(*, resolve: bool = False) -> str:
+    # 按 ID 解析时先缩小任务范围，再按最终的素材类型和 ID 精确匹配。
+    task_filter = "AND (task.result_asset_id = ANY(%s) OR task.id = ANY(%s))" if resolve else ""
+    return f"""
     WITH character_sheets AS (
         SELECT version.id AS version_id, asset.id AS asset_id,
                identity.id AS person_id, identity.owner_user_id,
@@ -661,7 +665,7 @@ def _candidate_cte() -> str:
             project.id, NULL,
             COALESCE(batch.display_name, project.name, '视频生成') || ' · 成片',
             '任务结果', 'generation', 'video/mp4', asset.size_bytes,
-            COALESCE(asset.metadata_json,'{}'),
+            COALESCE(asset.metadata_json,'{{}}'),
             COALESCE(asset.created_at,task.created_at), 'video', 'ready',
             CASE WHEN asset.id IS NULL THEN 'direct' ELSE 'stored' END,
             NULL, project.name
@@ -669,14 +673,15 @@ def _candidate_cte() -> str:
         JOIN generation_batches AS batch ON batch.id = task.batch_id
         LEFT JOIN projects AS project ON project.id = batch.project_id
         LEFT JOIN assets AS asset ON asset.id = task.result_asset_id
-        WHERE (asset.id IS NOT NULL AND asset.size_bytes > 0 AND asset.sha256 != '')
+        WHERE ((asset.id IS NOT NULL AND asset.size_bytes > 0 AND asset.sha256 != '')
            OR (task.status='SUCCEEDED' AND task.archive_status='DIRECT'
                AND task.result_asset_id IS NULL AND task.superseded_by_task_id IS NULL
                AND task.provider_result_url IS NOT NULL AND task.provider_result_url != ''
                AND NOT EXISTS (
                    SELECT 1 FROM customer_batch_visibility AS visibility
                    WHERE visibility.user_id = %s AND visibility.batch_id = batch.id
-               ))
+               )))
+          {task_filter}
     )
     """
 
@@ -736,12 +741,21 @@ def _order_by_clause(sort: str) -> str:
         return f"candidate.created_at ASC, {tiebreaker}"
     if sort == "title_asc":
         return (
-            "COALESCE(preference.title_override, candidate.base_title) ASC, "
+            "COALESCE(candidate.title_override, candidate.base_title) ASC, "
             f"candidate.created_at DESC, {tiebreaker}"
         )
     if sort == "size_desc":
         return f"candidate.size_bytes DESC NULLS LAST, {tiebreaker}"
     return f"candidate.created_at DESC, {tiebreaker}"
+
+
+_PREFERENCES = """
+        FROM material_candidates AS candidate
+        LEFT JOIN studio_material_preferences AS preference
+          ON preference.user_id = %s
+         AND preference.source_type = candidate.source_type
+         AND preference.source_id = candidate.source_id
+"""
 
 
 def _read_rows(
@@ -751,7 +765,6 @@ def _read_rows(
     media_type: str | None,
     source: str | None,
     query: str | None,
-    include_hidden: bool,
     limit: int | None,
     offset: int = 0,
     group: str | None = None,
@@ -762,16 +775,16 @@ def _read_rows(
     orientation: str | None = None,
     trashed: bool = False,
     material_ids: list[tuple[Literal["asset", "generation"], str]] | None = None,
-) -> list[Any]:
+) -> tuple[list[Any], int]:
     scope, scope_params = _scope_clause(actor)
     clauses = [scope]
+    parameters: list[object] = [actor.id, actor.id, *scope_params]
     if material_ids is None:
         clauses.append(_grouped_character_clause())
-    parameters: list[object] = [actor.id, actor.id, *scope_params]
     if trashed:
         # MATERIAL-UX-09：回收站视图——只看已移除（hidden=1）。
         clauses.append("COALESCE(preference.hidden, 0) = 1")
-    elif not include_hidden:
+    elif material_ids is None:
         clauses.append("COALESCE(preference.hidden, 0) = 0")
     if media_type:
         clauses.append("candidate.media_type = %s")
@@ -801,6 +814,8 @@ def _read_rows(
         clauses.append(_orientation_clause())
         parameters.append(orientation)
     if material_ids:
+        ids = [source_id for _, source_id in material_ids]
+        parameters[1:1] = [ids, ids]
         clauses.append(
             "("
             + " OR ".join(
@@ -810,15 +825,35 @@ def _read_rows(
         )
         for source_type, source_id in material_ids:
             parameters.extend([source_type, source_id])
-    pagination = ""
-    if limit is not None:
-        pagination = PAGE_CLAUSE
-        parameters.extend([limit, offset])
-    return conn.execute(
-        _candidate_cte()
+    filtered = (
+        _candidate_cte(resolve=bool(material_ids))
         + f"""
-        SELECT
-            candidate.*,
+        , filtered AS (
+            SELECT candidate.*, preference.title_override, preference.group_override,
+                   COALESCE(preference.tags_json, '[]') AS tags_json,
+                   COALESCE(preference.hidden, 0) AS hidden
+            {_PREFERENCES}
+            WHERE {" AND ".join(clauses)}
+        )
+    """
+    )
+    order = _order_by_clause(sort)
+    source_sql = "filtered AS candidate"
+    total_sql = ""
+    if limit is not None:
+        # LEFT JOIN 保留越界空页的总数，人物视图只为页内素材展开。
+        source_sql = f"""
+            (SELECT COUNT(*) AS total FROM filtered) AS totals
+            LEFT JOIN (
+                SELECT * FROM filtered AS candidate ORDER BY {order} {PAGE_CLAUSE}
+            ) AS candidate ON TRUE
+        """
+        total_sql = "totals.total,"
+        parameters.extend([limit, offset])
+    rows = conn.execute(
+        filtered
+        + f"""
+        SELECT {total_sql} candidate.*,
             (SELECT COALESCE(jsonb_agg(jsonb_build_object(
                 'asset_id', reference.asset_id, 'view_type', reference.view_type
             ) ORDER BY reference.view_type), '[]'::jsonb)::text FROM (
@@ -827,84 +862,15 @@ def _read_rows(
                 JOIN character_sheets AS sheet ON sheet.version_id = view.character_version_id
                 WHERE sheet.asset_id = candidate.asset_id AND candidate.source = 'character'
                   AND view.review_status = 'APPROVED' AND view.is_published_selection = 1
-            ) AS reference) AS character_views_json,
-            preference.title_override,
-            preference.group_override,
-            COALESCE(preference.tags_json, '[]') AS tags_json,
-            COALESCE(preference.hidden, 0) AS hidden
-        FROM material_candidates AS candidate
-        LEFT JOIN studio_material_preferences AS preference
-          ON preference.user_id = %s
-         AND preference.source_type = candidate.source_type
-         AND preference.source_id = candidate.source_id
-        WHERE {" AND ".join(clauses)}
-        ORDER BY {_order_by_clause(sort)}
-        {pagination}
+            ) AS reference) AS character_views_json
+        FROM {source_sql}
+        ORDER BY {order}
         """,
         tuple(parameters),
     ).fetchall()
-
-
-def _count_rows(
-    conn: BusinessConnection,
-    *,
-    actor: CurrentUser,
-    media_type: str | None,
-    source: str | None,
-    query: str | None,
-    group: str | None = None,
-    person_id: str | None = None,
-    project_id: str | None = None,
-    tag: str | None = None,
-    orientation: str | None = None,
-    trashed: bool = False,
-) -> int:
-    scope, scope_params = _scope_clause(actor)
-    clauses = [
-        scope,
-        # MATERIAL-UX-09：trashed 视图只看 hidden=1，默认只看未移除。
-        "COALESCE(preference.hidden, 0) = 1" if trashed else "COALESCE(preference.hidden, 0) = 0",
-        _grouped_character_clause(),
-    ]
-    parameters: list[object] = [actor.id, actor.id, *scope_params]
-    if media_type:
-        clauses.append("candidate.media_type = %s")
-        parameters.append(media_type)
-    if source:
-        clauses.append("candidate.source = %s")
-        parameters.append(source)
-    if query:
-        clauses.append("LOWER(COALESCE(preference.title_override, candidate.base_title)) LIKE %s")
-        parameters.append(f"%{query.lower()}%")
-    if group is not None:
-        clauses.append(f"{_group_expression()} = %s")
-        parameters.append(group)
-    if project_id is not None:
-        clauses.append("candidate.project_id = %s")
-        parameters.append(project_id)
-    if person_id is not None:
-        clauses.append("candidate.person_id = %s")
-        parameters.append(person_id)
-    if tag is not None:
-        clauses.append("jsonb_exists(COALESCE(preference.tags_json::jsonb, '[]'::jsonb), %s)")
-        parameters.append(tag)
-    if orientation is not None:
-        clauses.append(_orientation_clause())
-        parameters.append(orientation)
-    row = conn.execute(
-        _candidate_cte()
-        + f"""
-        SELECT COUNT(*) AS total
-        FROM material_candidates AS candidate
-        LEFT JOIN studio_material_preferences AS preference
-          ON preference.user_id = %s
-         AND preference.source_type = candidate.source_type
-         AND preference.source_id = candidate.source_id
-        WHERE {" AND ".join(clauses)}
-        """,
-        tuple(parameters),
-    ).fetchone()
-    return int(row["total"]) if row is not None else 0
+    if limit is None:
+        return rows, len(rows)
+    return (rows if rows[0]["source_id"] is not None else []), int(rows[0]["total"])
 
 
 def _metadata(raw: object) -> dict[str, Any]:
@@ -1058,27 +1024,13 @@ def list_materials(
     orientation: MaterialOrientation | None = None,
     trashed: bool = False,
 ) -> MaterialPage:
-    total = _count_rows(
-        conn,
-        actor=actor,
-        media_type=media_type,
-        source=source,
-        query=query,
-        group=group,
-        person_id=person_id,
-        project_id=project_id,
-        tag=tag,
-        orientation=orientation,
-        trashed=trashed,
-    )
     start = (page - 1) * page_size
-    rows = _read_rows(
+    rows, total = _read_rows(
         conn,
         actor=actor,
         media_type=media_type,
         source=source,
         query=query,
-        include_hidden=False,
         limit=page_size,
         offset=start,
         group=group,
@@ -1108,11 +1060,7 @@ def list_material_groups(
         _candidate_cte()
         + f"""
         SELECT {_group_expression()} AS name, COUNT(*) AS count
-        FROM material_candidates AS candidate
-        LEFT JOIN studio_material_preferences AS preference
-          ON preference.user_id = %s
-         AND preference.source_type = candidate.source_type
-         AND preference.source_id = candidate.source_id
+        {_PREFERENCES}
         WHERE {scope}
           AND COALESCE(preference.hidden, 0) = 0
           AND {_grouped_character_clause()}
@@ -1141,11 +1089,7 @@ def list_material_tags(
         _candidate_cte()
         + f"""
         SELECT tag.value AS tag, COUNT(*) AS count
-        FROM material_candidates AS candidate
-        LEFT JOIN studio_material_preferences AS preference
-          ON preference.user_id = %s
-         AND preference.source_type = candidate.source_type
-         AND preference.source_id = candidate.source_id
+        {_PREFERENCES}
         CROSS JOIN LATERAL jsonb_array_elements_text(
             COALESCE(preference.tags_json::jsonb, '[]'::jsonb)
         ) AS tag(value)
@@ -1284,13 +1228,12 @@ def resolve_materials(
 ) -> MaterialResolveResponse:
     deduplicated = list(dict.fromkeys(material_ids))
     parsed_ids = [parse_material_id(material_id) for material_id in deduplicated]
-    rows = _read_rows(
+    rows, _ = _read_rows(
         conn,
         actor=actor,
         media_type=None,
         source=None,
         query=None,
-        include_hidden=True,
         limit=None,
         material_ids=parsed_ids,
     )
@@ -1379,12 +1322,16 @@ def _rebuild_registered_video_derivative(
         )
         if inspection.width is None or inspection.height is None:
             return None
+        # 兼容件只用于播放与口播输入，不需要原画幅：收在 1080p 档（见
+        # media_tools.COMPATIBLE_VIDEO_MAX_LONG_EDGE），免得 4K 原片拖垮 API 进程。
         normalized = normalize_generated_video(
             content,
             target_width=inspection.width,
             target_height=inspection.height,
             max_bytes=MAX_UPLOAD_BYTES,
             max_duration_seconds=GENERATED_VIDEO_MAX_SECONDS,
+            cap_within_hd=True,
+            preset="veryfast",
         )
         compatible_asset_id = str(uuid4())
         stored = storage.put_object(
@@ -1867,11 +1814,15 @@ def probe_material_upload(
         try:
             # 预算跟上传上限而非 GENERATED_VIDEO_MAX_BYTES（成片默认 50MB）：
             # 200MB 源的兼容件输入/输出都可能超过 50MB，否则派生必然失败。
+            # 兼容件只用于播放与口播输入，不需要原画幅：收在 1080p 档（见
+            # media_tools.COMPATIBLE_VIDEO_MAX_LONG_EDGE），免得 4K 原片拖垮 API 进程。
             normalized = normalize_generated_video(
                 content,
                 target_width=inspection.width,
                 target_height=inspection.height,
                 max_bytes=MAX_UPLOAD_BYTES,
+                cap_within_hd=True,
+                preset="veryfast",
             )
         except MediaValidationFailed as exc:
             raise material_error(
@@ -2104,6 +2055,23 @@ def persist_material_upload(
     # transferred is an orphan. Deleting it is best-effort: leaving it costs
     # storage but never breaks a reference, and upload_cleanup reaps it later.
     orphan_key = ref.key if ref.key != content.object_key else None
+    if (
+        orphan_key is not None
+        and storage is not None
+        and not registered_bytes_present(storage, content)
+    ):
+        # The registry row names an object that is gone: keep the copy this
+        # request transferred and move the row onto it, instead of deleting the
+        # only remaining bytes and leaving the asset pointing at nothing.
+        content = repoint_content_object(
+            conn,
+            content=content,
+            object_key=ref.key,
+            storage_uri=probed.storage_uri,
+            content_type=prepared.content_type,
+        )
+        deduplicated = False
+        orphan_key = None
     metadata["content_deduplicated"] = deduplicated
     if probed.compatible_asset_id is not None:
         if (

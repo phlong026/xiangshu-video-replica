@@ -19,11 +19,10 @@ from __future__ import annotations
 
 import json
 import logging
-import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import psycopg
 from fastapi import APIRouter, Request, Response
@@ -31,10 +30,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.admin_auth_routes import AdminReader, SettingsWriter
 from app.admin_dates import utc_timestamp_sql
+from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
-from app.admin_write_contract import write_with_idempotency
-from app.alert_policy import FailureRule, NotificationPolicy, load_alert_rules, policy_for
+from app.alert_policy import (
+    AlertKey,
+    FailureRule,
+    NotificationPolicy,
+    load_alert_rules,
+    policy_for,
+)
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
 from app.failure_runbook import failure_explanation
@@ -47,6 +52,9 @@ FAILURE_RATE_THRESHOLD_PERCENT = 30.0
 # 小样本保护：近 1 小时只有个位数任务时，1/2 失败 = 50% 也不能算「突增」，
 # 否则夜间低峰期会被单条失败刷屏。
 FAILURE_RATE_MIN_SAMPLE = 5
+# 复刻任务的成片提交结果待核对超过该时长仍未完成自动对账：通常在几分钟内
+# 对账完成，超过时限说明自动对账反复失败，任务一直占着客户的在途名额。
+UNCERTAIN_GENERATION_REVIEW_MINUTES = 120
 
 # 接收人候选 = 管理端两种角色；设置页接收人下拉与更新校验共用这份定义。
 _RECIPIENT_ROLES = ("admin", "auditor")
@@ -95,6 +103,13 @@ _BRANCHES: tuple[tuple[str, str, str], ...] = (
         "'ORAL_VOICE'",
         "oral_voices",
         "CASE WHEN task.status='FAILED' THEN 'ORAL_VOICE_FAILED' ELSE NULL END",
+    ),
+    # 全自动复刻编排：失败码写在 stage_detail.failureCode；终态口径由 state_sql 映射
+    # （DELIVERED / DELIVERED_PARTIAL → SUCCEEDED，FAILED → FAILED，取消与过期不计）。
+    (
+        "'REPLICA_PIPELINE'",
+        "replica_pipeline_tasks",
+        "task.stage_detail->>'failureCode'",
     ),
 )
 
@@ -208,22 +223,30 @@ def build_failure_rate_report(
     *,
     now: datetime | None = None,
     settings: FailureRateSettings | None = None,
+    alert_rules: tuple[list[NotificationPolicy], list[FailureRule]] | None = None,
 ) -> FailureRateReport:
-    """窗口内各类型任务的终局失败率；口径读 ``alert_settings``（两个参数仅测试注入）。"""
+    """窗口内各类型任务的终局失败率，聚合时复用同一份告警设置和规则。"""
     moment = now.astimezone(UTC) if now else datetime.now(UTC)
     effective = settings or load_failure_rate_settings(conn)
-    policies, rules = load_alert_rules(conn)
+    policies, rules = alert_rules or load_alert_rules(conn)
     cutoff = (moment - timedelta(minutes=effective.window_minutes)).isoformat()
     timestamp_sql = utc_timestamp_sql("task.updated_at", postgres=conn.is_postgres)
     window_parameter = "%s::timestamptz" if conn.is_postgres else "datetime(%s)"
     status_placeholders = ", ".join(["%s"] * len(_COUNTED_STATUSES))
 
     def state_sql(table: str) -> str:
-        return (
-            "CASE WHEN task.status='READY' THEN 'SUCCEEDED' ELSE task.status END"
-            if table in {"oral_avatars", "oral_voices"}
-            else "task.status"
-        )
+        if table in {"oral_avatars", "oral_voices"}:
+            return "CASE WHEN task.status='READY' THEN 'SUCCEEDED' ELSE task.status END"
+        if table == "replica_pipeline_tasks":
+            # 编排任务的状态口径与子任务不同：交付与部分交付算成功，失败算失败；
+            # 取消（CANCELLED）与确认过期（EXPIRED）不进分母。
+            return (
+                "CASE task.status "
+                "WHEN 'DELIVERED' THEN 'SUCCEEDED' "
+                "WHEN 'DELIVERED_PARTIAL' THEN 'SUCCEEDED' "
+                "ELSE task.status END"
+            )
+        return "task.status"
 
     union_sql = "\n            UNION ALL\n".join(
         f"""SELECT {record_type} AS record_type, {state_sql(table)} AS status,
@@ -390,7 +413,7 @@ class AlertsOverview(BaseModel):
     generated_at: str
 
 
-def _reconciliation_bucket_counts(conn: BusinessConnection) -> dict[str, int]:
+def reconciliation_bucket_counts(conn: BusinessConnection) -> dict[str, int]:
     """三类对账异常的分桶计数（与 /billing-reconciliation 汇总逐字同口径）。"""
     row = conn.execute(
         """
@@ -449,14 +472,60 @@ def _sensitive_audit_digest(
     ]
 
 
-def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
-    """四类告警聚合：失败率 / 成本未配置 / 对账异常 / 高敏审计（近 24h）。"""
+def _provider_balance_error_count(conn: BusinessConnection, *, window_minutes: int) -> int:
+    """近窗口「上游余额不足」失败的调用数。
+
+    12-01 的余额不足持续 7 小时只留下一堆失败：失败率告警要凑窗口样本，
+    这类错误一条就该报，不等比例阈值。
+    """
+    row = conn.execute(
+        f"""
+        SELECT count(*) FROM external_call_logs
+        WHERE outcome = 'PROVIDER_ERROR'
+          AND response_body LIKE %s
+          AND {utc_timestamp_sql("created_at")} >= clock_timestamp()
+                - (%s * interval '1 minute')
+        """,
+        ("%insufficient_balance%", window_minutes),
+    ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def _stale_uncertain_generation_reviews(conn: BusinessConnection) -> int:
+    """成片提交结果待核对超时（超过 UNCERTAIN_GENERATION_REVIEW_MINUTES）的复刻任务数。
+
+    未知提交不能判失败（重发会重复扣费），但一直待核对说明自动对账反复失败，
+    任务占着客户的在途名额。超时后在告警总览标红，由管理员到生成记录核对原批次
+    任务，确认无结果时走放弃入口收口并释放预占。
+    """
+    row = conn.execute(
+        """
+        SELECT count(*) FROM replica_pipeline_tasks
+        WHERE status = 'NEEDS_REVIEW'
+          AND stage_detail ->> 'generationReviewCode' = 'SUBMISSION_UNCERTAIN'
+          AND stage_detail ->> 'generationReviewSince' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+          AND (stage_detail ->> 'generationReviewSince')::timestamptz
+              <= clock_timestamp() - (%s * interval '1 minute')
+        """,
+        (UNCERTAIN_GENERATION_REVIEW_MINUTES,),
+    ).fetchone()
+    return int(row[0] or 0) if row is not None else 0
+
+
+def build_alerts_overview(
+    conn: BusinessConnection,
+    *,
+    buckets: dict[str, int] | None = None,
+    unconfigured: int | None = None,
+) -> AlertsOverview:
+    """六类告警聚合：失败率 / 余额不足 / 成本未配置 / 对账异常 / 高敏审计 / 待核对超时。"""
     from app.billing_catalog import unconfigured_cost_services
 
-    failure = build_failure_rate_report(conn)
+    settings = load_failure_rate_settings(conn)
+    policies, rules = load_alert_rules(conn)
+    failure = build_failure_rate_report(conn, settings=settings, alert_rules=(policies, rules))
     items: list[AlertOverviewItem] = []
-
-    policies, _rules = load_alert_rules(conn)
     breach = [
         group
         for group in failure.groups
@@ -484,13 +553,50 @@ def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
                 count=sum(group.failed for group in breach),
             )
         )
-    unconfigured = unconfigured_cost_services(conn)
+    stale_uncertain = _stale_uncertain_generation_reviews(conn)
+    if stale_uncertain:
+        items.append(
+            AlertOverviewItem(
+                key="uncertain_generation_review",
+                severity="danger",
+                headline=(
+                    f"{stale_uncertain} 条复刻任务成片结果待核对超过 "
+                    f"{UNCERTAIN_GENERATION_REVIEW_MINUTES // 60} 小时"
+                ),
+                detail=(
+                    "成片提交结果迟迟未完成自动对账，任务一直占用客户的在途名额。"
+                    "请到生成记录核对原批次任务：查清结果后等待自动对账继续，"
+                    "确认无结果时走放弃入口收口并释放预占。"
+                ),
+                count=stale_uncertain,
+            )
+        )
+    balance_policy = policy_for("provider_balance_error", policies)
+    balance_errors = _provider_balance_error_count(
+        conn, window_minutes=balance_policy.window_minutes
+    )
+    if balance_errors:
+        items.append(
+            AlertOverviewItem(
+                key="provider_balance_error",
+                severity="danger",
+                headline="视频生成服务余额不足，已出现付费调用被拒",
+                detail=(
+                    f"近 {balance_policy.window_minutes} 分钟 {balance_errors} 次调用"
+                    "返回余额不足错误；受影响的任务会按失败结算并释放预占。"
+                    "请尽快为视频生成服务账户充值。"
+                ),
+                count=balance_errors,
+            )
+        )
+    if unconfigured is None:
+        unconfigured = len(unconfigured_cost_services(conn))
     if unconfigured:
         items.append(
             AlertOverviewItem(
                 key="unconfigured_rates",
                 severity="warn",
-                headline=f"{len(unconfigured)} 项服务未配置成本单价",
+                headline=f"{unconfigured} 项服务未配置成本单价",
                 detail=(
                     # 实测指路纠偏（ADM-07）：系统设置没有"服务配置"页签，
                     # 实际入口是"价格与套餐 → 逐项成本与售价"。
@@ -498,10 +604,11 @@ def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
                     "「系统设置 → 价格与套餐 → 逐项成本与售价」配置后续单价。"
                     "历史账目仍按当时的凭证核对。"
                 ),
-                count=len(unconfigured),
+                count=unconfigured,
             )
         )
-    buckets = _reconciliation_bucket_counts(conn)
+    if buckets is None:
+        buckets = reconciliation_bucket_counts(conn)
     recon_total = sum(buckets.values())
     if recon_total:
         items.append(
@@ -555,7 +662,6 @@ def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
         if policy_for(item.key, policies).enabled
         and item.count >= policy_for(item.key, policies).threshold_count
     ]
-    settings = load_failure_rate_settings(conn)
     return AlertsOverview(
         items=items,
         recipient_display_name=settings.recipient_display_name,
@@ -650,7 +756,9 @@ class AlertSettingsUpdate(AdminWriteRequest):
     failure_rate_window_minutes: int = Field(ge=1, le=10080)
     failure_rate_threshold_percent: float = Field(ge=0, le=100)
     failure_rate_min_sample: int = Field(ge=1)
-    notification_policies: list[NotificationPolicy] | None = Field(default=None, max_length=5)
+    notification_policies: list[NotificationPolicy] | None = Field(
+        default=None, max_length=len(get_args(AlertKey))
+    )
     failure_rules: list[FailureRule] | None = Field(default=None, max_length=200)
 
     @model_validator(mode="after")
@@ -698,6 +806,9 @@ def read_alert_settings(response: Response, _actor: AdminReader) -> AlertSetting
     response.headers["Cache-Control"] = "no-store"
     with pg_transaction() as raw:
         return _load_alert_settings_snapshot(BusinessConnection.postgres(raw))
+
+
+_service = AdminService(_UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE)
 
 
 @router.put("/settings/alerts", response_model=AlertSettingsSnapshot)
@@ -757,24 +868,19 @@ def update_alert_settings(
                 (json.dumps([v.model_dump() for v in body.failure_rules]),),
             )
         after = _load_alert_settings_snapshot(bridge)
-        conn.execute(
-            "INSERT INTO audit_logs "
-            "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-            "VALUES (%s, %s, 'alerts.settings.update', 'alert_settings', '1', %s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                json.dumps(
-                    {
-                        "old": before.model_dump(),
-                        "new": after.model_dump(),
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="alerts.settings.update",
+            entity_type="alert_settings",
+            entity_id="1",
+            metadata={
+                "old": before.model_dump(),
+                "new": after.model_dump(),
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         logger.info(
             "alert settings updated: window=%s threshold=%s min_sample=%s recipient=%s "
@@ -790,16 +896,7 @@ def update_alert_settings(
         # request_id（它只走 X-Request-Id 头），审计里仍记请求 id。
         return after.model_dump()
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 @router.get("/settings/alerts/recipient-candidates")
@@ -849,13 +946,9 @@ def read_alert_deliveries(response: Response, _actor: AdminReader) -> dict[str, 
         except Exception:  # noqa: BLE001 — 无效配置只展示待配置。
             channel_ready = False
         configuration = []
-        for key in [
-            "failure_rate",
-            "unconfigured_rates",
-            "reconciliation",
-            "sensitive_events",
-            "collection_budget",
-        ]:
+        # 类别清单以 AlertKey 为唯一来源：新增类别时这里与策略条数上限自动跟随，
+        # 不再有「漏抄一类、值守看不到也暂停不了」的缺口。
+        for key in get_args(AlertKey):
             policy = policy_for(key, policies)
             recipient = policy.recipient_user_id or (
                 str(default[0]) if default and default[0] else None

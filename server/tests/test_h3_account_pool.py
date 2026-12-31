@@ -230,3 +230,30 @@ def test_uncertain_submission_keeps_account_slot_until_reconciled(pool_state: st
         assert read_accounts(BusinessConnection.postgres(raw))["accounts"][0]["active_tasks"] == 1
         raw.execute("UPDATE generation_tasks SET status='FAILED' WHERE id=%s", (lease["id"],))
     assert _acquire(pool_state, "after-reconciliation") is not None
+
+
+def test_fair_queue_rotates_empty_owner_and_respects_account_limit(pool_state: str) -> None:
+    _seed(
+        pool_state,
+        user_ids=["idle", "u1", "u2"],
+        tasks_per_user=1,
+        cursor_age_hours={"idle": 3, "u1": 2, "u2": 1},
+    )
+    with pg_transaction() as raw:
+        raw.execute("DELETE FROM generation_tasks WHERE batch_id='batch-idle'")
+    save("only", 1)
+    first = _acquire(pool_state, "first")
+    assert first is not None and first["created_by_user_id"] == "u1"
+    assert _acquire(pool_state, "full") is None
+    with pg_transaction() as raw:
+        assert dict(
+            raw.execute(
+                "SELECT user_id, running_tasks_count FROM user_queue_cursors ORDER BY user_id"
+            ).fetchall()
+        ) == {"idle": 0, "u1": 1, "u2": 0}
+        assert dict(
+            raw.execute("SELECT task_id, account_id FROM h3_provider_task_accounts").fetchall()
+        ) == {first["id"]: "only"}
+    _complete_and_release(pool_state, first)
+    second = _acquire(pool_state, "second")
+    assert second is not None and second["created_by_user_id"] == "u2"

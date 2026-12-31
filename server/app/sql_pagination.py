@@ -27,6 +27,18 @@ keeps its own literal.
 
 from __future__ import annotations
 
+from typing import TypedDict
+
+
+class OffsetPage[T](TypedDict):
+    """只用于四字段一致的后台列表。窗口边界和总数来源仍由查询决定。"""
+
+    items: list[T]
+    total: int
+    limit: int
+    offset: int
+
+
 #: Trailing clause every offset-paginated statement ends with. The statement
 #: must bind the page size first and the offset second, in that order.
 PAGE_CLAUSE = "LIMIT %s OFFSET %s"

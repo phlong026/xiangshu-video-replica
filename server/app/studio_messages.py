@@ -346,6 +346,7 @@ def _oral_messages(conn: BusinessConnection, user_id: str) -> list[_Message]:
           GROUP BY wt.oral_task_id
         )
         SELECT oral.id, oral.title, oral.status, oral.duration_sec,
+               oral.result_asset_id IS NULL AND oral.provider_result_url IS NOT NULL AS direct,
                COALESCE(ev.occurred_at, oral.updated_at::timestamptz) AS occurred_at,
                COALESCE(c.charged, 0) AS credits
         FROM oral_tasks oral
@@ -381,11 +382,13 @@ def _oral_messages(conn: BusinessConnection, user_id: str) -> list[_Message]:
             parts.append(f"消耗 {credits} 积分")
         if status == "FAILED":
             parts.append("可查看详情后重试")
+        if status == "SUCCEEDED" and row["direct"]:
+            parts.insert(0, "请尽快下载原片。旧版桌面端请到网页版任务中心领取。")
         headline = {
             "SUCCEEDED": "数字人口播完成",
             "FAILED": "数字人口播失败",
             "SUBMISSION_UNCERTAIN": "数字人口播待确认",
-            "ARCHIVE_FAILED": "数字人口播归档失败",
+            "ARCHIVE_FAILED": "数字人口播成片链接获取失败",
         }.get(status, "数字人口播")
         messages.append(
             _Message(
@@ -395,7 +398,7 @@ def _oral_messages(conn: BusinessConnection, user_id: str) -> list[_Message]:
                 title=headline,
                 summary=" · ".join(parts),
                 tone=tone,
-                status_label=label,
+                status_label="链接获取失败" if status == "ARCHIVE_FAILED" else label,
                 occurred_at=_as_datetime(row["occurred_at"]),
                 action=StudioMessageAction(
                     kind="task",

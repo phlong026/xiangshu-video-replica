@@ -2,19 +2,22 @@ import { useEffect, useRef, useState } from "react";
 import {
   capturePromptSession,
   customerVisibleErrorMessage,
-  getLatestScriptRewriteTask,
-  getScriptRewriteTask,
-  rewriteProjectScript,
   type ScriptRewriteTask,
   ScriptRewriteTaskError,
   waitForScriptRewriteTask,
 } from "../api";
 import { useStudio } from "./context";
 import {
-  clearScriptRewriteIdempotencyKey,
+  clearPendingRewrite,
+  isRewriteRunning,
+  lookupRewriteTask,
+  readPendingRewrite,
+  rewrittenDraft,
   type ScriptRewriteScope,
   scriptRewriteIdempotencyKey,
   shouldClearScriptRewriteIdempotencyKey,
+  storePendingRewrite,
+  submitRewriteTask,
 } from "./scriptRewrite";
 import type { StudioDraft } from "./types";
 import { Button, Hint, Icon, Panel } from "./ui";
@@ -24,51 +27,6 @@ import { Button, Hint, Icon, Panel } from "./ui";
 // 任务已成功后重复提交会重新扣费。pending 记录发起时的正文与幂等 key：同 tab
 // 重进优先按 taskId 精确查询，跨会话回退到 latest 查询，并按来源/身份/正文
 // 严格匹配后才回填，避免把别的改写结果错误覆盖到当前文案。
-function replicaRewritePendingStorageKey(accountId: string): string {
-  return `studio:pending-replica-rewrite:${accountId}`;
-}
-
-interface ReplicaRewritePending {
-  resultText: string;
-  requestKey: string;
-  startedAt: number;
-  taskId?: string;
-}
-
-function readReplicaRewritePending(
-  accountId: string,
-): ReplicaRewritePending | undefined {
-  try {
-    const value = JSON.parse(
-      sessionStorage.getItem(replicaRewritePendingStorageKey(accountId)) ??
-        "null",
-    );
-    return value &&
-      typeof value.resultText === "string" &&
-      typeof value.requestKey === "string" &&
-      typeof value.startedAt === "number"
-      ? (value as ReplicaRewritePending)
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function storeReplicaRewritePending(
-  accountId: string,
-  pending: ReplicaRewritePending | undefined,
-) {
-  try {
-    if (pending)
-      sessionStorage.setItem(
-        replicaRewritePendingStorageKey(accountId),
-        JSON.stringify(pending),
-      );
-    else sessionStorage.removeItem(replicaRewritePendingStorageKey(accountId));
-  } catch {
-    /* sessionStorage 不可用时仅丢失跨会话恢复能力，不影响提交本身。 */
-  }
-}
 
 function replicaRewriteTaskMatches(
   task: ScriptRewriteTask,
@@ -85,16 +43,18 @@ function replicaRewriteTaskMatches(
   );
 }
 
-export function ReplicaNarration() {
-  const { state, user, review, patchDraft, data } = useStudio();
+// 由复刻页统一解析项目。草稿来源也可能是提取文案的音轨或爆款视频 ID，
+// 只有项目上的 reference_asset_id 能作为改写来源。
+export function ReplicaNarration({
+  referenceAssetId,
+  referencePending = false,
+}: {
+  referenceAssetId?: string;
+  referencePending?: boolean;
+}) {
+  const { state, user, review, patchDraft } = useStudio();
   const draft = state.draft;
   const readOnly = user.role === "auditor";
-  // 改写来源只认项目当前的复刻参考视频：服务端只接受 reference_video，草稿里的来源
-  // 可能是提取文案用的音轨或爆款视频 ID，带上它会被判成「来源素材不存在」而直接拒绝。
-  // 项目记录尚未刷新时取不到视频，就按纯文本改写提交（服务端同样接受）。
-  const referenceAssetId =
-    data.projects.find((project) => project.id === draft.projectId)
-      ?.reference_asset_id ?? undefined;
   const key = JSON.stringify([
     user.id,
     draft.id,
@@ -151,12 +111,44 @@ export function ReplicaNarration() {
     el.style.height = "auto";
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 84), 264)}px`;
   }, [draft.script.text]);
+  const rewriteScope = (
+    projectId: string,
+    text: string,
+  ): ScriptRewriteScope => {
+    const currentDraft = latest.current.draft;
+    return {
+      accountId: user.id,
+      projectId,
+      sourceAssetId: referenceAssetId ?? "",
+      identityId: currentDraft.ipId ?? "",
+      scriptId: currentDraft.script.id,
+      scriptVersion: currentDraft.script.version,
+      text,
+    };
+  };
+  const applyRewrite = (
+    task: ScriptRewriteTask,
+    text: string,
+    before: string,
+  ) => {
+    setUndo({ key, before, after: text });
+    latest.current.patchDraft(
+      rewrittenDraft(latest.current.draft.script, task, text),
+    );
+    setMessage("AI 改写已完成，可继续编辑");
+  };
   // S7：挂载恢复。等待中的任务只存在于会话内，重进时查询并接管：运行中的
   // 恢复等待、已完成的直接回填（附撤销）、失败的给出上次失败信息。正文在
   // 等待期间被编辑过时不覆盖；来源/身份/正文不匹配一律不动。
   // biome-ignore lint/correctness/useExhaustiveDependencies: 恢复检查按项目范围仅执行一次（recoveryCheckedRef 保证），依赖列表覆盖 effect 内实际读取的草稿字段。
   useEffect(() => {
-    if (review || readOnly || !draft.projectId || !draft.script.text.trim())
+    if (
+      review ||
+      readOnly ||
+      referencePending ||
+      !draft.projectId ||
+      !draft.script.text.trim()
+    )
       return;
     const checkKey = JSON.stringify([
       user.id,
@@ -176,18 +168,17 @@ export function ReplicaNarration() {
       latest.current.key === started.key &&
       !latest.current.readOnly;
     const projectId = draft.projectId;
-    const pending = readReplicaRewritePending(user.id);
+    const pending = readPendingRewrite("replica-rewrite", user.id);
     const expectedText = pending?.resultText ?? draft.script.text;
     void (async () => {
       let task: ScriptRewriteTask | null;
       try {
-        task = pending?.taskId
-          ? await getScriptRewriteTask(pending.taskId)
-          : await getLatestScriptRewriteTask(
-              projectId,
-              draft.ipId ?? null,
-              referenceAssetId ?? null,
-            );
+        task = await lookupRewriteTask(
+          pending?.taskId,
+          projectId,
+          draft.ipId ?? null,
+          referenceAssetId ?? null,
+        );
       } catch (cause) {
         if (current())
           setMessage(
@@ -214,37 +205,26 @@ export function ReplicaNarration() {
         task.id === latest.current.draft.script.rewriteTaskId ||
         task.result?.rewritten_text?.trim() === latest.current.draft.script.text
       ) {
-        storeReplicaRewritePending(user.id, undefined);
+        storePendingRewrite("replica-rewrite", user.id);
         return;
       }
-      const scope: ScriptRewriteScope = {
-        accountId: user.id,
-        projectId,
-        sourceAssetId: referenceAssetId ?? "",
-        identityId: latest.current.draft.ipId ?? "",
-        scriptId: latest.current.draft.script.id,
-        scriptVersion: latest.current.draft.script.version,
-        text: expectedText,
+      const scope = rewriteScope(projectId, expectedText);
+      const recoveryFailed = (cause: unknown) => {
+        if (shouldClearScriptRewriteIdempotencyKey(cause))
+          clearPendingRewrite("replica-rewrite", scope, pending);
+        if (current())
+          setMessage(
+            customerVisibleErrorMessage(cause, "上次 AI 改写未完成，请重试。"),
+          );
       };
       let completed = task;
-      if (task.status === "PENDING" || task.status === "RUNNING") {
+      if (isRewriteRunning(task)) {
         inFlight.current = true;
         if (current()) setBusy(true);
         try {
           completed = await waitForScriptRewriteTask(task.id);
         } catch (cause) {
-          if (shouldClearScriptRewriteIdempotencyKey(cause)) {
-            if (pending?.requestKey)
-              clearScriptRewriteIdempotencyKey(scope, pending.requestKey);
-            storeReplicaRewritePending(user.id, undefined);
-          }
-          if (current())
-            setMessage(
-              customerVisibleErrorMessage(
-                cause,
-                "上次 AI 改写未完成，请重试。",
-              ),
-            );
+          recoveryFailed(cause);
           return;
         } finally {
           inFlight.current = false;
@@ -258,42 +238,18 @@ export function ReplicaNarration() {
           completed.status === "FAILED" ||
           completed.status === "SUBMISSION_UNCERTAIN"
         ) {
-          const failure = new ScriptRewriteTaskError(completed);
-          if (shouldClearScriptRewriteIdempotencyKey(failure)) {
-            if (pending?.requestKey)
-              clearScriptRewriteIdempotencyKey(scope, pending.requestKey);
-            storeReplicaRewritePending(user.id, undefined);
-          }
-          setMessage(
-            customerVisibleErrorMessage(
-              failure,
-              "上次 AI 改写未完成，请重试。",
-            ),
-          );
+          recoveryFailed(new ScriptRewriteTaskError(completed));
         }
         return;
       }
       // 任务成功：还原结果。正文在等待期间被编辑过时不覆盖，仅提示。
-      if (pending?.requestKey)
-        clearScriptRewriteIdempotencyKey(scope, pending.requestKey);
-      storeReplicaRewritePending(user.id, undefined);
+      clearPendingRewrite("replica-rewrite", scope, pending);
       const latestScript = latest.current.draft.script;
       if (latestScript.text !== expectedText) {
         setMessage("AI 改写已完成，但文案已修改，结果未覆盖。");
         return;
       }
-      setUndo({ key, before: expectedText, after: rewritten });
-      latest.current.patchDraft({
-        script: {
-          ...latestScript,
-          text: rewritten,
-          confirmed: false,
-          resultKind: "rewritten",
-          rewriteTaskId: completed.id,
-        },
-        scriptEdited: true,
-      });
-      setMessage("AI 改写已完成，可继续编辑");
+      applyRewrite(completed, rewritten, expectedText);
     })();
   }, [
     draft.id,
@@ -302,6 +258,7 @@ export function ReplicaNarration() {
     draft.script.id,
     draft.script.text,
     referenceAssetId,
+    referencePending,
     key,
     readOnly,
     review,
@@ -311,6 +268,7 @@ export function ReplicaNarration() {
     if (
       review ||
       readOnly ||
+      referencePending ||
       inFlight.current ||
       !draft.projectId ||
       !draft.script.text.trim()
@@ -323,43 +281,23 @@ export function ReplicaNarration() {
       sessionCurrent() &&
       latest.current.key === started.key &&
       !latest.current.readOnly;
-    const scope = {
-      accountId: user.id,
-      projectId: draft.projectId,
-      sourceAssetId: referenceAssetId ?? "",
-      identityId: draft.ipId ?? "",
-      scriptId: draft.script.id,
-      scriptVersion: draft.script.version,
-      text: draft.script.text,
-    };
+    const scope = rewriteScope(draft.projectId, draft.script.text);
     // S7：上次留下的 pending 若正文一致，复用同一幂等 key——失败重试时服务端
     // 拉起原任务而不是新建任务；也已失效的旧 key 不会让新请求误命中旧结果。
-    const retryPending = readReplicaRewritePending(user.id);
+    const retryPending = readPendingRewrite("replica-rewrite", user.id);
     const requestKey =
       retryPending && retryPending.resultText === scope.text
         ? retryPending.requestKey
         : scriptRewriteIdempotencyKey(scope);
-    const pendingRecord = {
-      resultText: scope.text,
+    const attempt = {
       requestKey,
-      startedAt: Date.now(),
+      startedAt: Math.max(Date.now(), (retryPending?.startedAt ?? 0) + 1),
     };
-    storeReplicaRewritePending(user.id, pendingRecord);
     inFlight.current = true;
     setBusy(true);
     setMessage("");
     try {
-      const task = await rewriteProjectScript(
-        draft.projectId,
-        draft.script.text,
-        draft.ipId,
-        referenceAssetId,
-        requestKey,
-      );
-      storeReplicaRewritePending(user.id, {
-        ...pendingRecord,
-        taskId: task.id,
-      });
+      const task = await submitRewriteTask(scope, attempt);
       const result = await waitForScriptRewriteTask(task.id);
       if (
         result.status !== "SUCCEEDED" ||
@@ -368,30 +306,16 @@ export function ReplicaNarration() {
         throw new Error(
           result.error_message || "AI 改写未完成，当前文案已保留。",
         );
-      clearScriptRewriteIdempotencyKey(scope, requestKey);
-      storeReplicaRewritePending(user.id, undefined);
+      clearPendingRewrite("replica-rewrite", scope, attempt);
       if (!current()) return;
       if (latest.current.revision !== started.revision) {
         setMessage("文案已修改，迟到的改写结果未覆盖当前内容。");
         return;
       }
-      const text = result.result.rewritten_text;
-      setUndo({ key, before: started.text, after: text });
-      latest.current.patchDraft({
-        script: {
-          ...latest.current.draft.script,
-          text,
-          confirmed: false,
-          resultKind: "rewritten",
-          rewriteTaskId: result.id,
-        },
-        scriptEdited: true,
-      });
-      setMessage("AI 改写已完成，可继续编辑");
+      applyRewrite(result, result.result.rewritten_text, started.text);
     } catch (cause) {
       if (shouldClearScriptRewriteIdempotencyKey(cause)) {
-        clearScriptRewriteIdempotencyKey(scope, requestKey);
-        storeReplicaRewritePending(user.id, undefined);
+        clearPendingRewrite("replica-rewrite", scope, attempt);
       }
       if (current())
         setMessage(
@@ -414,6 +338,7 @@ export function ReplicaNarration() {
           disabled={
             readOnly ||
             review ||
+            referencePending ||
             busy ||
             !draft.projectId ||
             !draft.script.text.trim()

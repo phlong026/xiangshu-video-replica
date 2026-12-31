@@ -158,10 +158,9 @@
 }
 .person-header {
   justify-content: flex-start;
-  padding: 12px 18px;
-  margin-bottom: 0;
-  border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0;
+  padding: 18px 20px;
+  gap: 18px;
+  overflow-wrap: anywhere;
 }
 .person-header__portrait {
   width: 100px;
@@ -190,11 +189,9 @@
 .person-content {
   padding: 14px 18px;
   min-height: 420px;
-  border-top-left-radius: 0;
-  border-top-right-radius: 0;
 }
 .person-page .studio-tabs {
-  margin: 0;
+  margin: 16px 0;
 }
 .ip-layout,
 .avatar-layout,
@@ -224,6 +221,7 @@
 .person-footer {
   grid-column: 1 / -1;
   justify-content: center;
+  flex-wrap: wrap;
   border-top: 1px solid #292a27;
   padding-top: 18px;
 }
@@ -355,33 +353,6 @@
   font-size: var(--font-label);
   padding: 8px 11px;
 }
-.avatar-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-}
-.avatar-card {
-  border: 1px solid #292a27;
-  border-radius: 8px;
-  overflow: hidden;
-  padding-bottom: 14px;
-}
-.person-page .avatar-card .studio-media {
-  height: 180px;
-}
-.person-page .avatar-card .studio-media img {
-  width: 100%;
-  height: 180px;
-  object-fit: cover;
-}
-.avatar-card h3,
-.avatar-card p,
-.avatar-card button {
-  margin-left: 14px;
-}
-.avatar-card p {
-  color: #999b95;
-}
 .voice-card {
   display: flex;
   flex-wrap: wrap;
@@ -444,7 +415,7 @@
   .ip-layout,
   .avatar-layout,
   .voice-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 760px) {
@@ -453,16 +424,36 @@
   .avatar-grid {
     grid-template-columns: 1fr;
   }
-  .people-toolbar,
+  .people-toolbar {
+    gap: 12px;
+  }
+  .people-toolbar > .studio-button {
+    flex: none;
+  }
   .panel-heading {
     align-items: flex-start;
-    flex-direction: column;
+    gap: 12px;
+    flex-wrap: wrap;
   }
   .person-header {
+    gap: 14px;
     padding: 16px;
+  }
+  .person-header__portrait {
+    width: 78px;
+    min-width: 78px;
+    flex-basis: 78px;
+    height: 78px;
   }
   .person-content {
     padding: 16px;
+  }
+  .person-footer {
+    gap: 8px;
+  }
+  .person-footer .studio-button {
+    flex: 1;
+    padding-inline: 8px;
   }
   .voice-card {
     align-items: flex-start;

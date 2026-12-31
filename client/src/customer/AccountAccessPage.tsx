@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { CustomerApiError, customerVisibleErrorMessage } from "../api";
-import zhongshuLogoMark from "../assets/brand/zhongshu-logo-mark.svg";
+import { AccountStory } from "../BrandIdentity";
 import { Icon } from "../studio/ui";
 import "./account-access.css";
 
@@ -20,6 +20,7 @@ export function AccountAccessPage({
   onModeChange,
   onForgotPassword,
   remembered = null,
+  canRemember = true,
 }: {
   onSubmit(input: AccountAccessInput): Promise<void>;
   onHome(): void;
@@ -28,6 +29,7 @@ export function AccountAccessPage({
   /** 邮箱找回密码入口。只有登录模式展示：注册的人手里还没有账号。 */
   onForgotPassword?(): void;
   /** 系统凭据库里已记住的登录，用于预填；本页只读不写。 */
+  canRemember?: boolean;
   remembered?: { username: string; password: string } | null;
 }) {
   const [mode, setMode] = useState<"login" | "register">(initialMode);
@@ -63,7 +65,7 @@ export function AccountAccessPage({
           ? { activationCode: activationCode.trim() }
           : {}),
         // 注册模式不提供这个选项：口令刚由用户亲手设定，没有免输价值。
-        remember: mode === "login" && remember,
+        remember: canRemember && mode === "login" && remember,
       });
     } catch (cause) {
       setError(
@@ -92,31 +94,21 @@ export function AccountAccessPage({
       >
         <Icon name="home" /> 返回主界面
       </button>
-      <section className="account-access-story" aria-label="众墅之家 AI 即创">
-        <div className="account-official-brand">
-          <img src={zhongshuLogoMark} alt="众墅之家" />
-          <span>AI 即创</span>
-        </div>
-        <div className="account-access-message">
-          <h1>
-            {mode === "login" ? (
-              <>
-                欢迎回来
-                <br />
-                继续你的创作
-              </>
-            ) : (
-              <>
-                让每一个好想法
-                <br />
-                成为爆款视频
-              </>
-            )}
-          </h1>
-          <i aria-hidden="true" />
-          <p>众墅之家 · AI 即创</p>
-        </div>
-      </section>
+      <AccountStory login={mode === "login"}>
+        {mode === "login" ? (
+          <>
+            欢迎回来
+            <br />
+            继续你的创作
+          </>
+        ) : (
+          <>
+            让每一个好想法
+            <br />
+            成为爆款视频
+          </>
+        )}
+      </AccountStory>
       <section
         className="account-access-form-panel"
         aria-labelledby="account-access-title"
@@ -217,7 +209,7 @@ export function AccountAccessPage({
               </div>
             </>
           )}
-          {mode === "login" && (
+          {mode === "login" && canRemember && (
             <label className="account-remember" htmlFor="account-remember">
               <input
                 id="account-remember"

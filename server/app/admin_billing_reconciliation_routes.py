@@ -18,11 +18,13 @@ from pydantic import Field
 from app.admin_auth_routes import AdminReader, AdminWriter, FundsWriter, admin_to_current_user
 from app.admin_write_contract import (
     IDEMPOTENCY_KEY_HEADER,
+    AdminService,
     AdminWriteContract,
     http_error,
-    write_with_idempotency,
 )
+from app.billing_catalog import VIDEO_SERVICES
 from app.billing_reconciliation import (
+    GENERATION_ITEM_JOIN,
     enqueue_stuck_billing_operations,
     list_reconciliation_items,
     process_reconciliation_items,
@@ -82,6 +84,9 @@ def trigger_scan(actor: AdminWriter) -> dict[str, int]:
     return {"enqueued": enqueued, **stats}
 
 
+_service = AdminService("BILLING_RECONCILE_UNAVAILABLE", "卡单对账暂不可用。")
+
+
 @router.post("/items/{item_id}/resolve")
 def resolve_item(
     item_id: str,
@@ -113,16 +118,7 @@ def resolve_item(
         )
         return result
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="BILLING_RECONCILE_UNAVAILABLE",
-        unavailable_message="卡单对账暂不可用。",
-    )
+    return _service.write(request, response, actor, payload, business)
 
 
 @router.post("/items/{item_id}/verify-generation", status_code=202)
@@ -139,21 +135,17 @@ def verify_generation(
     def business(raw: psycopg.Connection, _request_id: str) -> dict[str, object]:
         conn = BusinessConnection.postgres(raw)
         item = conn.execute(
-            """
+            f"""
             SELECT task.id, task.batch_id, batch.project_id
             FROM billing_reconciliation_items AS item
-            JOIN billing_operations AS bill ON bill.id = item.billing_operation_id
-            JOIN generation_tasks AS task ON task.id = item.source_id
-            JOIN generation_batches AS batch ON batch.id = task.batch_id
-            WHERE item.id = %s AND item.source_kind = 'generation'
-              AND item.reason = 'UNKNOWN_TIMEOUT' AND item.state <> 'RESOLVED'
-              AND bill.state = 'PENDING' AND bill.service = item.service
-              AND bill.source_id = task.id AND bill.billing_round = item.billing_round
+            JOIN {GENERATION_ITEM_JOIN}
+            WHERE item.id = %s AND item.reason = 'UNKNOWN_TIMEOUT'
+              AND item.state <> 'RESOLVED' AND bill.state = 'PENDING'
               AND task.status = 'SUBMISSION_UNCERTAIN' AND task.superseded_by_task_id IS NULL
               AND task.provider_task_id IS NOT NULL AND trim(task.provider_task_id) <> ''
             FOR UPDATE OF task
-            """,
-            (item_id,),
+            """,  # noqa: S608 - fixed generation ownership join
+            (list(VIDEO_SERVICES), item_id),
         ).fetchone()
         if item is None:
             raise http_error(
@@ -182,13 +174,4 @@ def verify_generation(
         )
         return {"operation_id": str(job["id"])}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=202,
-        unavailable_code="BILLING_RECONCILE_UNAVAILABLE",
-        unavailable_message="卡单对账暂不可用。",
-    )
+    return _service.write(request, response, actor, payload, business, success_status=202)

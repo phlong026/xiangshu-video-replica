@@ -13,6 +13,7 @@ from app.db_portable import BusinessConnection
 from app.h3_prompts import GenerationContext, digest
 from app.permissions import require_asset_access, require_project_access
 from app.storage import StorageAdapter, require_storage_match, storage_object_ref_from_uri
+from app.versions import PROMPT_SOURCES, check_sources, project_payloads
 
 IMAGE_KINDS = {
     "first_frame",
@@ -40,28 +41,18 @@ def resolve_context(
         require_project_access(
             conn, actor=actor, project_id=request.project_id, action="prompt.context"
         )
-    for key, kind in (
-        ("analysis_version_id", "analysis"),
-        ("shot_card_version_id", "shot_card"),
-        ("script_version_id", "script"),
-    ):
-        if data[key]:
-            row = conn.execute("SELECT * FROM versions WHERE id = %s", (data[key],)).fetchone()
-            if row is None or row["kind"] != kind or row["project_id"] != request.project_id:
-                raise HTTPException(404, detail={"code": "PROMPT_SOURCE_NOT_FOUND"})
-            latest = conn.execute(
-                "SELECT id FROM versions WHERE project_id=%s AND kind=%s "
-                "ORDER BY version_number DESC LIMIT 1",
-                (request.project_id, kind),
-            ).fetchone()
-            if latest is None or str(latest["id"]) != data[key]:
-                raise HTTPException(
-                    409,
-                    detail={
-                        "code": "PROMPT_SOURCE_STALE",
-                        "message": "分析、分镜或文案已更新，请重新合成最终提示词。",
-                    },
-                )
+    sources = {kind: value for kind in PROMPT_SOURCES if (value := data[f"{kind}_version_id"])}
+    for current in check_sources(conn, request.project_id, sources).values():
+        if current is None:
+            raise HTTPException(404, detail={"code": "PROMPT_SOURCE_NOT_FOUND"})
+        if not current:
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "PROMPT_SOURCE_STALE",
+                    "message": "分析、分镜或文案已更新，请重新合成最终提示词。",
+                },
+            )
     if request.source_asset_id:
         require_asset_access(
             conn, actor=actor, asset_id=request.source_asset_id, action="prompt.context"
@@ -209,12 +200,12 @@ def attach_context_media(
 
 
 def context_source_data(conn: BusinessConnection, context: dict[str, Any]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key in ("analysis_version_id", "shot_card_version_id", "script_version_id"):
-        if context.get(key):
-            row = conn.execute(
-                "SELECT payload_json FROM versions WHERE id = %s", (context[key],)
-            ).fetchone()
-            if row is not None:
-                result[key] = json.loads(str(row["payload_json"]))
-    return result
+    sources = {
+        kind: value for kind in PROMPT_SOURCES if (value := context.get(f"{kind}_version_id"))
+    }
+    payloads = project_payloads(conn, context.get("project_id"), list(sources.values()))
+    return {
+        f"{kind}_version_id": json.loads(str(payloads[vid]))
+        for kind, vid in sources.items()
+        if vid in payloads
+    }

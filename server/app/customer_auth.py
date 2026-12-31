@@ -86,14 +86,18 @@ class CustomerSessionContext:
 
 
 # SELECT column order: (user_id, activation_code_id, device_id, session_id,
-# session_epoch, lease_until, token_digest, last_seen_at) — mirrors the
-# session-service row probe. last_seen_at 只服务续期的活动节流判定，追加在
-# 尾部以保持既有下标稳定（新列允许 NULL，见 20261102T0900 迁移）。
-_ROW_SQL = (
-    "SELECT user_id, activation_code_id, device_id, session_id, "
-    "session_epoch, lease_until, token_digest, last_seen_at "
-    "FROM customer_session_state"
-)
+# session_epoch, lease_until, token_digest, last_seen_at, checked_at).
+# 锁等待可能跨过到期时刻。先物化已加锁的行，再由外层读取实际时间；
+# 不能把 clock_timestamp() 放进 FOR UPDATE 所在投影，它可能在等待之前求值。
+_ROW_SQL = """
+    WITH locked AS MATERIALIZED (
+        SELECT user_id, activation_code_id, device_id, session_id,
+               session_epoch, lease_until, token_digest, last_seen_at
+        FROM customer_session_state WHERE token_digest = ANY(%s)
+        LIMIT 1 FOR UPDATE
+    )
+    SELECT locked.*,clock_timestamp() FROM locked
+"""
 
 
 def _as_utc(value: str) -> datetime:
@@ -130,10 +134,19 @@ def verify_session_context(
     续命点；校验失败的请求不留下任何续期写。
     """
     digests = _token_digests(presentation_session_token)
-    row = conn.execute(
-        f"{_ROW_SQL} WHERE token_digest = ANY(%s) LIMIT 1 FOR UPDATE",  # noqa: S608
+    # 与换管及撤销同序，先锁公司再锁成员及会话。凭证仍须在加锁后重新核验。
+    conn.execute(
+        """WITH company AS MATERIALIZED (
+               SELECT m.user_id FROM customer_session_state s
+               JOIN tenant_memberships m ON m.user_id=s.user_id
+               JOIN tenants t ON t.id=m.tenant_id
+               WHERE s.token_digest=ANY(%s) FOR SHARE OF t
+           )
+           SELECT u.id FROM company c JOIN users u ON u.id=c.user_id
+           FOR NO KEY UPDATE OF u""",
         (digests,),
-    ).fetchone()
+    )
+    row = conn.execute(_ROW_SQL, (digests,)).fetchone()
     if row is None:
         # The token never resolved to the live row: unknown, or displaced by
         # a switch/takeover/revocation. One answer, no oracle (§13.2).
@@ -172,8 +185,7 @@ def verify_session_context(
     # timestamp nor a skewed app clock. clock_timestamp() advances with the
     # wall clock, so a transaction that waited on the row lock until after
     # the lease expired still fences the write (PR #52 P2).
-    now_row = conn.execute("SELECT clock_timestamp()").fetchone()
-    now = now_row[0] if now_row is not None else datetime.now(UTC)
+    now = row[8]
     if now > _as_utc(lease_until_raw):
         raise SessionFencingError(SESSION_EXPIRED, "This session lease has expired.")
 
@@ -206,13 +218,17 @@ def verify_session_context(
         ):
             raise _replaced("The customer account is unavailable.")
     else:
-        account = conn.execute("SELECT is_active FROM users WHERE id=%s", (user_id,)).fetchone()
+        # 旧激活凭据与密码登录一样只代表客户，不能随旧账号角色变化取得平台权限。
+        # 必须在会话锁之后开启新语句，才能看见等锁期间提交的角色和激活状态。
+        account = conn.execute(
+            "SELECT u.is_active,c.status FROM users u "
+            "LEFT JOIN activation_codes c ON c.id=%s "
+            "WHERE u.id=%s AND u.role NOT IN ('admin','auditor')",
+            (activation_code_id, user_id),
+        ).fetchone()
         if account is None or not account[0]:
             raise _replaced("The customer account is unavailable.")
-        code_row = conn.execute(
-            "SELECT status FROM activation_codes WHERE id = %s", (activation_code_id,)
-        ).fetchone()
-        if code_row is None or str(code_row[0]) != "ACTIVE":
+        if account[1] != "ACTIVE":
             raise _replaced("The activation code behind this session is no longer active.")
 
     device_row = conn.execute(

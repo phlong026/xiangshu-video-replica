@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -233,6 +234,21 @@ def test_customer_conf_and_capability_wire_updater() -> None:
     assert "tauri-plugin-updater" in _read(CARGO_TOML)
     client_dependencies = json.loads(_read(CLIENT_PACKAGE_JSON))["dependencies"]
     assert "@tauri-apps/plugin-updater" in client_dependencies
+
+
+def test_windows_updates_use_signed_exe_without_archive_extraction() -> None:
+    manifest = tomllib.loads(_read(CARGO_TOML))
+    plugin = "tauri-plugin-updater"
+    # 全平台打开默认特性会在 Windows 上重新引入并不交付的 ZIP 安装格式。
+    assert plugin not in manifest["dependencies"]
+    windows = manifest["target"]["cfg(windows)"]["dependencies"][plugin]
+    assert windows["default-features"] is False
+    assert set(windows["features"]) == {"rustls-tls", "system-proxy"}
+    # macOS 更新仍依赖默认的 .app.tar.gz 解包能力。
+    assert manifest["target"]["cfg(not(windows))"]["dependencies"][plugin] == windows["version"]
+    publish = _read(REPO_ROOT / "deploy/customer-desktop-release.sh")
+    assert 'update.endswith(".exe")' in publish
+    assert 'update.endswith(".tar.gz")' in publish
 
 
 def test_signed_release_flow_emits_updater_artifacts_and_fails_closed() -> None:

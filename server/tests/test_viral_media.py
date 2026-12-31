@@ -58,6 +58,14 @@ class FakeViralStorage:
         self.objects[key] = (content, content_type)
         return _Stored(key, len(content), content_type)
 
+    def iter_object(
+        self, key: str, *, start: int = 0, end: int | None = None, chunk_size: int = 1024 * 1024
+    ) -> Any:
+        content, _ = self.objects[key]
+        data = content[start:] if end is None else content[start : end + 1]
+        for offset in range(0, len(data), chunk_size):
+            yield data[offset : offset + chunk_size]
+
     def create_download_intent(self, key: str, *, expires_in, can_read) -> Any:
         assert can_read is True
         return _Intent(url=f"https://storage.test/{key}")
@@ -276,6 +284,56 @@ def test_admin_upload_validates_video_before_storage(monkeypatch):
                 "测试",
             )
         assert caught.value.status_code == 422
+
+
+def test_admin_upload_transcode_stays_within_hd_canvas(monkeypatch):
+    """管理员上传的爆款视频同样在 API 进程内转码。按原画幅加 medium 时，4K 片单个
+    ffmpeg 约 1.5GB，而 API 容器上限是 2048m——上传大概率把容器打爆，报的还是
+    「请更换文件」。这份归档是客户做复刻的参考素材，不需要 4K：收在 1080p 档。
+    预设保持 medium，不用更快的预设去放大归档体积。"""
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from fastapi import Request, Response, UploadFile
+    from starlette.datastructures import Headers
+
+    from app import admin_viral_upload
+
+    seen: dict[str, object] = {}
+
+    class _ReachedTranscode(Exception):
+        pass
+
+    def fake_normalize(content, **kwargs):
+        seen.update(kwargs)
+        raise _ReachedTranscode
+
+    monkeypatch.setattr(
+        admin_viral_upload,
+        "probe_video",
+        lambda *args, **kwargs: SimpleNamespace(width=3840, height=2160),
+    )
+    monkeypatch.setattr(admin_viral_upload, "normalize_generated_video", fake_normalize)
+    with pytest.raises(_ReachedTranscode):
+        admin_viral_upload.upload_viral_video(
+            Request({"type": "http", "headers": [(b"idempotency-key", b"hd-cap-admin-upload")]}),
+            Response(),
+            SimpleNamespace(user_id="admin"),
+            UploadFile(
+                BytesIO(b"fake-4k"),
+                filename="clip.mp4",
+                size=7,
+                headers=Headers({"content-type": "video/mp4"}),
+            ),
+            "douyin",
+            "视频",
+            "",
+            True,
+            "测试",
+        )
+    assert seen["cap_within_hd"] is True
+    # 不显式传更快的预设：沿用默认的 medium，归档体积不因预设变大。
+    assert seen.get("preset", "medium") == "medium"
 
 
 def test_upload_mov_normalizes_legacy_container_without_relaxing_generated_video():
@@ -958,3 +1016,312 @@ def test_peer_lookup_failure_closes_the_socket() -> None:
     with pytest.raises(OSError):
         viral_media._verify_peer(Socket(), "93.184.216.34")
     assert closed == [True]
+
+
+def test_pipeline_probes_duration_on_download_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from app.media import VideoMetadata
+
+    video = replace(
+        _video("wechat_channels", "sph-dur-1"),
+        duration_ms=0,
+        play_url="https://finder.example/video.mp4",
+        native={"share_url": "https://weixin.qq.com/sph/AbCdEf"},
+    )
+    probed: list[bool] = []
+
+    class FakeProbe:
+        def probe_file(self, source: Any) -> VideoMetadata:
+            probed.append(True)
+            return VideoMetadata(duration_seconds=12.345)
+
+    monkeypatch.setattr("app.media.FFprobeVideoProbe", FakeProbe)
+    storage = FakeViralStorage()
+    fetcher = FakeFetcher({video.play_url: b"\x00\x00\x00\x18ftypisom"})
+    pipeline = ViralMediaPipeline(
+        client=None, storage=storage, fetcher=fetcher, probe_duration=True
+    )
+    pipeline.fetch(video, prefer="video")
+    assert probed == [True]
+    assert pipeline.duration_ms == 12_345
+
+
+def test_pipeline_probes_cached_duration_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from app.media import VideoMetadata
+
+    video = replace(
+        _video("wechat_channels", "sph-dur-cached"),
+        duration_ms=0,
+        play_url="https://finder.example/video.mp4",
+        native={"share_url": "https://weixin.qq.com/sph/AbCdEf"},
+    )
+    probed: list[bool] = []
+
+    class FakeProbe:
+        def probe_file(self, source: Any) -> VideoMetadata:
+            probed.append(True)
+            return VideoMetadata(duration_seconds=18.5)
+
+    monkeypatch.setattr("app.media.FFprobeVideoProbe", FakeProbe)
+    storage = FakeViralStorage()
+    fetcher = FakeFetcher({video.play_url: b"\x00\x00\x00\x18ftypisom"})
+    pipeline = ViralMediaPipeline(
+        client=None, storage=storage, fetcher=fetcher, probe_duration=True
+    )
+    pipeline.fetch(video, prefer="video")
+    probed.clear()
+    # 缓存命中且仍缺时长时，补探已归档对象以便「补转存」回填。
+    result = pipeline.fetch(video, prefer="video")
+    assert result.cache_hit is True
+    assert probed == [True]
+    assert pipeline.duration_ms == 18_500
+
+
+def test_pipeline_skips_duration_probe_when_already_known(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    video = replace(
+        _video("douyin", "known-dur"),
+        duration_ms=15_000,
+    )
+
+    class FailIfCalledProbe:
+        def probe_file(self, source: Any) -> Any:
+            raise AssertionError("duration already known; ffprobe must not run")
+
+    monkeypatch.setattr("app.media.FFprobeVideoProbe", FailIfCalledProbe)
+    storage = FakeViralStorage()
+    fetcher = FakeFetcher({video.play_url: b"\x00\x00\x00\x18ftypisom"})
+    pipeline = ViralMediaPipeline(
+        client=None, storage=storage, fetcher=fetcher, probe_duration=True
+    )
+    pipeline.fetch(video, prefer="video")
+    assert pipeline.duration_ms is None
+
+
+def test_pipeline_duration_probe_failure_does_not_fail_archive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from app.media import VideoProbeFailed
+
+    video = replace(
+        _video("wechat_channels", "sph-dur-fail"),
+        duration_ms=0,
+        play_url="https://finder.example/video.mp4",
+        native={"share_url": "https://weixin.qq.com/sph/AbCdEf"},
+    )
+
+    class BrokenProbe:
+        def probe_file(self, source: Any) -> Any:
+            raise VideoProbeFailed("ffprobe failed")
+
+    monkeypatch.setattr("app.media.FFprobeVideoProbe", BrokenProbe)
+    storage = FakeViralStorage()
+    fetcher = FakeFetcher({video.play_url: b"\x00\x00\x00\x18ftypisom"})
+    pipeline = ViralMediaPipeline(
+        client=None, storage=storage, fetcher=fetcher, probe_duration=True
+    )
+    result = pipeline.fetch(video, prefer="video")
+    assert result.size > 0
+    assert pipeline.duration_ms is None
+
+
+def test_update_viral_duration_only_fills_missing_duration() -> None:
+    from app.viral_store import update_viral_duration
+
+    executed: list[tuple[str, tuple[object, ...]]] = []
+    commits: list[bool] = []
+
+    class FakeConn:
+        def execute(self, sql: str, params: tuple[object, ...]) -> None:
+            executed.append((sql, params))
+
+        def commit(self) -> None:
+            commits.append(True)
+
+    conn = FakeConn()
+    update_viral_duration(conn, platform="wechat_channels", video_id="v1", duration_ms=0)  # type: ignore[arg-type]
+    assert executed == []
+    assert commits == []
+
+    update_viral_duration(conn, platform="wechat_channels", video_id="v1", duration_ms=14_200)  # type: ignore[arg-type]
+    assert len(executed) == 1
+    assert "COALESCE(duration_ms, 0) <= 0" in executed[0][0]
+    assert executed[0][1] == (14_200, "wechat_channels", "v1")
+    assert commits == [True]
+
+
+def _mp4_box(box_type: bytes, payload: bytes) -> bytes:
+    import struct
+
+    return struct.pack(">I4s", 8 + len(payload), box_type) + payload
+
+
+def _make_mvhd(timescale: int, duration: int, *, version: int = 0) -> bytes:
+    import struct
+
+    if version == 0:
+        # version(1) + flags(3) + ctime(4) + mtime(4) + timescale(4) + duration(4)
+        payload = struct.pack(">B3sIIII", 0, b"\x00\x00\x00", 0, 0, timescale, duration)
+    else:
+        # version(1) + flags(3) + ctime(8) + mtime(8) + timescale(4) + duration(8)
+        payload = struct.pack(">B3sQQIQ", 1, b"\x00\x00\x00", 0, 0, timescale, duration)
+    return _mp4_box(b"mvhd", payload)
+
+
+def _make_range_connection(data: bytes):
+    requests: list[tuple[str, str, dict[str, str]]] = []
+
+    class RangeResponse:
+        def __init__(self, status: int, body: bytes, content_range: str | None) -> None:
+            self.status = status
+            self._body = body
+            self._pos = 0
+            self.headers = {} if content_range is None else {"Content-Range": content_range}
+
+        def read(self, size: int = -1) -> bytes:
+            if size < 0:
+                chunk = self._body[self._pos :]
+                self._pos = len(self._body)
+                return chunk
+            chunk = self._body[self._pos : self._pos + size]
+            self._pos += len(chunk)
+            return chunk
+
+    class RangeConnection:
+        def __init__(self) -> None:
+            self._resp: RangeResponse | None = None
+
+        def request(self, method: str, target: str, headers: dict[str, str]) -> None:
+            requests.append((method, target, dict(headers)))
+            rng = headers.get("Range", "")
+            assert rng.startswith("bytes=")
+            start_s, end_s = rng[6:].split("-", 1)
+            start, end = int(start_s), min(int(end_s), len(data) - 1)
+            chunk = data[start : end + 1]
+            self._resp = RangeResponse(206, chunk, f"bytes {start}-{end}/{len(data)}")
+
+        def getresponse(self) -> RangeResponse:
+            assert self._resp is not None
+            return self._resp
+
+        def close(self) -> None:
+            pass
+
+    def factory(*args: object) -> Any:
+        return RangeConnection()
+
+    return factory, requests
+
+
+def test_probe_remote_video_duration_faststart_and_referer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        viral_media.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    ftyp = _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom")
+    moov = _mp4_box(b"moov", _make_mvhd(1000, 18_420, version=0))
+    mp4 = ftyp + moov + _mp4_box(b"mdat", b"\x00" * 64)
+    factory, requests = _make_range_connection(mp4)
+    duration = viral_media.probe_remote_video_duration_ms(
+        "https://finder.example/video.mp4?token=abc",
+        extra_headers={"Referer": "https://channels.weixin.qq.com/"},
+        connection_factory=factory,
+    )
+    assert duration == 18_420
+    assert len(requests) == 1
+    assert requests[0][2]["Referer"] == "https://channels.weixin.qq.com/"
+    assert requests[0][2]["Range"].startswith("bytes=0-")
+
+
+def test_probe_remote_video_duration_handles_mvhd_v1_and_split_moov(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        viral_media.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    ftyp = _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom")
+    # 在 mvhd 前放一个较大的 free box，迫使 moov 跨越首包 Range 触发补读。
+    moov = _mp4_box(b"moov", _mp4_box(b"free", b"\x00" * 300) + _make_mvhd(600, 12_000, version=1))
+    mp4 = ftyp + moov + _mp4_box(b"mdat", b"\x00" * 64)
+    factory, requests = _make_range_connection(mp4)
+    duration = viral_media.probe_remote_video_duration_ms(
+        "https://finder.example/long-moov.mp4",
+        initial_bytes=64,
+        max_bytes=4096,
+        connection_factory=factory,
+    )
+    assert duration == 20_000
+    assert len(requests) == 2
+
+
+def test_probe_remote_video_duration_handles_tail_moov(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        viral_media.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    ftyp = _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom")
+    mdat = _mp4_box(b"mdat", b"\x00" * 1024)
+    moov = _mp4_box(b"moov", _make_mvhd(1000, 9_500, version=0))
+    mp4 = ftyp + mdat + moov
+    factory, requests = _make_range_connection(mp4)
+    duration = viral_media.probe_remote_video_duration_ms(
+        "https://finder.example/tail-moov.mp4",
+        initial_bytes=128,
+        max_bytes=4096,
+        connection_factory=factory,
+    )
+    assert duration == 9_500
+    assert len(requests) == 2
+
+
+def test_probe_remote_video_duration_blocks_private_host_and_bad_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        viral_media.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("127.0.0.1", 443))],
+    )
+
+    def forbidden(*args: object) -> Any:
+        raise AssertionError("private target must not open a connection")
+
+    assert (
+        viral_media.probe_remote_video_duration_ms(
+            "https://internal.example/v.mp4", connection_factory=forbidden
+        )
+        is None
+    )
+
+    monkeypatch.setattr(
+        viral_media.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    factory, _ = _make_range_connection(b"<html>error</html>")
+    assert (
+        viral_media.probe_remote_video_duration_ms(
+            "https://finder.example/not-mp4", connection_factory=factory
+        )
+        is None
+    )

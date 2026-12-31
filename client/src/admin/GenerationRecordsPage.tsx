@@ -211,8 +211,10 @@ export function GenerationRecordsPage({
       };
       const [response, nextSummary] = await Promise.all([
         getAdminGenerationRecords({ limit: PAGE_SIZE, offset, ...query }),
-        // 聚合拉不到时不能让列表一起报错：降级为「无聚合」，绝不用 0 冒充。
-        getAdminGenerationRecordSummary(query).catch(() => null),
+        // 客户详情不显示聚合。独立页面聚合失败时仍展示列表，不能用 0 冒充。
+        compact
+          ? null
+          : getAdminGenerationRecordSummary(query).catch(() => null),
       ]);
       if (requestId !== requestIdRef.current) {
         return;
@@ -234,7 +236,7 @@ export function GenerationRecordsPage({
         setLoading(false);
       }
     }
-  }, [filters, offset, initialUserId]);
+  }, [compact, filters, offset, initialUserId]);
 
   useEffect(() => {
     void loadRecords();

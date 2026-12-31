@@ -1,14 +1,21 @@
 import type {
+  BatchDelivery,
   CurrentUser,
+  GenerationBatch,
+  GenerationBatchListItem,
   GenerationVersion,
   IndependentCapabilities,
+  OralTaskRecord,
   OralVoiceLanguage,
   Project,
+  ReplicaPipelineListItem,
+  ReplicaPipelineStatus,
   SavedPromptItem,
   ScriptFromAudioTask,
 } from "../api";
 
 import type { WorkspaceShellProps } from "../workspace-shell";
+import type { CopyExtractionProgress } from "./copyExtractionProgress";
 
 export type StudioPage =
   | "workbench"
@@ -200,6 +207,8 @@ export type StudioTask = {
   /** 本批已落账的积分去向（实扣 / 退回）；旧服务端不返回时为 undefined。 */
   credits?: { charged: number; refunded: number };
   retryAction?: "archive-retry";
+  /** 口播成片可按需领取，任务列表只保留可用标记。 */
+  directOralResult?: boolean;
   title: string;
   type: "视频复刻" | "人物置换" | "视频生成" | "数字人口播";
   status:
@@ -213,44 +222,32 @@ export type StudioTask = {
     | "cancelled";
   /** 生成批次中已可交付（已归档或直链可用）的成片条数；口播任务不填。 */
   deliverableCount?: number;
+  quantity?: number | null;
+  canRegenerate?: boolean;
   /** 批次提交者；委派项目里可见他人提交的批次，但只有提交者本人能取消。 */
   createdByUserId?: string;
   progress?: number;
   /** 后台复刻主任务的真实阶段，不用虚构百分比。 */
   progressLabel?: string;
+  submissionUncertain?: boolean;
   progressStep?: number;
   progressTotal?: number;
   updatedAt?: string;
   /** 最近一次复刻列表取数确实失败；不用时间猜测断网。 */
   syncUnavailable?: boolean;
   sourceLabel?: string;
-  durationSeconds?: number;
+  durationSeconds?: number | null;
   sourceAssetId?: string;
   sourceFrameAssetId?: string;
-  feeSummary?: {
-    settledCredits: number;
-    reservedCredits: number;
-    newCredits: number;
-  };
-  failure?: { code: string; message: string; retryable: boolean };
-  firstFrame?: {
-    substage?: string;
-    generatedCount: number;
-    checkedCount: number;
-    passedCount: number;
-    reviewState?: string;
+  feeSummary?: ReplicaPipelineStatus["feeSummary"];
+  failure?: ReplicaPipelineStatus["failure"];
+  firstFrame?: NonNullable<ReplicaPipelineStatus["firstFrame"]> & {
     candidateAssetIds?: string[];
-    candidates?: Array<{
-      assetId: string;
-      state: "unchecked" | "passed" | "rejected";
-      issueCodes: string[];
-      issues: string[];
-    }>;
   };
   submitted: string;
   poster?: string;
   resultId?: string;
-  batchId?: string;
+  batchId?: string | null;
   /** 独立创作批次无项目归属（null）。 */
   projectId?: string | null;
   driverMode?: "text" | "audio";
@@ -269,7 +266,64 @@ export type StudioStats = {
   needs_attention: number;
   total_completed: number;
 };
-export type StudioData = {
+export type UploadedSource = {
+  projectId: string;
+  assetId: string;
+  durationSeconds?: number;
+  project?: Project;
+  asset?: StudioAsset;
+  analysisTaskId?: string;
+  analysisTaskStatus?: string;
+};
+
+export type PersonAssetLoad = {
+  assets: StudioAsset[];
+  errors: string[];
+  loaded: number;
+  total: number;
+};
+
+export type ReplicaFact = (ReplicaPipelineListItem | ReplicaPipelineStatus) & {
+  delivery?: ReplicaPipelineStatus["delivery"];
+  stageDetail?: ReplicaPipelineStatus["stageDetail"];
+  feeSummary?: ReplicaPipelineStatus["feeSummary"];
+  syncUnavailable?: boolean;
+  detailDelivery?: boolean;
+};
+
+// 精简交付缺少子任务 ID，只用于成片投影，列表保留原始归档和成本字段。
+// 投影按对象身份复用，进度、积分与交付变更都必须替换整个批次。
+type Snapshot<T> = T extends object
+  ? { readonly [K in keyof T]: Snapshot<T[K]> }
+  : T;
+export type BatchFact<T = GenerationBatch | GenerationBatchListItem> = Snapshot<
+  T & { delivery?: BatchDelivery }
+>;
+
+export type TaskFacts = {
+  batches?: BatchFact<GenerationBatchListItem>[];
+  replicas?: ReplicaFact[];
+  oral?: OralTaskRecord[];
+  // 深链接或面板刷新后仍在任务中心展示的批次，与当前列表按 ID 互斥。
+  details?: BatchFact[];
+  replicaUnavailable?: boolean;
+  // 轮询保持已展示任务的位置，只记录顺序，不复制任务字段。
+  order?: string[];
+  history?: boolean;
+  previews?: Record<
+    string,
+    {
+      batchId?: string | null;
+      previous?: string;
+      resultId: string;
+      generationTaskId?: string;
+    }
+  >;
+  hiddenReviewIds?: string[];
+};
+
+export type StudioStore = {
+  taskFacts?: TaskFacts;
   people: StudioPerson[];
   assets: StudioAsset[];
   /** 素材库图片（视频生成页首帧/尾帧/参考素材的素材库选择来源）。 */
@@ -277,7 +331,6 @@ export type StudioData = {
   videos: StudioVideo[];
   /** 独立的人工精选集合，普通榜单/解析结果不能替换它。 */
   homepageVideos?: StudioVideo[];
-  tasks: StudioTask[];
   projects: Project[];
   errors: string[];
   loading: boolean;
@@ -290,6 +343,10 @@ export type StudioData = {
     replicaTasks?: { nextCursor: string | null; total: number };
     oralTasks?: { loaded: number; total: number };
   };
+};
+export type StudioData = StudioStore & {
+  readonly tasks: readonly StudioTask[];
+  readonly generationBatches?: readonly BatchFact<GenerationBatchListItem>[];
 };
 export type StudioScript = {
   resultKind?: "extracted" | "rewritten" | "manual";
@@ -443,16 +500,6 @@ export type StudioPublishDraft = {
   /** ISO timestamp for a scheduled delivery; absent = publish immediately. */
   scheduledAt?: string;
 };
-export type StudioPublishAccount = {
-  id: string;
-  platform: "douyin" | "wechat_channels";
-  displayName: string;
-  status: "connected" | "invalid";
-  lastVerifiedAt: string | null;
-  errorMessage: string | null;
-  securitySdkRequired: boolean;
-  createdAt: string;
-};
 export type StudioState = {
   /** 自动复刻的分镜复核入口；仅影响当前项目的保存反馈。 */
   storyboardReviewProjectId?: string;
@@ -477,11 +524,6 @@ export type StudioState = {
   savedScripts: StudioScript[];
   favorites: string[];
   publishDrafts?: StudioPublishDraft[];
-  /**
-   * C5 第一阶段：云端发布账号（正式模式由档案页「发布账号」tab 自行加载）。
-   * 发布记录 publishRecords 属第二阶段，本轮不引入。
-   */
-  publishAccounts?: StudioPublishAccount[];
 };
 export type LivePanel =
   | "projects"
@@ -491,6 +533,12 @@ export type LivePanel =
   | "wallet"
   | "analysis";
 export type StudioContextValue = {
+  /** 在发起请求时捕获账号，换号或工作台卸载后旧回执失效。 */
+  captureAccount?: () => () => boolean;
+  /** 同一事件内读取刚写入的草稿，不等待 React 下一次渲染。 */
+  readDraft?: () => StudioDraft;
+  extractionProgress?: CopyExtractionProgress;
+  readHomepage?: typeof import("./live").loadViralVideos;
   requireLogin?: () => void;
   state: StudioState;
   data: StudioData;
@@ -511,7 +559,11 @@ export type StudioContextValue = {
     options?: { persistNow?: boolean },
   ) => void;
   patchState: (patch: Partial<StudioState>) => void;
-  updateData: (update: (data: StudioData) => StudioData) => void;
+  updateData: (
+    update: (
+      data: StudioStore,
+    ) => StudioStore & { tasks?: never; generationBatches?: never },
+  ) => void;
   notify: (message: string) => void;
   openPicker: (kind: PickerKind) => void;
   openLive: (

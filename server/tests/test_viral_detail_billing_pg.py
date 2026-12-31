@@ -696,6 +696,7 @@ def test_archived_customer_media_works_with_collection_disabled_without_source(
     )
     assert response.status_code == 200, response.text
     assert response.json()["cacheHit"] is True and response.json()["kind"] == "video"
+    assert response.json()["publicCache"] is True
     assert stored.key in response.json()["url"]
     assert response.json()["video"]["pushedAt"]
     assert response.json()["video"]["playUrl"] is None

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import os
 import secrets
 import time
@@ -49,6 +50,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from app.activation_code_service import (
     ACTIVATION_CODE_HMAC_KEY_ENV,
+    ActivationKeyError,
     compute_code_digest,
 )
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool
@@ -787,7 +789,7 @@ def customer_app(monkeypatch: pytest.MonkeyPatch, route_state: str) -> Iterator[
     monkeypatch.setenv("VIDEO_REPLICA_RATE_LIMIT_WINDOW_SECONDS", "300")
     # The anti-enumeration delay is monkeypatched to a no-op in the fast
     # route cases; its constant-cost property has its own unit test above.
-    monkeypatch.setattr("app.activation_code_routes.apply_anti_enumeration_delay", lambda: None)
+    monkeypatch.setattr("app.security_rate_limit.apply_anti_enumeration_delay", lambda: None)
     yield app
 
 
@@ -879,6 +881,69 @@ def test_unified_rejection_records_failure(client: TestClient) -> None:
         assert "XS04" not in str(row[1])
 
 
+@pytest.mark.parametrize("channel", ["activation", "pairing"])
+@pytest.mark.parametrize("audit_fails", [False, True])
+def test_code_rejection_audit_and_delay(
+    customer_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    channel: str,
+    audit_fails: bool,
+) -> None:
+    from app import activation_code_routes, customer_device_routes, security_rate_limit
+
+    customer_app.include_router(customer_device_routes.router)
+    route = activation_code_routes if channel == "activation" else customer_device_routes
+    path = ACTIVATE_PATH if channel == "activation" else "/api/customer/devices/enroll"
+    monkeypatch.setenv("VIDEO_REPLICA_RATE_LIMIT_FAILURE_ALERT_THRESHOLD", "1")
+    delays: list[None] = []
+    monkeypatch.setattr(
+        security_rate_limit, "apply_anti_enumeration_delay", lambda: delays.append(None)
+    )
+    if audit_fails:
+
+        def fail_write(*args: object, **kwargs: object) -> None:
+            raise psycopg.OperationalError("audit unavailable")
+
+        monkeypatch.setattr(security_rate_limit, "record_auth_failure", fail_write)
+
+    with TestClient(customer_app) as client:
+        response = client.post(
+            path,
+            json=_activate_body(),
+            headers={IDEMPOTENCY_KEY_HEADER: "idem-audit"},
+        )
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == f"{channel.upper()}_UNAVAILABLE"
+    assert delays == [None]
+    with psycopg.connect(_t15_dsn()) as conn:
+        rows = conn.execute(f"SELECT dimension, identifier FROM {FAILURES_TABLE}").fetchall()
+    messages = [(r.levelno, r.getMessage()) for r in caplog.records if r.name == route.__name__]
+    if audit_fails:
+        assert rows == []
+        assert (logging.WARNING, "security failure audit unavailable") in messages
+    else:
+        assert len(rows) == 1 and rows[0][0] == "activate:code"
+        assert UNKNOWN_CODE not in rows[0][1]
+        alert = f"security alert: {channel} code-side failures crossed the alert threshold"
+        assert (logging.ERROR, f"{alert} (window=300s threshold=1)") in messages
+
+
+def test_activation_distinguishes_invalid_current_and_retained_device_keys(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "VIDEO_REPLICA_DEVICE_FINGERPRINT_HMAC_KEY"
+    monkeypatch.setenv(f"{key}_V2", "short")
+    response = _activate(client, UNKNOWN_CODE, "fp-current", "current")
+    assert isinstance(response, Response)
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "ACTIVATION_KEYS_UNAVAILABLE"
+    monkeypatch.setenv(f"{key}_V2", TEST_FINGERPRINT_KEY)
+    monkeypatch.setenv(key, "short")
+    with pytest.raises(ActivationKeyError, match=key):
+        _activate(client, UNKNOWN_CODE, "fp-retained", "retained")
+
+
 def test_unified_rejection_applies_anti_enumeration_delay(
     monkeypatch: pytest.MonkeyPatch, route_state: str
 ) -> None:
@@ -888,9 +953,9 @@ def test_unified_rejection_applies_anti_enumeration_delay(
     def _fake_delay() -> None:
         calls.append(time.perf_counter())
 
-    from app import activation_code_routes
+    from app import activation_code_routes, security_rate_limit
 
-    monkeypatch.setattr(activation_code_routes, "apply_anti_enumeration_delay", _fake_delay)
+    monkeypatch.setattr(security_rate_limit, "apply_anti_enumeration_delay", _fake_delay)
     app = FastAPI()
     app.include_router(activation_code_routes.router)
     monkeypatch.setenv(DATABASE_URL_ENV, route_state)

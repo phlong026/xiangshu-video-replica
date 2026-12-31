@@ -1,10 +1,13 @@
 .account-access {
   min-height: 100dvh;
-  background: #090a0c;
+  --access-gutter: max(6vw, calc((100% - 1160px) / 2));
+  background: radial-gradient(ellipse at 20% 40%, #271f13 0%, #0b0c0e 58%);
   color: #f5f5f5;
   display: grid;
-  grid-template-columns: 44% 56%;
-  padding: 7.3vh 6.5vw;
+  grid-template-columns: minmax(0, 1fr) minmax(420px, 1fr);
+  align-items: center;
+  gap: clamp(32px, 6vw, 96px);
+  padding: 72px var(--access-gutter) 40px;
   position: relative;
   box-sizing: border-box;
   font-family: "Microsoft YaHei", sans-serif;
@@ -12,6 +15,7 @@
 .account-access button,
 .account-access input {
   font: inherit;
+  box-sizing: border-box;
 }
 .account-access button {
   cursor: pointer;
@@ -21,7 +25,7 @@
   cursor: wait;
 }
 .account-access button:focus-visible {
-  outline: 2px solid #f4c450;
+  outline: 2px solid var(--brand-accent, #f4c450);
   outline-offset: 4px;
 }
 .account-access .account-field input:focus-visible {
@@ -29,19 +33,20 @@
 }
 .account-access-home {
   position: absolute;
-  right: 5.5vw;
-  top: 4.7vh;
+  right: var(--access-gutter);
+  top: 24px;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
+  padding: 8px 0;
   border: 0;
   background: transparent;
   color: #eee;
-  font-size: var(--font-subtitle);
+  font-size: var(--font-label);
 }
 .account-access-story {
-  border-right: 1px solid #4d473b;
-  padding: 3vh 4vw 3vh 0;
+  min-width: 0;
+  gap: 52px;
   display: flex;
   flex-direction: column;
 }
@@ -52,25 +57,24 @@
   white-space: nowrap;
 }
 .account-official-brand img {
-  width: min(23vw, 315px);
+  width: 68px;
   height: auto;
   object-fit: contain;
   filter: invert(1) grayscale(1) sepia(1) saturate(3) hue-rotate(355deg);
   mix-blend-mode: screen;
 }
 .account-official-brand span {
-  color: #f4c450;
+  color: var(--brand-accent, #f4c450);
   font-size: clamp(16px, 2vw, 24px);
   border-left: 1px solid #746139;
   padding-left: 18px;
   font-weight: 700;
 }
 .account-access-message {
-  margin: auto 0;
-  padding-bottom: 1vh;
+  margin: 0;
 }
 .account-access-message h1 {
-  font-size: clamp(28px, 3.5vw, 32px);
+  font-size: clamp(32px, 3.6vw, 52px);
   line-height: 1.42;
   font-weight: 750;
   letter-spacing: 1px;
@@ -78,52 +82,68 @@
 }
 .account-access-message i {
   display: block;
-  width: 92px;
-  height: 5px;
-  background: #f4c450;
-  margin: 32px 0;
+  width: 64px;
+  height: 3px;
+  background: var(--brand-primary, #f4c450);
+  margin: 24px 0;
 }
 .account-access-message p {
   color: #a6a6aa;
-  font-size: clamp(16px, 2vw, 24px);
-  font-weight: 600;
+  font-size: var(--font-subtitle);
+  font-weight: 500;
+  margin: 0;
 }
 .account-access-form-panel {
-  width: min(100%, 590px);
+  width: min(100%, 540px);
   box-sizing: border-box;
-  margin: auto;
-  padding: 55px 0 25px 5vw;
+  justify-self: end;
+  padding: clamp(24px, 3vw, 40px);
+  border: 1px solid #39342a;
+  border-radius: 16px;
+  background: #141517;
+  box-shadow: 0 18px 54px #0004;
+}
+.account-access-form-panel form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+}
+.account-access-form-panel
+  form
+  > :not(.account-remember, .account-remember + .account-forgot-row) {
+  grid-column: 1 / -1;
 }
 .account-access-form-panel h2 {
   font-size: clamp(24px, 3.7vw, 32px);
   line-height: 1.2;
-  margin: 0 0 14px;
+  margin: 0 0 8px;
 }
 .account-access-subtitle {
   color: #a3a3a8;
-  font-size: clamp(16px, 1.9vw, 24px);
-  margin: 0 0 40px;
+  font-size: var(--font-body);
+  line-height: 1.6;
+  margin: 0 0 4px;
 }
-.account-access-form-panel label {
+.account-access-form-panel label:not(.account-remember) {
   display: block;
-  font-size: var(--font-subtitle);
-  margin: 26px 0 12px;
+  font-size: var(--font-body);
+  margin: 16px 0 8px;
   font-weight: 600;
 }
 .account-field {
   display: flex;
   align-items: center;
-  gap: 15px;
-  background: #101216;
-  border: 1px solid #626772;
-  border-radius: 10px;
-  height: 64px;
-  padding: 0 18px;
+  gap: 12px;
+  background: #0d0e10;
+  border: 1px solid #48494e;
+  border-radius: 8px;
+  height: 48px;
+  padding: 0 14px;
   box-sizing: border-box;
   color: #a5a6ab;
 }
 .account-field:focus-within {
-  border-color: #f4c450;
+  border-color: var(--brand-accent, #f4c450);
 }
 .account-field input {
   width: 100%;
@@ -133,7 +153,7 @@
   color: #f6f6f6;
   height: 100%;
   outline: none;
-  font-size: var(--font-subtitle);
+  font-size: var(--font-body);
   padding: 0;
   border-radius: 0;
 }
@@ -153,7 +173,7 @@
 }
 .account-field-help {
   display: block;
-  margin-top: 9px;
+  margin-top: 6px;
   color: #a6a6ad;
   font-size: var(--font-caption);
 }
@@ -163,14 +183,16 @@
   grid-template-columns: auto 1fr;
   align-items: center;
   gap: 4px 10px;
-  margin: 4px 0 18px;
+  grid-column: 1;
+  margin: 16px 0 0;
+  line-height: 24px;
   cursor: pointer;
   font-size: 14px;
 }
 .account-remember input {
   width: 16px;
   height: 16px;
-  accent-color: #e5aa36;
+  accent-color: var(--brand-primary, #e5aa36);
   margin: 0;
 }
 .account-remember small {
@@ -179,42 +201,47 @@
   font-size: 12px;
   line-height: 1.6;
 }
-/* 「忘记密码？」：登录表单里的次一级动作，右对齐在记住密码下方。 */
+/* 登录时和记住密码同排，重置密码时独占一行。 */
 .account-forgot-row {
   text-align: right;
-  margin: -6px 0 6px;
+  margin: 16px 0 0;
+}
+.account-remember + .account-forgot-row {
+  grid-column: 2;
 }
 .account-forgot {
   border: 0;
   background: transparent;
   color: #bfc0c5;
   font-size: var(--font-label);
-  padding: 6px;
+  padding: 2px 0;
+  line-height: 20px;
 }
 
 .account-submit {
   display: block;
   width: 100%;
-  height: 62px;
-  margin-top: 40px;
-  border: 1px solid #f9d574;
+  height: 48px;
+  margin-top: 22px;
+  padding: 0;
+  border: 1px solid var(--brand-accent, #f9d574);
   border-radius: 10px;
-  background: #f4c450;
-  color: #151109;
+  background: var(--brand-primary, #f4c450);
+  color: var(--brand-ink, #151109);
   font-size: var(--font-section);
   font-weight: 700;
 }
 .account-submit:hover {
-  background: #ffd771;
+  background: var(--brand-primary, #ffd771);
 }
 .account-switch {
   text-align: center;
-  font-size: var(--font-section);
+  font-size: var(--font-body);
   color: #a7a7ad;
-  margin: 30px 0;
+  margin: 16px 0 0;
 }
 .account-switch button {
-  color: #f4c450;
+  color: var(--brand-accent, #f4c450);
   background: none;
   border: 0;
   font-weight: 650;
@@ -224,11 +251,12 @@
 .account-access-footer {
   text-align: center;
   color: #99999f;
-  font-size: var(--font-body);
-  margin: 32px 0 0;
+  font-size: var(--font-caption);
+  margin: 10px 0 0;
 }
 .account-error {
   color: #ffaca6;
+  margin: 12px 0 0;
   line-height: 1.6;
 }
 .account-conflict {
@@ -240,7 +268,7 @@
 }
 .account-conflict button {
   background: #28241a;
-  color: #f4c450;
+  color: var(--brand-accent, #f4c450);
   border: 1px solid #6a5528;
   border-radius: 5px;
   padding: 8px 12px;
@@ -248,15 +276,14 @@
 }
 @media (max-width: 900px) {
   .account-access {
-    grid-template-columns: 1fr;
-    padding: 90px 28px 40px;
-  }
-  .account-access-story {
-    border: 0;
-    padding: 0;
+    --access-gutter: max(20px, calc((100% - 540px) / 2));
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 24px;
+    padding: 24px var(--access-gutter);
   }
   .account-official-brand img {
-    width: 210px;
+    width: 42px;
   }
   .account-official-brand span {
     font-size: var(--font-section);
@@ -265,31 +292,25 @@
     display: none;
   }
   .account-access-form-panel {
-    padding: 50px 0 0;
-    margin: 0 auto;
+    padding: 24px;
   }
   .account-access-home {
-    top: 25px;
-    right: 28px;
+    top: 28px;
   }
 }
 @media (max-width: 420px) {
-  .account-access {
-    padding-left: 20px;
-    padding-right: 20px;
-  }
   .account-official-brand {
     gap: 10px;
   }
-  .account-official-brand img {
-    width: 190px;
+  .account-access-form-panel {
+    padding: 20px;
   }
   .account-official-brand span {
     padding-left: 10px;
     font-size: var(--font-subtitle);
   }
   .account-field {
-    height: 58px;
+    height: 46px;
   }
 }
 
@@ -298,9 +319,44 @@
 .account-access .account-forgot:hover,
 .account-access .account-access-home:hover {
   background: transparent;
-  color: #ffe09a;
+  color: var(--brand-accent, #ffe09a);
 }
 .account-access .account-switch button:hover {
   text-decoration: underline;
   text-underline-offset: 5px;
+}
+
+.account-access-message,
+.account-official-brand .brand-logo + span,
+.company-check,
+.company-check button {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.account-official-brand .brand-logo {
+  flex: none;
+  height: 68px;
+}
+.company-check button + button {
+  margin-top: 12px;
+}
+@media (max-width: 900px) {
+  .account-official-brand:has(.brand-logo) {
+    padding-right: 116px;
+  }
+  .account-official-brand .brand-logo {
+    height: 42px;
+  }
+  .account-access-story:has(.brand-logo) {
+    gap: 12px;
+  }
+  .account-access-story:has(.brand-logo) .account-access-message {
+    display: block;
+  }
+  .account-access-story:has(.brand-logo) h1 {
+    font-size: var(--font-section);
+  }
+  .account-access-story:has(.brand-logo) i {
+    margin: 10px 0;
+  }
 }

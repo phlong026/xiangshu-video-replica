@@ -35,14 +35,13 @@ import base64
 import json
 import os
 import secrets
-import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import psycopg
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pg_test_kit import password_admin_session, require_pg_or_explicit_skip
 
@@ -283,12 +282,14 @@ def _insert_training_material(
     storage_uri: str | None,
     remote_file_id: str | None,
 ) -> None:
+    # 历史存储行的可见性已在新迁移中统一置 0（待补网址）；插入夹具同样带上，
+    # 满足「无跳转网址不可上架」的数据库约束。
     raw.execute(
         "INSERT INTO training_materials "
         "(id,title,description,kind,object_key,storage_uri,remote_file_id,content_type,"
-        "file_suffix,size_bytes,sha256,tags,created_by_user_id) "
+        "file_suffix,size_bytes,sha256,tags,visible,created_by_user_id) "
         "VALUES (%s,'配置保护测试','','doc',%s,%s,%s,'application/pdf','.pdf',12,%s,"
-        "'[]'::jsonb,'admin_u')",
+        "'[]'::jsonb,0,'admin_u')",
         (
             material_id,
             f"training-materials/{material_id}/file.pdf",
@@ -299,19 +300,20 @@ def _insert_training_material(
     )
 
 
-def test_cos_settings_allow_unused_destination_and_used_secret_rotation(route_state: str) -> None:
-    changed_destination = {**_COS_CONFIG, "bucket": "unused-bucket", "region": "ap-beijing"}
-    _save_cos(route_state, changed_destination)
+def test_cos_settings_allow_secret_rotation(route_state: str) -> None:
+    """同一目的地轮换访问密钥始终允许。"""
+    destination = {**_COS_CONFIG, "bucket": "training-bucket", "region": "ap-beijing"}
+    _save_cos(route_state, destination)
     with psycopg.connect(route_state) as raw:
         _insert_training_material(
             raw,
             "cos-secret-rotation",
-            storage_uri="cos://unused-bucket/training-materials/cos-secret-rotation/file.pdf",
+            storage_uri="cos://training-bucket/training-materials/cos-secret-rotation/file.pdf",
             remote_file_id=None,
         )
 
     rotated = {
-        **changed_destination,
+        **destination,
         "access_key_id": "rotated-cos-id",
         "secret_access_key": "rotated-cos-secret",
     }
@@ -327,66 +329,29 @@ def test_cos_settings_allow_unused_destination_and_used_secret_rotation(route_st
         {"region": "ap-beijing"},
     ],
 )
-def test_cos_settings_reject_used_destination_change_atomically(
+def test_cos_settings_allow_destination_change_after_storage_retirement(
     route_state: str, changes: dict[str, str]
 ) -> None:
+    """培训素材库改用外链后，历史存储行不再冻结 COS 桶名/地域。"""
     _save_cos(route_state, dict(_COS_CONFIG))
     with psycopg.connect(route_state) as raw:
         _insert_training_material(
             raw,
-            "cos-bound",
-            storage_uri="cos://training-bucket/training-materials/cos-bound/file.pdf",
+            "cos-legacy-row",
+            storage_uri="cos://training-bucket/training-materials/cos-legacy-row/file.pdf",
             remote_file_id=None,
         )
 
-    with pytest.raises(ValueError, match="不能修改存储桶或地域"):
-        _save_cos(route_state, {**_COS_CONFIG, **changes})
+    changed = {**_COS_CONFIG, **changes}
+    _save_cos(route_state, changed)
     with psycopg.connect(route_state) as raw:
-        assert _settings_repo(raw).load_provider_config("cos") == _COS_CONFIG
+        assert _settings_repo(raw).load_provider_config("cos") == changed
 
 
-def test_cos_settings_wait_for_upload_commit_before_destination_change(route_state: str) -> None:
-    _save_cos(route_state, dict(_COS_CONFIG))
-    upload = psycopg.connect(route_state)
-    upload.execute("SELECT provider FROM provider_settings WHERE provider = 'cos' FOR SHARE")
-
-    started = threading.Event()
-    finished = threading.Event()
-    failures: list[Exception] = []
-
-    def change_destination() -> None:
-        started.set()
-        try:
-            _save_cos(route_state, {**_COS_CONFIG, "bucket": "racing-bucket"})
-        except Exception as exc:  # noqa: BLE001 - thread returns the exact business failure.
-            failures.append(exc)
-        finally:
-            finished.set()
-
-    worker = threading.Thread(target=change_destination)
-    worker.start()
-    assert started.wait(1)
-    assert not finished.wait(0.2), "settings save must wait behind the upload FOR SHARE lock"
-    _insert_training_material(
-        upload,
-        "cos-racing-upload",
-        storage_uri="cos://training-bucket/training-materials/cos-racing-upload/file.pdf",
-        remote_file_id=None,
-    )
-    upload.commit()
-    upload.close()
-    assert finished.wait(3)
-    worker.join(timeout=1)
-    assert len(failures) == 1
-    assert isinstance(failures[0], ValueError)
-    assert "不能修改存储桶或地域" in str(failures[0])
-    with psycopg.connect(route_state) as raw:
-        assert _settings_repo(raw).load_provider_config("cos") == _COS_CONFIG
-
-
-def test_pan123_guard_counts_only_legacy_remote_bindings(
+def test_pan123_guard_allows_account_change_after_storage_retirement(
     route_state: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """培训素材不再绑定网盘账号：历史 remote_file_id 行不再阻止更换 client_id。"""
     monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", TEST_SETTINGS_KEY)
     first = {
         "client_id": "old-client",
@@ -401,26 +366,16 @@ def test_pan123_guard_counts_only_legacy_remote_bindings(
         repo.save_provider_config("pan123", first, actor_user_id="admin_u")
         _insert_training_material(
             raw,
-            "cos-is-not-pan",
-            storage_uri="cos://training-bucket/training-materials/cos-is-not-pan/file.pdf",
-            remote_file_id=None,
-        )
-        enforce_pan123_config_guard(repo.conn, second)
-        repo.save_provider_config("pan123", second, actor_user_id="admin_u")
-
-    with psycopg.connect(route_state) as raw:
-        repo = _settings_repo(raw)
-        _insert_training_material(
-            raw,
             "legacy-pan-binding",
             storage_uri=None,
             remote_file_id="legacy-file-id",
         )
-        with pytest.raises(HTTPException) as excinfo:
-            enforce_pan123_config_guard(repo.conn, {**second, "client_id": "third-client"})
-        assert excinfo.value.status_code == 422
-        assert "历史素材" in str(excinfo.value.detail["message"])
-        assert "清空" not in str(excinfo.value.detail["message"])
+        # 护栏不再因历史素材行拒绝换号；同事务保存成功。
+        enforce_pan123_config_guard(repo.conn, second)
+        repo.save_provider_config("pan123", second, actor_user_id="admin_u")
+
+    with psycopg.connect(route_state) as raw:
+        assert _settings_repo(raw).load_provider_config("pan123") == second
 
 
 def test_paid_probe_requires_the_write_contract(

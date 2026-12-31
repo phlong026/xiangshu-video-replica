@@ -12,7 +12,6 @@ import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Literal
-from uuid import uuid4
 
 import psycopg
 from fastapi import APIRouter, Form, Request, Response, UploadFile
@@ -23,6 +22,7 @@ from app.admin_write_contract import (
     AdminWriteContract,
     http_error,
     require_write_contract,
+    write_admin_audit,
     write_with_idempotency,
 )
 from app.db_portable import BusinessConnection
@@ -129,6 +129,8 @@ def upload_viral_video(
     if not width or not height:
         raise http_error(422, "VIRAL_UPLOAD_INVALID", "文件中没有可用的视频画面。")
     try:
+        # 这份归档是客户做复刻的参考素材，不需要 4K：收在 1080p 档，免得管理员传一个
+        # 4K 片就把 API 容器（上限 2048m）打爆。预设保持 medium，不放大归档体积。
         normalized = normalize_generated_video(
             content,
             target_width=width + width % 2,
@@ -136,6 +138,7 @@ def upload_viral_video(
             max_bytes=MAX_UPLOAD_BYTES,
             max_duration_seconds=None,
             allow_mov=True,
+            cap_within_hd=True,
         )
     except MediaValidationFailed as exc:
         raise http_error(
@@ -232,15 +235,13 @@ def upload_viral_video(
                 "VIRAL_VIDEO_UNAVAILABLE",
                 "该视频已下架或已删除，无法重新上架；请先恢复或更换文件后重试。",
             )
-        raw.execute(
-            "INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json) "
-            "VALUES(%s,%s,'viral_video.admin_upload','viral_video',%s,%s)",
-            (
-                str(uuid4()),
-                actor.user_id,
-                f"{platform}:{video_id}",
-                json.dumps({"reason": body.reason, "request_id": request_id}),
-            ),
+        write_admin_audit(
+            raw,
+            actor_user_id=actor.user_id,
+            action="viral_video.admin_upload",
+            entity_type="viral_video",
+            entity_id=f"{platform}:{video_id}",
+            metadata=json.dumps({"reason": body.reason, "request_id": request_id}),
         )
         return {
             "platform": platform,

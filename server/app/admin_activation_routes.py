@@ -38,6 +38,7 @@ import logging
 import os
 import uuid
 from datetime import UTC, datetime
+from typing import Literal
 
 import psycopg
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -69,6 +70,7 @@ from app.admin_write_contract import (
     REPLAY_HEADER,
     REQUEST_ID_HEADER,
     AdminWriteContract,
+    write_admin_audit,
 )
 from app.admin_write_contract import (
     begin_idempotent_write as _begin_idempotent_write,
@@ -237,26 +239,22 @@ def create_activation_code_batch(
         # 批次铸造是"凭空造码"的起点，与 archive/reveal 同属不能只留在业务表的
         # 动作（031 download-audit 先例）。批次行本身只回答"造了什么"，这里回答
         # "谁在什么时候按什么理由造的"，供审计中心统一 UNION 查询。
-        conn.execute(
-            "INSERT INTO audit_logs "
-            "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-            "VALUES (%s, %s, 'admin.activation_code_batch.created', "
-            "'activation_code_batch', %s, %s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                batch_id,
-                json.dumps(
-                    {
-                        "request_id": request_id,
-                        "reason": body.reason.strip(),
-                        "quantity": body.quantity,
-                        "face_value_fen": body.face_value_fen,
-                        "credits": body.credits,
-                    },
-                    ensure_ascii=True,
-                    sort_keys=True,
-                ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="admin.activation_code_batch.created",
+            entity_type="activation_code_batch",
+            entity_id=batch_id,
+            metadata=json.dumps(
+                {
+                    "request_id": request_id,
+                    "reason": body.reason.strip(),
+                    "quantity": body.quantity,
+                    "face_value_fen": body.face_value_fen,
+                    "credits": body.credits,
+                },
+                ensure_ascii=True,
+                sort_keys=True,
             ),
         )
         logger.info(
@@ -647,6 +645,74 @@ def _transition_error(current: str, target: str) -> HTTPException:
     )
 
 
+def _transition_activation_code(
+    code_id: str,
+    target: Literal["SUSPENDED", "ACTIVE", "REVOKED"],
+    body: AdminWriteContract,
+    request: Request,
+    response: Response,
+    actor: CustomerWriter,
+) -> dict[str, object]:
+    def business(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
+        row = _locked_code_status(conn, code_id, "status, bound_user_id")
+        if row is None:
+            raise _http(404, "CODE_NOT_FOUND", "Unknown activation code.")
+        current, bound_user_id = str(row[0]), row[1]
+        try:
+            assert_code_transition(current, target)
+        except InvalidCodeTransitionError as exc:
+            raise _transition_error(current, target) from exc
+
+        if target == "ACTIVE":
+            # 未绑定的暂停码不能通过恢复绕过激活。
+            if bound_user_id is None:
+                raise _http(409, "CODE_NOT_ACTIVATED", "Only an activated code can be resumed.")
+            conn.execute(
+                "UPDATE activation_codes SET status = 'ACTIVE', suspended_at = NULL WHERE id = %s",
+                (code_id,),
+            )
+        elif target == "SUSPENDED":
+            conn.execute(
+                "UPDATE activation_codes SET status = 'SUSPENDED', suspended_at = %s WHERE id = %s",
+                (_now_iso(), code_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE activation_codes SET status = 'REVOKED', revoked_at = %s WHERE id = %s",
+                (_now_iso(), code_id),
+            )
+
+        event = "RESUMED" if target == "ACTIVE" else target
+        _record_code_event(
+            conn,
+            code_id=code_id,
+            event=event,
+            actor_user_id=actor.user_id,
+            reason=body.reason.strip(),
+            request_id=request_id,
+        )
+        # 暂停和撤销必须在同一事务中使绑定用户的服务端会话失效。
+        if bound_user_id is not None and target != "ACTIVE":
+            revoke_session(
+                conn,
+                user_id=str(bound_user_id),
+                actor_user_id=actor.user_id,
+                reason=REASON_CODE_SUSPENDED if target == "SUSPENDED" else REASON_CODE_REVOKED,
+                request_id=request_id,
+                now_iso=_transaction_now_iso(conn),
+            )
+        logger.info(
+            "activation code %s: code=%s actor=%s request=%s",
+            event.lower(),
+            code_id,
+            actor.user_id,
+            request_id,
+        )
+        return {"code_id": code_id, "status": target, "request_id": request_id}
+
+    return _write_with_idempotency(request, response, actor, body, business)
+
+
 @router.post("/activation-codes/{code_id}/suspend")
 def suspend_activation_code(
     code_id: str,
@@ -657,53 +723,7 @@ def suspend_activation_code(
 ) -> dict[str, object]:
     """Suspend a delivered code (operator side state, frozen matrix)."""
 
-    def business(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
-        code_row = _locked_code_status(conn, code_id, "status, bound_user_id")
-        if code_row is None:
-            raise _http(404, "CODE_NOT_FOUND", "Unknown activation code.")
-        current = str(code_row[0])
-        try:
-            assert_code_transition(current, "SUSPENDED")
-        except InvalidCodeTransitionError as exc:
-            raise _transition_error(current, "SUSPENDED") from exc
-        bound_user_id = code_row[1]
-        reason = body.reason.strip()
-        conn.execute(
-            "UPDATE activation_codes SET status = 'SUSPENDED', suspended_at = %s WHERE id = %s",
-            (_now_iso(), code_id),
-        )
-        _record_code_event(
-            conn,
-            code_id=code_id,
-            event="SUSPENDED",
-            actor_user_id=actor.user_id,
-            reason=reason,
-            request_id=request_id,
-        )
-        # T20 / SES-03 revocation propagation: the suspension terminates the
-        # bound customer's live session in the same transaction — epoch bump,
-        # lease in the past, a LOGOUT event naming this operator and the
-        # code_suspended reason (deleting only the client token never counts
-        # as a server-side revocation). A never-activated code carries no
-        # user and no session: nothing to propagate.
-        if bound_user_id is not None:
-            revoke_session(
-                conn,
-                user_id=str(bound_user_id),
-                actor_user_id=actor.user_id,
-                reason=REASON_CODE_SUSPENDED,
-                request_id=request_id,
-                now_iso=_transaction_now_iso(conn),
-            )
-        logger.info(
-            "activation code suspended: code=%s actor=%s request=%s",
-            code_id,
-            actor.user_id,
-            request_id,
-        )
-        return {"code_id": code_id, "status": "SUSPENDED", "request_id": request_id}
-
-    return _write_with_idempotency(request, response, actor, body, business, success_status=200)
+    return _transition_activation_code(code_id, "SUSPENDED", body, request, response, actor)
 
 
 @router.post("/activation-codes/{code_id}/resume")
@@ -716,46 +736,7 @@ def resume_activation_code(
 ) -> dict[str, object]:
     """Resume a suspended, activated code (the matrix has no back-to-ISSUED edge)."""
 
-    def business(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
-        code_row = _locked_code_status(conn, code_id, "status, bound_user_id")
-        if code_row is None:
-            raise _http(404, "CODE_NOT_FOUND", "Unknown activation code.")
-        current = str(code_row[0])
-        try:
-            assert_code_transition(current, "ACTIVE")
-        except InvalidCodeTransitionError as exc:
-            raise _transition_error(current, "ACTIVE") from exc
-        if code_row[1] is None:
-            # A never-activated suspended code cannot resume: the frozen
-            # matrix has no SUSPENDED -> ISSUED edge, so only a bound code
-            # may come back to ACTIVE.
-            raise _http(
-                409,
-                "CODE_NOT_ACTIVATED",
-                "Only an activated code can be resumed.",
-            )
-        reason = body.reason.strip()
-        conn.execute(
-            "UPDATE activation_codes SET status = 'ACTIVE', suspended_at = NULL WHERE id = %s",
-            (code_id,),
-        )
-        _record_code_event(
-            conn,
-            code_id=code_id,
-            event="RESUMED",
-            actor_user_id=actor.user_id,
-            reason=reason,
-            request_id=request_id,
-        )
-        logger.info(
-            "activation code resumed: code=%s actor=%s request=%s",
-            code_id,
-            actor.user_id,
-            request_id,
-        )
-        return {"code_id": code_id, "status": "ACTIVE", "request_id": request_id}
-
-    return _write_with_idempotency(request, response, actor, body, business, success_status=200)
+    return _transition_activation_code(code_id, "ACTIVE", body, request, response, actor)
 
 
 @router.post("/activation-codes/{code_id}/revoke")
@@ -768,50 +749,7 @@ def revoke_activation_code(
 ) -> dict[str, object]:
     """Revoke a code permanently (terminal state, binding kept for audit)."""
 
-    def business(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
-        code_row = _locked_code_status(conn, code_id, "status, bound_user_id")
-        if code_row is None:
-            raise _http(404, "CODE_NOT_FOUND", "Unknown activation code.")
-        current = str(code_row[0])
-        try:
-            assert_code_transition(current, "REVOKED")
-        except InvalidCodeTransitionError as exc:
-            raise _transition_error(current, "REVOKED") from exc
-        bound_user_id = code_row[1]
-        reason = body.reason.strip()
-        conn.execute(
-            "UPDATE activation_codes SET status = 'REVOKED', revoked_at = %s WHERE id = %s",
-            (_now_iso(), code_id),
-        )
-        _record_code_event(
-            conn,
-            code_id=code_id,
-            event="REVOKED",
-            actor_user_id=actor.user_id,
-            reason=reason,
-            request_id=request_id,
-        )
-        # T20 / SES-03 revocation propagation: the revocation terminates the
-        # bound customer's live session in the same transaction, exactly like
-        # the suspension above but with the terminal code_revoked reason.
-        if bound_user_id is not None:
-            revoke_session(
-                conn,
-                user_id=str(bound_user_id),
-                actor_user_id=actor.user_id,
-                reason=REASON_CODE_REVOKED,
-                request_id=request_id,
-                now_iso=_transaction_now_iso(conn),
-            )
-        logger.info(
-            "activation code revoked: code=%s actor=%s request=%s",
-            code_id,
-            actor.user_id,
-            request_id,
-        )
-        return {"code_id": code_id, "status": "REVOKED", "request_id": request_id}
-
-    return _write_with_idempotency(request, response, actor, body, business, success_status=200)
+    return _transition_activation_code(code_id, "REVOKED", body, request, response, actor)
 
 
 @router.post("/activation-codes/{code_id}/archive")
@@ -838,19 +776,16 @@ def archive_activation_code(
             "UPDATE activation_codes SET archived_at = %s WHERE id = %s",
             (archived_at, code_id),
         )
-        conn.execute(
-            "INSERT INTO audit_logs "
-            "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-            "VALUES (%s, %s, 'admin.activation_code.archived', 'activation_code', %s, %s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                code_id,
-                json.dumps(
-                    {"request_id": request_id, "reason": reason},
-                    ensure_ascii=True,
-                    sort_keys=True,
-                ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="admin.activation_code.archived",
+            entity_type="activation_code",
+            entity_id=code_id,
+            metadata=json.dumps(
+                {"request_id": request_id, "reason": reason},
+                ensure_ascii=True,
+                sort_keys=True,
             ),
         )
         logger.info(
@@ -982,20 +917,16 @@ def reveal_activation_code(
                 "request_id": request_id,
             }
             if placeholder is not None:
-                conn.execute(
-                    "INSERT INTO audit_logs "
-                    "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-                    "VALUES (%s, %s, %s, 'activation_code', %s, %s)",
-                    (
-                        str(uuid.uuid4()),
-                        actor.user_id,
-                        "admin.activation_code.revealed",
-                        code_id,
-                        json.dumps(
-                            {"request_id": request_id, "reason": reason},
-                            ensure_ascii=True,
-                            sort_keys=True,
-                        ),
+                write_admin_audit(
+                    conn,
+                    actor_user_id=actor.user_id,
+                    action="admin.activation_code.revealed",
+                    entity_type="activation_code",
+                    entity_id=code_id,
+                    metadata=json.dumps(
+                        {"request_id": request_id, "reason": reason},
+                        ensure_ascii=True,
+                        sort_keys=True,
                     ),
                 )
                 _finish_idempotent_write(
@@ -1005,24 +936,20 @@ def reveal_activation_code(
                     response_body=safe_payload,
                 )
             else:
-                conn.execute(
-                    "INSERT INTO audit_logs "
-                    "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-                    "VALUES (%s, %s, %s, 'activation_code', %s, %s)",
-                    (
-                        str(uuid.uuid4()),
-                        actor.user_id,
-                        "admin.activation_code.revealed_replay",
-                        code_id,
-                        json.dumps(
-                            {
-                                "original_request_id": request_id,
-                                "replay_request_id": replay_attempt_request_id,
-                                "reason": reason,
-                            },
-                            ensure_ascii=True,
-                            sort_keys=True,
-                        ),
+                write_admin_audit(
+                    conn,
+                    actor_user_id=actor.user_id,
+                    action="admin.activation_code.revealed_replay",
+                    entity_type="activation_code",
+                    entity_id=code_id,
+                    metadata=json.dumps(
+                        {
+                            "original_request_id": request_id,
+                            "replay_request_id": replay_attempt_request_id,
+                            "reason": reason,
+                        },
+                        ensure_ascii=True,
+                        sort_keys=True,
                     ),
                 )
             response.headers[REQUEST_ID_HEADER] = request_id

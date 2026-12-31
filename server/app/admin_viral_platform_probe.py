@@ -1,8 +1,6 @@
 """Explicit, audited paid platform probe; no ingestion or customer credit changes."""
 
-import json
 from typing import Literal
-from uuid import uuid4
 
 import psycopg
 from fastapi import APIRouter, Request, Response
@@ -10,7 +8,7 @@ from pydantic import Field
 
 from app.admin_auth_routes import AdminReader, ContentWriter
 from app.admin_viral_costs import require_cost_snapshot
-from app.admin_write_contract import AdminWriteContract, write_with_idempotency
+from app.admin_write_contract import AdminService, AdminWriteContract, write_admin_audit
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
 from app.viral_collection_failures import FAILURES, classify_collection_failure
@@ -49,6 +47,9 @@ class PlatformProbeRequest(AdminWriteContract):
     expected_cost_snapshot: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
+_service = AdminService("VIRAL_PROBE_UNAVAILABLE", "平台探测暂不可用。")
+
+
 @router.post("/viral/platforms/{platform}/probe")
 def probe_viral_platform(
     platform: Literal["douyin", "wechat_channels"],
@@ -75,26 +76,19 @@ def probe_viral_platform(
             "checked_at=excluded.checked_at RETURNING checked_at",
             (platform, state, code),
         ).fetchone()
-        raw.execute(
-            "INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json) "
-            "VALUES(%s,%s,'viral_platform.probe','viral_platform',%s,%s)",
-            (
-                str(uuid4()),
-                actor.user_id,
-                platform,
-                json.dumps(
-                    {
-                        "reason": payload.reason.strip(),
-                        "request_id": request_id,
-                        "state": state,
-                        "failure_code": code,
-                        "cost_scope": (
-                            "单页数据请求，重试额外计量；供应商总费用需核对，不扣客户积分。"
-                        ),
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            raw,
+            actor_user_id=actor.user_id,
+            action="viral_platform.probe",
+            entity_type="viral_platform",
+            entity_id=platform,
+            metadata={
+                "reason": payload.reason.strip(),
+                "request_id": request_id,
+                "state": state,
+                "failure_code": code,
+                "cost_scope": ("单页数据请求，重试额外计量；供应商总费用需核对，不扣客户积分。"),
+            },
         )
         assert row is not None
         return {
@@ -106,13 +100,4 @@ def probe_viral_platform(
             "cost_note": "供应商请求按实际计量，费用可能未知；结果仅代表本次探测，不保证后续可用。",
         }
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="VIRAL_PROBE_UNAVAILABLE",
-        unavailable_message="平台探测暂不可用。",
-    )
+    return _service.write(request, response, actor, payload, business)

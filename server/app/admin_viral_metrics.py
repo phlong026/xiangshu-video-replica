@@ -2,100 +2,110 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from app.db_portable import BusinessConnection
+from app.sql_pagination import PAGE_CLAUSE
 from app.viral_resource_metering import resource_records, resource_summary
 
-# 结算流水保留当时的钱包主体，避免将子账号操作者当作收费主体。
-# 无结算流水的历史/免费记录才回落当前母账号关系；从不截取含任意字符的视频ID。
-WALLET_OWNER_SQL = """COALESCE(
-    (SELECT wt.user_id FROM wallet_transactions wt
-     WHERE wt.billing_operation_id=o.id AND wt.type='SETTLE'
-     ORDER BY wt.created_at,wt.id LIMIT 1),
-    (SELECT COALESCE(u.parent_user_id,u.id) FROM users u WHERE u.id=o.user_id),o.user_id)
+VIDEO_USAGE_SQL = """
+    SELECT platform,video_id,
+           count(*) FILTER (WHERE service='viral_detail') AS details,
+           count(*) FILTER (WHERE service='viral_copy') AS copies
+    FROM (
+        SELECT DISTINCT platform,video_id,wallet_owner_id,service FROM admin_video_authorizations
+    ) grants GROUP BY platform,video_id
 """
-PURCHASE_VIDEO_MATCH_SQL = f"""o.source_id =
-    (CASE o.service WHEN 'viral_detail' THEN 'viral-detail:' ELSE 'viral-copy:' END)
-    || {WALLET_OWNER_SQL} || ':' || v.platform || ':' || v.video_id
-"""
-
-
-def usage_count_sql(service: str) -> str:
-    if service not in {"viral_detail", "viral_copy"}:
-        raise ValueError("不支持的内容授权业务")
-    return (
-        f"(SELECT count(DISTINCT {WALLET_OWNER_SQL}) FROM billing_operations o "
-        f"WHERE o.service='{service}' AND o.state='SUCCEEDED' AND o.user_id IS NOT NULL "
-        f"AND {PURCHASE_VIDEO_MATCH_SQL})"
-    )
 
 
 def video_business_metrics(
     conn: BusinessConnection, *, platform: str, video_id: str, offset: int = 0, limit: int = 20
 ) -> dict[str, object]:
+    # 视频 ID 和主体都能含冒号。末段散列只缩小范围，授权仍须匹配完整键与钱包主体。
     rows = conn.execute(
         f"""
-        SELECT {WALLET_OWNER_SQL} AS wallet_owner_id,o.service,o.charged_credits,
-               o.effective_revenue_fen AS revenue_fen,o.completed_at,o.user_id AS actor_user_id,
-               COALESCE(u.display_name,u.username) AS actor_name
-        FROM billing_effective_operations o JOIN viral_videos v ON v.platform=%s AND v.video_id=%s
-        LEFT JOIN users u ON u.id=o.user_id
-        WHERE o.service IN ('viral_detail','viral_copy') AND o.state='SUCCEEDED'
-          AND o.user_id IS NOT NULL AND {PURCHASE_VIDEO_MATCH_SQL}
-        ORDER BY o.completed_at DESC,o.id DESC
+        WITH target AS NOT MATERIALIZED (SELECT %s::text AS platform,%s::text AS video_id),
+        operations AS (
+            SELECT o.id AS operation_id,coalesce(s.wallet_owner_id,u.parent_user_id,o.user_id)
+                   AS wallet_owner_id,o.user_id AS actor_user_id,o.service,o.charged_credits,
+                   o.effective_revenue_fen AS revenue_fen,o.completed_at
+            FROM billing_effective_operations o CROSS JOIN target t
+            LEFT JOIN admin_video_settlements s ON s.operation_id=o.id
+                AND hashtext(s.video_id)=hashtext(t.video_id)
+                AND s.platform=t.platform AND s.video_id=t.video_id
+            LEFT JOIN users u ON s.operation_id IS NULL AND u.id=o.user_id
+            WHERE o.state='SUCCEEDED' AND o.service IN ('viral_detail','viral_copy')
+              AND hashtext(split_part(o.source_id,':',-1))=hashtext(split_part(t.video_id,':',-1))
+              AND (s.operation_id IS NOT NULL OR (
+                  o.user_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM wallet_transactions w
+                                  WHERE w.billing_operation_id=o.id AND w.type='SETTLE')
+                  AND EXISTS (SELECT 1 FROM admin_video_key_parts(
+                      o.service,o.source_id,coalesce(u.parent_user_id,o.user_id)
+                  ) k WHERE k.platform=t.platform AND k.video_id=t.video_id)
+              ))
+        ), facts AS (
+            SELECT operations.*,
+                   row_number() OVER (ORDER BY completed_at DESC,operation_id DESC) AS pos
+            FROM operations
+        ), owners AS (
+            SELECT wallet_owner_id,min(pos) AS first_pos,max(completed_at) AS last_used,
+                   bool_or(service='viral_detail') AS detail,bool_or(service='viral_copy') AS copy,
+                   sum(charged_credits) AS credits,count(*)-count(revenue_fen) AS unknown
+            FROM facts GROUP BY wallet_owner_id
+        ), page AS (
+            SELECT * FROM owners ORDER BY first_pos {PAGE_CLAUSE}
+        ), page_revenue AS (
+            SELECT wallet_owner_id,sum(revenue_fen::float8 ORDER BY pos) AS known
+            FROM facts JOIN page USING (wallet_owner_id) GROUP BY wallet_owner_id
+        ), totals AS (
+            SELECT count(*) AS total,count(*) FILTER (WHERE detail) AS details,
+                   count(*) FILTER (WHERE copy) AS copies,sum(credits) AS charged,
+                   sum(unknown) AS unknown_total,
+                   (SELECT sum(revenue_fen::float8 ORDER BY pos) FROM facts) AS known_total
+            FROM owners
+        ), actors AS (
+            SELECT wallet_owner_id,actor_user_id,min(pos) AS first_pos
+            FROM facts JOIN page USING (wallet_owner_id) GROUP BY 1,2
+        ), names AS (
+            SELECT a.wallet_owner_id,json_agg(json_build_object(
+                'id',a.actor_user_id,'name',coalesce(u.display_name,u.username)
+            ) ORDER BY a.first_pos) AS actors
+            FROM actors a LEFT JOIN users u ON u.id=a.actor_user_id GROUP BY 1
+        )
+        SELECT totals.*,p.*,r.known,
+               coalesce(u.display_name,u.username,'历史客户') AS owner_name,n.actors
+        FROM totals LEFT JOIN page p ON true
+        LEFT JOIN users u ON u.id=p.wallet_owner_id
+        LEFT JOIN page_revenue r ON r.wallet_owner_id=p.wallet_owner_id
+        LEFT JOIN names n ON n.wallet_owner_id=p.wallet_owner_id ORDER BY p.first_pos
         """,
-        (platform, video_id),
+        # 兼容原来的 Python 空切片。只限制 PostgreSQL 参数，仍回显请求的偏移量。
+        (platform, video_id, limit, min(offset, 2**63 - 1)),
+        # 热门视频的万条授权在通用计划中只估到一条，按本次视频键重新规划。
+        prepare=False,
     ).fetchall()
-    customers: dict[str, dict[str, Any]] = {}
-    known_revenue = 0.0
-    unknown_revenue = 0
-    charged = 0
-    for row in rows:
-        owner = str(row["wallet_owner_id"])
-        customer = customers.setdefault(
-            owner,
-            {
-                "walletOwnerId": owner,
-                "detailAuthorized": False,
-                "copyAuthorized": False,
-                "chargedCredits": 0,
-                "knownRevenueFen": 0.0,
-                "unknownRevenueOperations": 0,
-                "lastUsedAt": str(row["completed_at"]),
-                "actors": [],
-            },
-        )
-        customer["detailAuthorized" if row["service"] == "viral_detail" else "copyAuthorized"] = (
-            True
-        )
-        credits = int(row["charged_credits"])
-        charged += credits
-        customer["chargedCredits"] = int(customer["chargedCredits"]) + credits
-        actors = customer["actors"]
-        assert isinstance(actors, list)
-        actor = {"id": str(row["actor_user_id"]), "name": row["actor_name"]}
-        if actor not in actors:
-            actors.append(actor)
-        if row["revenue_fen"] is None:
-            unknown_revenue += 1
-            customer["unknownRevenueOperations"] = int(customer["unknownRevenueOperations"]) + 1
-        else:
-            revenue = float(row["revenue_fen"])
-            known_revenue += revenue
-            customer["knownRevenueFen"] = float(customer["knownRevenueFen"]) + revenue
+    totals = rows[0]
+    known_revenue = float(totals["known_total"] or 0)
+    unknown_revenue = int(totals["unknown_total"] or 0)
+    page = [
+        {
+            "walletOwnerId": row["wallet_owner_id"],
+            "name": row["owner_name"],
+            "detailAuthorized": row["detail"],
+            "copyAuthorized": row["copy"],
+            "chargedCredits": int(row["credits"]),
+            "knownRevenueFen": float(row["known"] or 0),
+            "unknownRevenueOperations": row["unknown"],
+            "revenueFen": None if row["unknown"] else float(row["known"] or 0),
+            "lastUsedAt": str(row["last_used"]),
+            "actors": row["actors"],
+        }
+        for row in rows
+        if row["wallet_owner_id"] is not None
+    ]
     favorites = conn.execute(
         "SELECT count(*) FROM viral_video_favorites WHERE platform=%s AND video_id=%s",
         (platform, video_id),
     ).fetchone()
-    for owner, customer in customers.items():
-        name = conn.execute(
-            "SELECT COALESCE(display_name,username) FROM users WHERE id=%s", (owner,)
-        ).fetchone()
-        customer["name"] = name[0] if name else "历史客户"
-        customer["revenueFen"] = (
-            None if customer["unknownRevenueOperations"] else customer["knownRevenueFen"]
-        )
     costs = conn.execute(
         "SELECT count(*),COALESCE(sum(a.effective_cost_fen),0),"
         "count(*) FILTER(WHERE a.effective_cost_fen IS NULL AND a.state<>'PENDING'),"
@@ -124,10 +134,10 @@ def video_business_metrics(
             "详情和文案按成功授权台账的钱包主体去重；子账号共享母账号授权。"
             "收藏为当前有效收藏，不是点击次数。"
         ),
-        "detailAccounts": sum(bool(c["detailAuthorized"]) for c in customers.values()),
-        "copyAccounts": sum(bool(c["copyAuthorized"]) for c in customers.values()),
+        "detailAccounts": totals["details"],
+        "copyAccounts": totals["copies"],
         "favoriteAccounts": int(favorites[0]),
-        "chargedCredits": charged,
+        "chargedCredits": int(totals["charged"] or 0),
         "revenueFen": None if unknown_revenue else known_revenue,
         "knownRevenueFen": known_revenue,
         "unknownRevenueOperations": unknown_revenue,
@@ -143,8 +153,8 @@ def video_business_metrics(
         "costNote": "仅统计上线后明确归属此视频的接口请求；共享搜索不按视频平摊。"
         "新素材准备、下载/转存、应用观察存储保留与后端读取有独立事件。"
         "历史与云端实际计价、直链流量仍缺证据，总成本未知。",
-        "customers": list(customers.values())[offset : offset + limit],
-        "customerTotal": len(customers),
+        "customers": page,
+        "customerTotal": totals["total"],
         "offset": offset,
         "limit": limit,
     }

@@ -73,9 +73,16 @@ class ZPayPaymentCodeError(RuntimeError):
 
 
 class ZPayOrderQueryError(RuntimeError):
-    def __init__(self, message: str, *, status_code: int = 502) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 502,
+        reason_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.reason_code = reason_code
 
 
 class ZPayHTTPResponse(Protocol):
@@ -268,7 +275,12 @@ class ZPayOrderQueryClient:
 
         payload = {str(key): value for key, value in decoded.items()}
         if _query_field(payload, "code") != "1":
-            raise ZPayOrderQueryError("ZPay rejected the order query")
+            # ZPay 对已清理/不存在的历史单明确回 "订单编号不存在"；与网络/签名等
+            # 临时失败分开标记，供对账扫描决定是否告警，不影响资金结算。
+            reason_code = (
+                "order_not_found" if "订单编号不存在" in _query_field(payload, "msg") else None
+            )
+            raise ZPayOrderQueryError("ZPay rejected the order query", reason_code=reason_code)
         if _query_field(payload, "pid") != merchant.pid:
             raise ZPayOrderQueryError("ZPay order query merchant mismatch")
         if _query_field(payload, "out_trade_no") != merchant_order_no:

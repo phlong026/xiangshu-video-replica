@@ -5,9 +5,11 @@ import hashlib
 import json
 import logging
 import math
+from collections.abc import Iterable
 from typing import Any, Literal, cast
 from uuid import uuid4
 
+import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 
@@ -32,6 +34,7 @@ from app.generation import (
     H3Provider,
     H3ProviderFailed,
     H3ProviderSettingsUnavailable,
+    H3QueryResult,
     PaidRegenerationRequest,
     PromptCompileRequest,
     PromptPreviewRequest,
@@ -41,6 +44,7 @@ from app.generation import (
     SavedPromptRequest,
     ScriptRequest,
     TaskResult,
+    TaskSummary,
     VersionResult,
     VersionState,
     apply_saved_prompt,
@@ -117,6 +121,8 @@ from app.script_rewrite import (
     validated_script_rewrite_request,
 )
 from app.storage import StorageAdapter, StorageBackendUnavailable
+from app.task_diagnostic_routes import customer_task_references
+from app.task_response import TaskResponse
 
 router = APIRouter(prefix="/api", tags=["generation"])
 GENERATION_RESULT_MAX_DURATION_SECONDS = 60
@@ -136,8 +142,7 @@ class ScriptRewriteIpProfileSummary(BaseModel):
     profile_version: int
 
 
-class ScriptRewriteTaskResponse(BaseModel):
-    id: str
+class ScriptRewriteTaskResponse(TaskResponse):
     project_id: str
     identity_id: str | None
     ip_profile_hash: str | None
@@ -145,30 +150,11 @@ class ScriptRewriteTaskResponse(BaseModel):
     source_asset_id: str | None
     source_text: str
     instructions: str = ""
-    status: str
-    attempt: int
     result: ScriptRewriteResult | None
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
 
 
-class GenerationReconcileOperationResponse(BaseModel):
-    id: str
+class GenerationReconcileOperationResponse(TaskResponse):
     task_id: str
-    status: str
-    attempt: int
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
 
 
 class GenerationTaskPreviewUrlResponse(BaseModel):
@@ -308,8 +294,8 @@ def script_rewrite_task_response(row: BusinessRow) -> ScriptRewriteTaskResponse:
         request = validated_script_rewrite_request(row)
     except ValueError as exc:
         raise _script_rewrite_request_integrity_error(row["id"], exc) from exc
-    return ScriptRewriteTaskResponse(
-        id=str(row["id"]),
+    return ScriptRewriteTaskResponse.from_row(
+        row,
         project_id=str(row["project_id"]),
         identity_id=None if row["identity_id"] is None else str(row["identity_id"]),
         ip_profile_hash=(None if row["ip_profile_hash"] is None else str(row["ip_profile_hash"])),
@@ -318,17 +304,7 @@ def script_rewrite_task_response(row: BusinessRow) -> ScriptRewriteTaskResponse:
         source_text=request.source_text,
         instructions=request.instructions,
         status=str(row["status"]),
-        attempt=int(row["attempt"]),
         result=script_rewrite_task_result(row),
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
-        retryable=bool(row["retryable"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
     )
 
 
@@ -640,8 +616,36 @@ def create_project_generation_batch(
         )
 
 
+def _include_failure_refs(
+    conn: BusinessConnection, actor: CurrentUser, response: Response, tasks: Iterable[TaskSummary]
+) -> None:
+    # generation 权限允许读取批次，但 API Key 无权访问 /task-references。
+    if conn.auth_source == "api_key":
+        return
+    failed = [
+        task
+        for task in tasks
+        if task.status in {"FAILED", "SUBMISSION_UNCERTAIN", "UNKNOWN", "ARCHIVE_FAILED"}
+        or task.archive_status == "ARCHIVE_FAILED"
+    ]
+    if failed:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            # 取号失败只回退到客户端原有查询，不使批次读取事务失效。
+            with conn.raw.transaction():
+                refs = customer_task_references(conn, actor, "VIDEO", [task.id for task in failed])
+        except psycopg.Error as exc:
+            logger.warning(
+                "Batch reference lookup failed for %d tasks: %s", len(failed), type(exc).__name__
+            )
+            return
+        for task in failed:
+            task.short_ref = refs.get(task.id)
+
+
 @router.get("/generation-batches", response_model=GenerationBatchListPage)
 def list_generation_batch_records(
+    response: Response,
     conn: ReadDatabase,
     actor: ShortAuthUser,
     project_id: str | None = Query(default=None, min_length=1, max_length=128),
@@ -651,7 +655,7 @@ def list_generation_batch_records(
     limit: int = Query(default=20, ge=1, le=100),
     cursor: str | None = Query(default=None, min_length=1, max_length=512),
 ) -> GenerationBatchListPage:
-    return list_generation_batches(
+    page = list_generation_batches(
         conn,
         actor=actor,
         project_id=project_id,
@@ -661,15 +665,22 @@ def list_generation_batch_records(
         limit=limit,
         cursor=cursor,
     )
+    _include_failure_refs(
+        conn, actor, response, (task for item in page.items for task in item.tasks)
+    )
+    return page
 
 
 @router.get("/generation-batches/{batch_id}", response_model=BatchResult)
 def read_generation_batch(
+    response: Response,
     batch_id: str,
     conn: ReadDatabase,
     actor: ShortAuthUser,
 ) -> BatchResult:
-    return get_generation_batch(conn, batch_id=batch_id, actor=actor)
+    batch = get_generation_batch(conn, batch_id=batch_id, actor=actor)
+    _include_failure_refs(conn, actor, response, batch.tasks)
+    return batch
 
 
 @router.post("/generation-batches/{batch_id}/cancel", response_model=BatchResult)
@@ -696,6 +707,46 @@ def rename_generation_batch_record(
         )
 
 
+def _require_batch_context(
+    conn: BusinessConnection,
+    actor: CurrentUser,
+    row: BusinessRow,
+    action: str,
+    *,
+    owner_column: Literal["created_by_user_id", "actor_user_id"] = "created_by_user_id",
+) -> None:
+    require_batch_access(
+        conn,
+        actor=actor,
+        project_id=None if row["project_id"] is None else str(row["project_id"]),
+        created_by_user_id=str(row[owner_column]),
+        action=action,
+    )
+
+
+def _require_batch_write(
+    conn: BusinessConnection,
+    actor: CurrentUser,
+    batch_id: str,
+    action: Literal["generation_batch.hide", "generation_batch.regenerate"],
+) -> BusinessRow:
+    row = conn.execute(
+        "SELECT project_id, created_by_user_id FROM generation_batches WHERE id = %s",
+        (batch_id,),
+    ).fetchone()
+    if row is None or (
+        action == "generation_batch.hide"
+        and actor.role != "admin"
+        and str(row["created_by_user_id"]) != actor.id
+    ):
+        raise HTTPException(status_code=404, detail={"code": "BATCH_NOT_FOUND"})
+    require_not_auditor(
+        conn, actor=actor, action=action, entity_type="generation_batch", entity_id=batch_id
+    )
+    _require_batch_context(conn, actor, row, action)
+    return cast(BusinessRow, row)
+
+
 @router.delete(
     "/generation-batches/{batch_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -705,32 +756,7 @@ def delete_generation_batch_record(
     db: BusinessDbDep,
 ) -> Response:
     with db.write() as (conn, actor):
-        batch = conn.execute(
-            "SELECT id, project_id, created_by_user_id FROM generation_batches WHERE id = %s",
-            (batch_id,),
-        ).fetchone()
-        if batch is None:
-            raise HTTPException(status_code=404, detail={"code": "BATCH_NOT_FOUND"})
-        if actor.role != "admin" and str(batch["created_by_user_id"]) != actor.id:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "BATCH_NOT_FOUND"},
-            )
-
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="generation_batch.hide",
-            entity_type="generation_batch",
-            entity_id=batch_id,
-        )
-        require_batch_access(
-            conn,
-            actor=actor,
-            project_id=None if batch["project_id"] is None else str(batch["project_id"]),
-            created_by_user_id=str(batch["created_by_user_id"]),
-            action="generation_batch.hide",
-        )
+        batch = _require_batch_write(conn, actor, batch_id, "generation_batch.hide")
         # List removal is an account preference, never cancellation or data erasure.
         with conn:
             inserted = conn.execute(
@@ -779,26 +805,7 @@ def regenerate_batch(
     request: PaidRegenerationRequest | None = None,
 ) -> BatchResult:
     with db.write() as (conn, actor):
-        row = conn.execute(
-            "SELECT project_id, created_by_user_id FROM generation_batches WHERE id = %s",
-            (batch_id,),
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail={"code": "BATCH_NOT_FOUND"})
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="generation_batch.regenerate",
-            entity_type="generation_batch",
-            entity_id=batch_id,
-        )
-        require_batch_access(
-            conn,
-            actor=actor,
-            project_id=None if row["project_id"] is None else str(row["project_id"]),
-            created_by_user_id=str(row["created_by_user_id"]),
-            action="generation_batch.regenerate",
-        )
+        _require_batch_write(conn, actor, batch_id, "generation_batch.regenerate")
         if request is None:
             raise HTTPException(
                 status_code=422,
@@ -858,6 +865,35 @@ def _generation_task_context(conn: Database, task_id: str) -> BusinessRow:
     return cast(BusinessRow, row)
 
 
+def _query_refreshed_result(
+    provider: H3Provider, provider_task_id: str
+) -> H3QueryResult | H3ProviderFailed:
+    # 归档的租约复核优先于上游失败，延后映射异常直到调用方完成复核。
+    try:
+        return provider.query_image_to_video(provider_task_id)
+    except H3ProviderFailed as exc:
+        return exc
+
+
+def _refreshed_result_url(result: H3QueryResult | H3ProviderFailed | None) -> str:
+    if isinstance(result, H3ProviderFailed):
+        raise HTTPException(
+            503,
+            detail={
+                "code": "RESULT_URL_REFRESH_FAILED",
+                "message": "成片播放地址刷新失败，请稍后重试。",
+            },
+        ) from result
+    if (
+        result is None
+        or result.status != "SUCCEEDED"
+        or not result.result_url
+        or provider_result_url_needs_refresh(result.result_url)
+    ):
+        raise HTTPException(503, detail={"code": "RESULT_URL_REFRESH_NOT_READY"})
+    return result.result_url
+
+
 def _generation_preview_task(
     conn: BusinessConnection, *, actor: CurrentUser, task_id: str, lock: bool = False
 ) -> BusinessRow:
@@ -880,13 +916,7 @@ def _generation_preview_task(
     ).fetchone()
     if task is None:
         raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
-    require_batch_access(
-        conn,
-        actor=actor,
-        project_id=None if task["project_id"] is None else str(task["project_id"]),
-        created_by_user_id=str(task["created_by_user_id"]),
-        action="generation_task.preview",
-    )
+    _require_batch_context(conn, actor, task, "generation_task.preview")
     if requires_strict_generation_duration(dict(task)):
         # 只读入口不转码；客户端先走幂等归档，再使用已校验资产的授权链接。
         raise HTTPException(
@@ -940,23 +970,8 @@ def read_generation_task_preview_url(
     # 外部查询必须在会话栅栏事务结束后执行，不能让刷新链接再次挡住首页媒体授权。
     if refresh:
         assert provider is not None
-        try:
-            current = provider.query_image_to_video(str(task["provider_task_id"]))
-        except H3ProviderFailed as exc:
-            raise HTTPException(
-                503,
-                detail={
-                    "code": "RESULT_URL_REFRESH_FAILED",
-                    "message": "成片播放地址刷新失败，请稍后重试。",
-                },
-            ) from exc
-        if (
-            current.status != "SUCCEEDED"
-            or not current.result_url
-            or provider_result_url_needs_refresh(current.result_url)
-        ):
-            raise HTTPException(503, detail={"code": "RESULT_URL_REFRESH_NOT_READY"})
-        result_url = current.result_url
+        current = _query_refreshed_result(provider, str(task["provider_task_id"]))
+        result_url = _refreshed_result_url(current)
     expired = None
     if fake_result:
         # Browsers cannot fetch fake://; only the internal fixture is embedded.
@@ -1037,35 +1052,15 @@ def archive_generation_result(task_id: str, db: BusinessDbDep, storage: MediaSto
             and provider_result_url_needs_refresh(download_url)
         ):
             # 严格交付入口不返回原片直链；这里只查询同一已完成任务，保留续签能力。
-            refreshed = None
-            refresh_error = None
-            try:
-                refreshed = provider.query_image_to_video(str(prepared["provider_task_id"]))
-            except H3ProviderFailed as exc:
-                refresh_error = exc
+            refreshed = _query_refreshed_result(provider, str(prepared["provider_task_id"]))
             # 续签外呼期间可能退出账号、换源或失去租约；复核后才允许下载新签名。
             with db.write() as (conn, actor):
                 renewed = renew_generation_result_archive_claim(
                     conn, actor=actor, prepared=prepared
                 )
             prepared = renewed
-            if refresh_error is not None:
-                raise HTTPException(
-                    503,
-                    detail={
-                        "code": "RESULT_URL_REFRESH_FAILED",
-                        "message": "成片播放地址刷新失败，请稍后重试。",
-                    },
-                ) from refresh_error
-            if (
-                refreshed is None
-                or refreshed.status != "SUCCEEDED"
-                or not refreshed.result_url
-                or provider_result_url_needs_refresh(refreshed.result_url)
-            ):
-                raise HTTPException(503, detail={"code": "RESULT_URL_REFRESH_NOT_READY"})
             # 不改任务源记录，避免续签打断保存租约；新地址仅用于本次原片读取。
-            download_url = refreshed.result_url
+            download_url = _refreshed_result_url(refreshed)
         # Download only the existing result; no generation submission or billing operation.
         try:
             if source_storage is not None:
@@ -1205,6 +1200,44 @@ def archive_generation_result(task_id: str, db: BusinessDbDep, storage: MediaSto
                 logger.warning("manual archive claim cleanup failed: %s", type(exc).__name__)
 
 
+def _require_task_request[T](
+    conn: BusinessConnection,
+    actor: CurrentUser,
+    task_id: str,
+    request: T | None,
+    action: Literal["retry", "regenerate", "confirm_not_charged", "reconcile"],
+) -> tuple[BusinessRow, T]:
+    # 先查任务，再校验角色和归属。拒绝审计先于空请求体检查。
+    row = _generation_task_context(conn, task_id)
+    audit_action = f"generation_task.{action}"
+    if action == "confirm_not_charged":
+        require_role(
+            conn,
+            actor=actor,
+            allowed_roles={"admin"},
+            action=audit_action,
+            entity_type="generation_task",
+            entity_id=task_id,
+        )
+    else:
+        require_not_auditor(
+            conn,
+            actor=actor,
+            action=audit_action,
+            entity_type="generation_task",
+            entity_id=task_id,
+        )
+    _require_batch_context(conn, actor, row, audit_action)
+    if request is None:
+        code = (
+            "PAID_REGENERATION_REQUEST_REQUIRED"
+            if action == "regenerate"
+            else f"{action.upper()}_REQUEST_REQUIRED"
+        )
+        raise HTTPException(status_code=422, detail={"code": code})
+    return row, request
+
+
 @router.post("/generation-tasks/{task_id}/retry", response_model=TaskResult)
 def retry_task(
     task_id: str,
@@ -1212,24 +1245,8 @@ def retry_task(
     request: GenerationTaskRetryRequest | None = None,
 ) -> TaskResult:
     with db.write() as (conn, actor):
-        row = _generation_task_context(conn, task_id)
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="generation_task.retry",
-            entity_type="generation_task",
-            entity_id=task_id,
-        )
-        require_batch_access(
-            conn,
-            actor=actor,
-            project_id=None if row["project_id"] is None else str(row["project_id"]),
-            created_by_user_id=str(row["created_by_user_id"]),
-            action="generation_task.retry",
-        )
-        if request is None:
-            raise HTTPException(status_code=422, detail={"code": "RETRY_REQUEST_REQUIRED"})
-        return retry_generation_task(conn, task_id=task_id, actor=actor, request=request)
+        _, checked_request = _require_task_request(conn, actor, task_id, request, "retry")
+        return retry_generation_task(conn, task_id=task_id, actor=actor, request=checked_request)
 
 
 @router.get(
@@ -1254,31 +1271,12 @@ def regenerate_task(
     request: PaidRegenerationRequest | None = None,
 ) -> BatchResult:
     with db.write() as (conn, actor):
-        row = _generation_task_context(conn, task_id)
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="generation_task.regenerate",
-            entity_type="generation_task",
-            entity_id=task_id,
-        )
-        require_batch_access(
-            conn,
-            actor=actor,
-            project_id=None if row["project_id"] is None else str(row["project_id"]),
-            created_by_user_id=str(row["created_by_user_id"]),
-            action="generation_task.regenerate",
-        )
-        if request is None:
-            raise HTTPException(
-                status_code=422,
-                detail={"code": "PAID_REGENERATION_REQUEST_REQUIRED"},
-            )
+        _, checked_request = _require_task_request(conn, actor, task_id, request, "regenerate")
         return regenerate_generation_task(
             conn,
             task_id=task_id,
             actor=actor,
-            request=request,
+            request=checked_request,
         )
 
 
@@ -1292,32 +1290,14 @@ def confirm_task_not_charged(
     request: ConfirmNotChargedRequest | None = None,
 ) -> TaskResult:
     with db.write() as (conn, actor):
-        row = _generation_task_context(conn, task_id)
-        require_role(
-            conn,
-            actor=actor,
-            allowed_roles={"admin"},
-            action="generation_task.confirm_not_charged",
-            entity_type="generation_task",
-            entity_id=task_id,
+        _, checked_request = _require_task_request(
+            conn, actor, task_id, request, "confirm_not_charged"
         )
-        require_batch_access(
-            conn,
-            actor=actor,
-            project_id=None if row["project_id"] is None else str(row["project_id"]),
-            created_by_user_id=str(row["created_by_user_id"]),
-            action="generation_task.confirm_not_charged",
-        )
-        if request is None:
-            raise HTTPException(
-                status_code=422,
-                detail={"code": "CONFIRM_NOT_CHARGED_REQUEST_REQUIRED"},
-            )
         return confirm_generation_task_not_charged(
             conn,
             task_id=task_id,
             actor=actor,
-            request=request,
+            request=checked_request,
         )
 
 
@@ -1332,31 +1312,14 @@ def reconcile_uncertain_task(
     request: ReconcileGenerationTaskRequest | None = None,
 ) -> GenerationReconcileOperationResponse:
     with db.write() as (conn, actor):
-        row = _generation_task_context(conn, task_id)
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="generation_task.reconcile",
-            entity_type="generation_task",
-            entity_id=task_id,
-        )
-        require_batch_access(
-            conn,
-            actor=actor,
-            project_id=None if row["project_id"] is None else str(row["project_id"]),
-            created_by_user_id=str(row["created_by_user_id"]),
-            action="generation_task.reconcile",
-        )
-        if request is None:
-            raise HTTPException(status_code=422, detail={"code": "RECONCILE_REQUEST_REQUIRED"})
-
+        row, checked_request = _require_task_request(conn, actor, task_id, request, "reconcile")
         operation = enqueue_generation_reconcile_operation(
             conn,
             task_id=task_id,
             batch_id=str(row["batch_id"]),
             project_id=str(row["project_id"]),
             actor=actor,
-            request=request,
+            request=checked_request,
         )
         return generation_reconcile_operation_response(operation)
 
@@ -1371,12 +1334,8 @@ def read_generation_reconcile_operation(
     actor: ShortAuthUser,
 ) -> GenerationReconcileOperationResponse:
     row = load_generation_reconcile_operation(conn, operation_id)
-    require_batch_access(
-        conn,
-        actor=actor,
-        project_id=None if row["project_id"] is None else str(row["project_id"]),
-        created_by_user_id=str(row["actor_user_id"]),
-        action="generation_task.reconcile_read",
+    _require_batch_context(
+        conn, actor, row, "generation_task.reconcile_read", owner_column="actor_user_id"
     )
     return generation_reconcile_operation_response(row)
 
@@ -1391,13 +1350,7 @@ def read_latest_generation_reconcile_operation(
     actor: ShortAuthUser,
 ) -> GenerationReconcileOperationResponse | None:
     task = _generation_task_context(conn, task_id)
-    require_batch_access(
-        conn,
-        actor=actor,
-        project_id=(None if task["project_id"] is None else str(task["project_id"])),
-        created_by_user_id=str(task["created_by_user_id"]),
-        action="generation_task.reconcile_read",
-    )
+    _require_batch_context(conn, actor, task, "generation_task.reconcile_read")
     row = latest_generation_reconcile_operation(conn, task_id=task_id)
     return None if row is None else generation_reconcile_operation_response(row)
 
@@ -1415,18 +1368,8 @@ def generation_reconcile_operation_response(
         if result_status == "COMPLETED"
         else "FAILED"
     )
-    return GenerationReconcileOperationResponse(
-        id=str(row["id"]),
+    return GenerationReconcileOperationResponse.from_row(
+        row,
         task_id=str(row["task_id"]),
         status=operation_status,
-        attempt=int(row["attempt"]),
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
-        retryable=bool(row["retryable"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
     )

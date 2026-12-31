@@ -21,8 +21,12 @@ failover owned by the database layer.
 - Budget connections for two API processes, four Workers, maintenance and one
   migration session. Tune the per-process `VIDEO_REPLICA_PG_POOL_MAX` so the
   total remains below the service connection limit with failover headroom.
-- Run `deploy/postgres/migrate.sh` from one designated migration host before
-  rolling application processes. Its `flock` is host-local and is not a
+- For the standalone host deployment, stop all application writers and
+  verify quiescence before running `deploy/postgres/migrate.sh` on the
+  designated host. Keep traffic closed until the unique revision, indexes,
+  accounting and application compatibility are verified. For customer Compose,
+  follow the maintenance procedure in [the customer runbook](../customer/README.md#7-部署文件tls-与受控升级上线评审-r02r06).
+  Its `flock` is host-local and is not a
   distributed migration lock. The script runs the customer PostgreSQL/TLS
   validator before Alembic can touch the target.
 - After the complete migration, a truly empty database may use the guarded
@@ -75,6 +79,14 @@ Configure the database-side archive command (or its equivalent archive
 library) to call `put-wal` with PostgreSQL's quoted `%p` and `%f` placeholders;
 the helper must preserve the WAL filename, including eight-hex-digit timeline
 `.history` files.
+
+Run the drill on an isolated staging host with a read-only archive identity.
+It does not require access to the source database. Before the drill, ensure
+the archive covers a transaction beyond the target time. Use a free loopback
+port and a fresh recovery root for each attempt with the same backup label.
+Existing directories are never cleared. The restored copy disables archiving,
+Unix sockets and hot standby. Startup and promotion share a five-minute
+readiness budget. Check that the copy stopped before retiring its directory.
 
 Run the daily base backup only through
 `video-replica-pitr-backup.timer`; the legacy

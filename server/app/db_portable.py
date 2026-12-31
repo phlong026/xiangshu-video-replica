@@ -1,21 +1,4 @@
-"""T21 / SES-04 — the portable business-database facade (dev doc §12.4, plan A1).
-
-The business services are being migrated to PG-canonical SQL (``%s``
-placeholders, ``RETURNING``, ``ON CONFLICT``, ``now() + interval``, no
-``rowid``). Customer production runs that SQL natively on PostgreSQL; the
-internal SQLite desktop lane runs the *same* SQL through a bounded
-translation layer — exactly one SQL source, no dual variants (the
-single-implementation red line).
-
-  dialect differences. Anything it does not recognise raises ``ValueError``
-  rather than silently passing through: the desktop lane must never run SQL
-  the translator has not vetted.
-- ``PostgresBackend`` — the execute() wrapper.
-- ``BusinessConnection`` — the uniform facade the business services see:
-  ``execute`` / ``transaction`` / ``commit`` / ``rollback`` with backend
-  dispatch, plus ``.raw`` for the storage/ffprobe adapters and ``.ctx`` for
-  the customer session context (filled once T21 wires the fencing).
-"""
+"""PostgreSQL business queries. The outer transaction owns commit and pool return."""
 
 from __future__ import annotations
 
@@ -27,19 +10,8 @@ from typing import Any, Protocol, cast
 
 import psycopg
 
-# ---------------------------------------------------------------------------
-# Backends
-# ---------------------------------------------------------------------------
-
 
 class _BusinessCursor(Protocol):
-    """The minimal cursor surface the business services use.
-
-    ``Any`` returns mirror the sqlite3 typeshed (and the current ``conn:
-    sqlite3.Connection`` call sites, where ``row[0]`` is already ``Any``) so
-    the migrated services keep type-checking unchanged.
-    """
-
     def fetchone(self) -> Any: ...
 
     def fetchall(self) -> list[Any]: ...
@@ -49,26 +21,7 @@ class _BusinessCursor(Protocol):
 
 
 class IntegrityConstraintError(psycopg.IntegrityError):
-    """A constraint violation catchable on *both* lanes (CW-054).
-
-    Historical note: the retired desktop SQLite lane raised
-    ``sqlite3.IntegrityError`` and business callers caught that — sometimes
-    through the broader ``sqlite3.Error``, which
-    on the PG lane used to let a constraint failure escape the handler entirely
-    (``source_frames`` rolls back and maps its write errors that way). The
-    customer lane raises psycopg's SQLSTATE-mapped subclasses instead. Basing
-    this one class on both makes the same statement failure reach the same
-    handler whichever lane executes it, with no call-site rewrite.
-
-    ``sqlstate`` / ``constraint_name`` are carried across so a caller can still
-    tell UNIQUE (23505) from FOREIGN KEY (23503), CHECK (23514) and NOT NULL
-    (23502) and map each to its own business result; the original psycopg
-    exception stays reachable through ``__cause__``.
-
-    Transitional by design: CW-058/059 migrate the remaining callers onto the
-    PG-native types and CW-042 retires the SQLite lane, after which the
-    ``sqlite3`` base drops out without touching call sites again.
-    """
+    """Preserve SQLSTATE, constraint identity and the original error as __cause__."""
 
     def __init__(
         self,
@@ -106,103 +59,36 @@ def is_unique_conflict_on(exc: IntegrityConstraintError, *constraint_names: str)
     return exc.constraint_name is not None and exc.constraint_name in constraint_names
 
 
-class PostgresBackend:
-    """Wraps a psycopg connection; execute runs the native ``%s`` SQL.
-
-    The connection carries a ``sqlite3.Row``-shaped row factory — the
-    business services read rows both by position (``row[0]``) and by column
-    name (``row["owner_user_id"]``), and psycopg's plain tuples only support
-    position.
-
-    CW-054: constraint violations (UNIQUE / FK / CHECK / NOT NULL) surface as
-    ``IntegrityConstraintError``, which is catchable as either lane's
-    ``IntegrityError`` and keeps the SQLSTATE. Only the exception type is
-    translated here — the connection is never rolled back or closed, because
-    recovery and pool return stay with the fenced transaction (CW-055).
-    """
-
-    def __init__(self, conn: psycopg.Connection) -> None:
-        self._conn = conn
-        conn.row_factory = cast(Any, _named_row_factory)
-
-    def execute(self, sql: str, params: Sequence[object] = ()) -> psycopg.Cursor:
-        try:
-            return self._conn.execute(sql, params)
-        except psycopg.IntegrityError as exc:
-            raise _map_integrity_error(exc) from exc
-
-    def executemany(self, sql: str, seq: Sequence[Sequence[object]]) -> psycopg.Cursor:
-        """Real batch execution on the PG lane (psycopg3 ``Cursor.executemany``).
-
-        ``rowcount`` comes back equal to the number of parameter sets, matching
-        the SQLite lane, so a batch that persists fewer rows than it was given
-        is a failure instead of a silent partial write. An empty sequence needs
-        no guard: psycopg3 accepts it natively (``rowcount == 0``, nothing
-        executed), and an ``if not seq`` test would misfire on a generator,
-        which is always truthy.
-        """
-        cur = self._conn.cursor()
-        try:
-            cur.executemany(sql, seq)
-        except psycopg.IntegrityError as exc:
-            raise _map_integrity_error(exc) from exc
-        return cur
-
-    @property
-    def raw(self) -> psycopg.Connection:
-        return self._conn
+def _column_positions(names: tuple[str, ...]) -> dict[str, int]:
+    # Repeated names, including case variants, resolve to the first column.
+    positions: dict[str, int] = {}
+    for i, name in enumerate(names):
+        positions.setdefault(name.lower(), i)
+    return positions
 
 
 class _NamedRow:
-    """A psycopg row that also answers ``row["column"]`` (the sqlite3.Row shape).
+    """Tuple access plus named lookup with one index per query result."""
 
-    The business services read rows both by position (``row[0]``) and by
-    column name (``row["owner_user_id"]``); psycopg's plain tuples only
-    support position, so the PG backend returns these. ``__iter__``/``len``
-    keep tuple-shaped call sites working and ``keys()`` makes ``dict(row)``
-    work through the mapping protocol.
+    __slots__ = ("_values", "_names", "_positions")
 
-    CW-054 measured a real ``sqlite3.Row`` and mirrors it on every axis a
-    caller can observe:
-
-    - a column name resolves case-insensitively, the *first* match winning --
-      PG folds an unquoted identifier to lower case, so a query spelling
-      ``SELECT ownerUserId`` describes the column as ``owneruserid`` while the
-      desktop lane keeps the spelling it was given;
-    - an unknown name raises ``IndexError("No item with that key")``, not the
-      ``ValueError`` a bare ``tuple.index`` would leak;
-    - a key that is neither ``str`` nor a usable index raises
-      ``IndexError("Index must be int or string")``, not ``TypeError``;
-    - ``keys()`` hands back a fresh ``list`` a caller may freely mutate.
-
-    ``row == some_tuple`` stays ``False``, which is also what ``sqlite3.Row``
-    does -- neither class is a tuple subclass. ``tests/test_db_portable.py``
-    asserts each of these against a live ``sqlite3.Row`` (TEST-LOGIC, no PG).
-    """
-
-    __slots__ = ("_values", "_names")
-
-    def __init__(self, values: tuple[object, ...], names: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        values: tuple[object, ...],
+        names: tuple[str, ...],
+        positions: dict[str, int] | None = None,
+    ) -> None:
         self._values = values
         self._names = names
+        self._positions = positions if positions is not None else _column_positions(names)
 
-    def __getitem__(self, key: object) -> Any:  # Any：行载荷无类型，与 sqlite3.Row typeshed 同语义
+    def __getitem__(self, key: object) -> Any:
         if isinstance(key, str):
-            # A linear scan, not a dict lookup and not an exact-match-first
-            # shortcut: sqlite3.Row answers ``row["OWNER"]`` with the *first*
-            # column whose name matches case-insensitively, even when a later
-            # column matches exactly. Anything cleverer would silently pick a
-            # different column than the desktop lane does.
-            wanted = key.lower()
-            for index, name in enumerate(self._names):
-                if name.lower() == wanted:
-                    return self._values[index]
-            raise IndexError("No item with that key") from None
+            index = self._positions.get(key.lower())
+            if index is None:
+                raise IndexError("No item with that key")
+            return self._values[index]
         try:
-            # An int (negative included), anything exposing ``__index__`` and a
-            # slice all reach the tuple directly; a float / bytes / None key
-            # raises TypeError there and is re-raised as the IndexError that
-            # sqlite3.Row raises for the same key.
             return self._values[cast(Any, key)]
         except TypeError:
             raise IndexError("Index must be int or string") from None
@@ -229,32 +115,12 @@ def _named_row_factory(cursor: psycopg.Cursor) -> Callable[[Sequence[object]], _
     maker bound to that query's column names."""
     names = tuple(col[0] for col in cursor.description) if cursor.description else ()
 
+    positions = _column_positions(names)
+
     def maker(values: Sequence[object]) -> _NamedRow:
-        return _NamedRow(tuple(values), names)
+        return _NamedRow(tuple(values), names, positions)
 
     return maker
-
-
-# ---------------------------------------------------------------------------
-# The business facade
-# ---------------------------------------------------------------------------
-
-
-class _NoopCursor:
-    """The result of a swallowed SQLite-only statement on the PG lane."""
-
-    def fetchone(self) -> None:
-        return None
-
-    def fetchall(self) -> list[Any]:
-        return []
-
-    @property
-    def rowcount(self) -> int:
-        return -1
-
-
-_NOOP_CURSOR = _NoopCursor()
 
 
 def _pg_literal(value: object) -> str:
@@ -290,121 +156,59 @@ def _pg_literal(value: object) -> str:
 
 
 class BusinessConnection:
-    """The uniform connection the business services see.
+    """Execute and trace PG statements without claiming transaction ownership."""
 
-    Presents the sqlite3-shaped surface the services already use — execute,
-    ``with conn:``, commit, rollback — and dispatches to the active backend.
-    ``.transaction()`` is the explicit write transaction: BEGIN IMMEDIATE on
-    SQLite, a no-op on PostgreSQL where the outer ``fenced_pg_transaction``
-    already holds the transaction. ``commit()``/``rollback()`` are no-ops on
-    PostgreSQL (commit authority stays with the fenced transaction).
-
-    CW-054: the PG lane now implements ``executemany`` (a real batch write that
-    reports ``rowcount``), ``iterdump`` (a real dump for sensitive-data checks)
-    and ``set_trace_callback`` (statement tracing for test counters); none of
-    them may pass as a no-op on the customer lane (PG-02). Constraint
-    violations surface as ``IntegrityConstraintError``.
-
-    ``commit``/``rollback``/``close``/``transaction``/``__exit__`` keep their
-    deliberate PG no-op semantics untouched — commit authority belongs to the
-    outer fenced transaction (CW-055), and this task must not turn a no-op
-    commit into a mid-flight business commit.
-    """
-
-    def __init__(self, backend: PostgresBackend) -> None:
-        self._backend = backend
+    def __init__(self, conn: psycopg.Connection) -> None:
+        self._conn = conn
+        conn.row_factory = cast(Any, _named_row_factory)
         self.ctx: object | None = None  # CustomerSessionContext (T21 fencing)
         self.api_key_id: str | None = None  # Authenticated credential, never client input.
         self.auth_source: str = "internal"
         self._trace_callback: Callable[[str], object] | None = None  # CW-054
 
-    # --- sqlite3-shaped surface ---
-
-    def execute(self, sql: str, params: Sequence[object] = ()) -> _BusinessCursor:
-        if self._trace_callback is not None and isinstance(self._backend, PostgresBackend):
-            # CW-054: sqlite3's trace hook only ever sees a statement that is
-            # actually sent to the engine, so the swallowed BEGIN IMMEDIATE /
-            # PRAGMA no-ops above must not be reported. A test counting
-            # statements would otherwise be charged for work the PG lane never
-            # did. Traced text is the SQL template — psycopg does not expose
-            # sqlite3's parameter-substituted form.
+    def execute(
+        self, sql: str, params: Sequence[object] = (), *, prepare: bool | None = None
+    ) -> _BusinessCursor:
+        if self._trace_callback is not None:
             self._trace_callback(sql)
-        return self._backend.execute(sql, params)
+        try:
+            return self._conn.execute(sql, params, prepare=prepare)
+        except psycopg.IntegrityError as exc:
+            raise _map_integrity_error(exc) from exc
 
     def executemany(self, sql: str, seq: Sequence[Sequence[object]]) -> _BusinessCursor:
-        """sqlite3-shaped batch write; returns a cursor carrying ``rowcount``.
-
-        Both lanes execute the batch for real and report ``rowcount`` equal to
-        the number of parameter sets; an empty sequence reports 0 and writes
-        nothing. ``sqlite3.Connection.executemany`` returns its cursor, so the
-        PG lane matching that shape is what makes the two interchangeable —
-        and it is the only way a caller can see that a non-empty batch really
-        persisted every parameter set. The PG lane was previously a complete
-        no-op, i.e. a batch write on the customer lane persisted nothing.
-        """
-        if self._trace_callback is not None and isinstance(self._backend, PostgresBackend):
-            # Once per batch, not once per parameter set: psycopg3 sends the
-            # whole batch as a single command, whereas sqlite3 hands the trace
-            # hook each substituted statement it executes.
+        if self._trace_callback is not None:
             self._trace_callback(sql)
-        return self._backend.executemany(sql, seq)
+        cur = self._conn.cursor()
+        try:
+            cur.executemany(sql, seq)
+        except psycopg.IntegrityError as exc:
+            raise _map_integrity_error(exc) from exc
+        return cur
 
     def commit(self) -> None:
-        """No-op by design: transaction ownership is the fenced
-        pg_transaction() context on the (now only) PostgreSQL lane. The
-        retired SQLite lane was the only caller-owned-transaction lane."""
+        """Only pg_transaction may commit, after checking the session fence."""
 
     def rollback(self) -> None:
-        """No-op by design: see commit(); rollback is owned by
-        pg_transaction() on error paths."""
+        """The outer transaction rolls back on error."""
 
     @property
     def is_postgres(self) -> bool:
-        """Lane probe for services that must behave by backend (the fair-queue
-        cursor maintenance runs unconditionally on PostgreSQL but has no table
-        on the desktop SQLite lane)."""
-        return isinstance(self._backend, PostgresBackend)
+        return True
 
     @property
     def in_transaction(self) -> bool:
-        """The sqlite3-shaped transaction-state probe the services use.
-
-        SQLite: delegates to the underlying connection. PostgreSQL: the fenced
-        transaction owns the state; report ``True`` once a transaction is open
-        (the psycopg info parity) so callers that guard on it keep working.
-        """
-        return bool(self._backend.raw.info.transaction_status)
+        return bool(self._conn.info.transaction_status)
 
     def close(self) -> None:
-        """No-op by design: pooled PG connections are returned by the
-        pg_transaction() context, never closed by business callers."""
+        """Pool return belongs to pg_transaction."""
 
     def set_trace_callback(self, callback: Callable[[str], object] | None) -> None:
-        """sqlite3-shaped SQL trace hook (tests count statements).
-
-        CW-054: the PG lane now stores the callback and invokes it from
-        ``execute`` for every statement. Setting ``None`` disables tracing.
-        """
         self._trace_callback = callback
 
     def iterdump(self) -> Iterator[str]:
-        """sqlite3-shaped whole-database dump (tests check no secret is stored).
-
-        CW-054: the PG lane now yields real INSERT statements for every user
-        table so sensitive-data checks traverse actual rows instead of an
-        empty iterator.
-        """
-        return self._pg_iterdump()
-
-    def _pg_iterdump(self) -> Iterator[str]:
-        """Yield INSERT statements for every user table on the PG lane.
-
-        Mirrors the sqlite3 ``iterdump`` contract closely enough for the
-        sensitive-data checks: each row becomes an INSERT with literal
-        values (NULL / numeric / quoted string). System catalogs and the
-        alembic_version bookkeeping table are skipped.
-        """
-        conn = self._backend.raw
+        """Yield real INSERTs for sensitive-data checks, excluding migration state."""
+        conn = self._conn
         # Enumerate user tables in the public schema, excluding alembic's.
         tables = conn.execute(
             "SELECT tablename FROM pg_tables "
@@ -426,8 +230,6 @@ class BusinessConnection:
                 values = ", ".join(_pg_literal(v) for v in row)
                 yield f"INSERT INTO {quoted_table} ({col_list}) VALUES ({values});"
 
-    # --- context-manager: `with conn:` commits on success, rolls back on error
-    # --- (the sqlite3 contract the services already rely on)
     def __enter__(self) -> BusinessConnection:
         return self
 
@@ -445,10 +247,8 @@ class BusinessConnection:
 
     @property
     def raw(self) -> psycopg.Connection:
-        return self._backend.raw
-
-    # --- factory ---
+        return self._conn
 
     @classmethod
     def postgres(cls, conn: psycopg.Connection) -> BusinessConnection:
-        return cls(PostgresBackend(conn))
+        return cls(conn)

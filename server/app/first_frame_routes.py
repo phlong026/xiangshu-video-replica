@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -25,22 +25,22 @@ from app.first_frames import (
     confirm_first_frame,
     current_first_frame_candidates,
     delete_created_first_frames,
-    load_first_frame_generation_work,
-    perform_first_frame_generation,
     prepare_first_frame_generation,
-    store_first_frame_generation,
 )
 from app.image_tasks import (
+    FirstFrameExecution,
     enqueue_first_frame_task,
     latest_image_task,
     load_image_task,
     require_first_frame_task_access,
+    run_first_frame_task_outside_transaction,
 )
-from app.media_routes import get_media_storage
+from app.media_routes import get_request_media_storage
 from app.permissions import remap_security_denial, require_project_access
 from app.settings import SettingsRepository, SettingsUnavailableError
-from app.source_frames import latest_version
 from app.storage import StorageAdapter
+from app.task_response import TaskResponse
+from app.versions import VersionResponse, latest_version, version_history
 
 router = APIRouter(prefix="/api", tags=["first-frames"])
 
@@ -65,6 +65,7 @@ class GenerateFirstFramesRequest(BaseModel):
 
 class EnqueueFirstFramesRequest(GenerateFirstFramesRequest):
     idempotency_key: str = Field(min_length=8, max_length=200)
+    shot_card_version_id: str | None = Field(default=None, min_length=1)
 
 
 FirstFrameTaskStage = Literal[
@@ -78,22 +79,12 @@ FirstFrameTaskStage = Literal[
 ]
 
 
-class FirstFrameTaskResponse(BaseModel):
+class FirstFrameTaskResponse(TaskResponse):
     model_config = ConfigDict(extra="forbid")
 
-    id: str
     project_id: str
-    status: str
     stage: FirstFrameTaskStage
-    attempt: int
     result_version_id: str | None
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
 
 
 class ConfirmFirstFrameRequest(BaseModel):
@@ -105,72 +96,81 @@ class ConfirmFirstFrameRequest(BaseModel):
     # 历史版本放开：显式指定候选版本（可指向历史版本）时，该图从此版本里
     # 选定；缺省时仍只接受当前（最新）候选集。
     first_frame_candidates_version_id: str | None = Field(default=None, min_length=1)
+    reuse_analysis_version_id: str | None = Field(default=None, min_length=1)
+    reuse_shot_card_version_id: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def require_complete_reuse_target(self) -> ConfirmFirstFrameRequest:
+        if self.reuse_analysis_version_id or self.reuse_shot_card_version_id:
+            if not (
+                self.first_frame_candidates_version_id
+                and self.reuse_analysis_version_id
+                and self.reuse_shot_card_version_id
+            ):
+                raise ValueError("复用首帧必须指定候选、拆解和分镜版本。")
+        return self
 
 
-class VersionResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str
-    project_id: str
-    asset_id: str | None
-    kind: str
-    version_number: int
-    payload: dict[str, Any]
-    created_by_user_id: str | None
-    created_at: str
-
-
-def get_image_provider(conn: BusinessReadConn) -> ImageProvider:
-    has_saved_apilio_config = (
-        conn.execute(
-            "SELECT 1 FROM provider_settings WHERE provider = %s",
-            ("apilio",),
-        ).fetchone()
+def _apilio_api_key(conn: BusinessReadConn, *, quality: bool) -> str | None:
+    prefix = "FIRST_FRAME_QUALITY" if quality else "APILIO"
+    unavailable = f"{prefix}_SETTINGS_UNAVAILABLE"
+    required = {
+        "code": f"{prefix}_SETTINGS_REQUIRED",
+        "message": (
+            "首帧自动质检服务尚未配置，请联系管理员。"
+            if quality
+            else "图像生成服务尚未配置，请联系管理员。"
+        ),
+    }
+    saved = (
+        conn.execute("SELECT 1 FROM provider_settings WHERE provider = %s", ("apilio",)).fetchone()
         is not None
     )
+    missing: SettingsUnavailableError | None = None
     try:
         config = SettingsRepository(conn).load_provider_config("apilio")
     except SettingsUnavailableError as exc:
-        if has_saved_apilio_config:
+        # 生产质检把缺失配置也视为不可用，生图只在已保存配置无法解密时返回该错误。
+        if saved or (quality and is_customer_production()):
             raise HTTPException(
-                status_code=503,
+                503,
                 detail={
-                    "code": "APILIO_SETTINGS_UNAVAILABLE",
+                    "code": unavailable,
                     "message": (
-                        "Apilio settings cannot be decrypted. Ask an administrator to repair them."
+                        "首帧自动质检服务尚未正确配置，请联系管理员。"
+                        if quality
+                        else "Apilio settings cannot be decrypted. "
+                        "Ask an administrator to repair them."
                     ),
                 },
             ) from exc
-        if is_customer_production():
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "APILIO_SETTINGS_REQUIRED",
-                    "message": "图像生成服务尚未配置，请联系管理员。",
-                },
-            ) from exc
-        return FakeImageProvider()
+        missing = exc
+        config = {}
     if not config:
         if is_customer_production():
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "APILIO_SETTINGS_REQUIRED",
-                    "message": "图像生成服务尚未配置，请联系管理员。",
-                },
-            )
-        return FakeImageProvider()
-    api_key = config.get("api_key")
+            raise HTTPException(503, detail=required) from missing
+        return None
+    api_key = config.get("analysis_api_key") if quality else None
+    api_key = api_key or config.get("api_key")
     if not api_key:
         raise HTTPException(
-            status_code=503,
+            503,
             detail={
-                "code": "APILIO_SETTINGS_UNAVAILABLE",
+                "code": unavailable,
                 "message": (
-                    "Apilio API Key is unavailable. Ask an administrator to repair settings."
+                    "首帧自动质检密钥不可用，请联系管理员。"
+                    if quality
+                    else "Apilio API Key is unavailable. Ask an administrator to repair settings."
                 ),
             },
         )
+    return api_key
+
+
+def get_image_provider(conn: BusinessReadConn) -> ImageProvider:
+    api_key = _apilio_api_key(conn, quality=False)
+    if api_key is None:
+        return FakeImageProvider()
     return ApilioImageProvider(
         api_key=api_key,
         # The desktop settings page does not expose a custom Apilio endpoint.
@@ -178,6 +178,26 @@ def get_image_provider(conn: BusinessReadConn) -> ImageProvider:
         # receiving the configured bearer token (same policy as the analysis path).
         base_url=APILIO_DEFAULT_BASE_URL,
     )
+
+
+def get_character_sheet_image_provider(conn: BusinessReadConn) -> ImageProvider:
+    """人物五视图/场景造型专用注入：Apilio sunburst 主备（2026-12-10 用户选定）。
+
+    主 gpt-image-2.6-sunburst、备 gpt-image-2.5-sunburst；Apilio 配置缺失时
+    回退 ``get_image_provider``（原 gpt-image-2 通道）。H3-Image 生图代码保留
+    （app/metaso_image.py 与对应 Provider 类），但从默认装配中移除，需要时
+    可重新接入。首帧管线不受影响。
+    """
+    # 延迟导入：character_image_provider 顶层引用本模块的类型，避免成环。
+    from app.character_image_provider import (
+        ApilioSunburstSheetProvider,
+        load_apilio_character_provider,
+    )
+
+    apilio_character = load_apilio_character_provider(conn)
+    if apilio_character is not None:
+        return ApilioSunburstSheetProvider(client=apilio_character.client)
+    return get_image_provider(conn)
 
 
 def get_first_frame_quality_inspector(conn: BusinessReadConn) -> FirstFrameQualityInspector:
@@ -191,51 +211,16 @@ def get_first_frame_quality_inspector(conn: BusinessReadConn) -> FirstFrameQuali
                 },
             )
         return FakeFirstFrameQualityInspector()
-    has_saved_apilio_config = (
-        conn.execute(
-            "SELECT 1 FROM provider_settings WHERE provider = %s",
-            ("apilio",),
-        ).fetchone()
-        is not None
-    )
-    try:
-        config = SettingsRepository(conn).load_provider_config("apilio")
-    except SettingsUnavailableError as exc:
-        if has_saved_apilio_config or is_customer_production():
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "FIRST_FRAME_QUALITY_SETTINGS_UNAVAILABLE",
-                    "message": "首帧自动质检服务尚未正确配置，请联系管理员。",
-                },
-            ) from exc
+    api_key = _apilio_api_key(conn, quality=True)
+    if api_key is None:
         return FakeFirstFrameQualityInspector()
-    if not config:
-        if is_customer_production():
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "FIRST_FRAME_QUALITY_SETTINGS_REQUIRED",
-                    "message": "首帧自动质检服务尚未配置，请联系管理员。",
-                },
-            )
-        return FakeFirstFrameQualityInspector()
-    api_key = config.get("analysis_api_key") or config.get("api_key")
-    if not api_key:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "FIRST_FRAME_QUALITY_SETTINGS_UNAVAILABLE",
-                "message": "首帧自动质检密钥不可用，请联系管理员。",
-            },
-        )
     return ApilioFirstFrameQualityInspector(
         api_key=api_key,
         base_url=APILIO_DEFAULT_BASE_URL,
     )
 
 
-FirstFrameStorage = Annotated[StorageAdapter, Depends(get_media_storage)]
+FirstFrameStorage = Annotated[StorageAdapter, Depends(get_request_media_storage)]
 InjectedImageProvider = Annotated[ImageProvider, Depends(get_image_provider)]
 
 
@@ -270,16 +255,10 @@ def generate_project_first_frames(
             character_version_id=request.character_version_id,
             character_reference_selection_id=request.character_reference_selection_id,
         )
-    # COS reads, provider generation and COS writes routinely take 1–3
-    # minutes. They
-    # must run after the fenced customer transaction releases its session-row
-    # lock; otherwise every concurrent desktop request appears to be offline.
-    work = load_first_frame_generation_work(plan, storage=storage)
-    generated = perform_first_frame_generation(
-        work,
-        provider=provider,
+    # 外呼和对象存储耗时较长，先释放客户会话锁，避免阻塞同一会话的其他请求。
+    work, stored = run_first_frame_task_outside_transaction(
+        FirstFrameExecution(plan=plan, provider=provider), storage=storage
     )
-    stored = store_first_frame_generation(work, storage=storage, generated=generated)
     try:
         with db.write() as (conn, _actor):
             row = complete_first_frame_generation(
@@ -295,7 +274,7 @@ def generate_project_first_frames(
             actor_id=work.actor.id,
         )
         raise
-    return version_response(row)
+    return VersionResponse.from_row(row)
 
 
 @router.post(
@@ -323,8 +302,37 @@ def create_project_first_frame_task(
             idempotency_key=request.idempotency_key,
             aspect_ratio=request.aspect_ratio,
             replace_scene=request.replace_scene,
+            shot_card_version_id=request.shot_card_version_id,
         )
         return first_frame_task_response(row)
+
+
+def require_frame_task_access(
+    conn: ReadDatabase,
+    actor: ShortAuthUser,
+    row: BusinessRow,
+    *,
+    frame: Literal["first", "source"],
+) -> None:
+    try:
+        if frame == "first":
+            require_first_frame_task_access(conn, actor=actor, row=row)
+        else:
+            require_project_access(
+                conn,
+                actor=actor,
+                project_id=str(row["project_id"]),
+                action="source_frame.task.read",
+            )
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        detail = (
+            {"code": "IMAGE_TASK_NOT_FOUND", "message": "生成任务不存在。"}
+            if frame == "first"
+            else {"code": "SOURCE_FRAME_TASK_NOT_FOUND", "message": "取帧任务不存在。"}
+        )
+        raise remap_security_denial(exc, status_code=404, detail=detail) from exc
 
 
 @router.get("/first-frame-tasks/{task_id}", response_model=FirstFrameTaskResponse)
@@ -334,16 +342,7 @@ def read_first_frame_task(
     actor: ShortAuthUser,
 ) -> FirstFrameTaskResponse:
     row = load_image_task(conn, table="first_frame_tasks", task_id=task_id)
-    try:
-        require_first_frame_task_access(conn, actor=actor, row=row)
-    except HTTPException as exc:
-        if exc.status_code == 404:
-            raise remap_security_denial(
-                exc,
-                status_code=404,
-                detail={"code": "IMAGE_TASK_NOT_FOUND", "message": "生成任务不存在。"},
-            ) from exc
-        raise
+    require_frame_task_access(conn, actor, row, frame="first")
     return first_frame_task_response(row)
 
 
@@ -383,7 +382,7 @@ def read_latest_first_frames(
         ):
             return None
         raise
-    return version_response(row)
+    return VersionResponse.from_row(row)
 
 
 @router.get("/projects/{project_id}/first-frames/history", response_model=list[VersionResponse])
@@ -393,18 +392,8 @@ def read_first_frame_history(
     actor: ShortAuthUser,
 ) -> list[VersionResponse]:
     require_project_access(conn, actor=actor, project_id=project_id, action="first_frame.read")
-    rows = conn.execute(
-        """
-        SELECT id, project_id, asset_id, kind, version_number, payload_json,
-               created_by_user_id, created_at
-        FROM versions
-        WHERE project_id = %s AND kind = %s
-        ORDER BY version_number DESC
-        LIMIT 20
-        """,
-        (project_id, "first_frame_candidates"),
-    ).fetchall()
-    return [version_response(row) for row in rows]
+    rows = version_history(conn, project_id, "first_frame_candidates", limit=20)
+    return [VersionResponse.from_row(row) for row in rows]
 
 
 @router.post("/projects/{project_id}/first-frames/confirm", response_model=VersionResponse)
@@ -414,16 +403,27 @@ def confirm_project_first_frame(
     db: BusinessDbDep,
 ) -> VersionResponse:
     with db.write() as (conn, actor):
-        return version_response(
-            confirm_first_frame(
-                conn,
-                project_id=project_id,
-                first_frame_asset_id=request.first_frame_asset_id,
-                actor=actor,
-                allow_unverified=request.allow_unverified,
-                first_frame_candidates_version_id=request.first_frame_candidates_version_id,
-            )
+        selection = confirm_first_frame(
+            conn,
+            project_id=project_id,
+            first_frame_asset_id=request.first_frame_asset_id,
+            actor=actor,
+            allow_unverified=request.allow_unverified,
+            first_frame_candidates_version_id=request.first_frame_candidates_version_id,
+            reuse_analysis_version_id=request.reuse_analysis_version_id,
+            reuse_shot_card_version_id=request.reuse_shot_card_version_id,
         )
+        try:
+            mode = json.loads(str(selection["payload_json"])).get("review_mode")
+        except (AttributeError, TypeError, ValueError):
+            mode = None
+        if mode == "HUMAN_CONFIRMATION":
+            # 客户在复刻卡片或原项目里选定了首帧：立即唤醒正在等选图的编排任务，
+            # 不让它继续按退避轮询等下去。
+            from app.replica_pipeline import wake_first_frame_review
+
+            wake_first_frame_review(conn, project_id=project_id)
+        return VersionResponse.from_row(selection)
 
 
 @router.get(
@@ -442,43 +442,18 @@ def read_latest_first_frame_selection(
     # 历史版本放开：已确认首帧可能指向旧候选版本（用户显式选择了历史图）。
     # 这里只如实读取记录，不再用“必须等于最新候选版本”把已确认结果整体
     # 置为 409；过期与否由 H3 生成门禁与前端警示承担。
-    return version_response(row)
-
-
-def version_response(row: BusinessRow) -> VersionResponse:
-    return VersionResponse(
-        id=str(row["id"]),
-        project_id=str(row["project_id"]),
-        asset_id=None if row["asset_id"] is None else str(row["asset_id"]),
-        kind=str(row["kind"]),
-        version_number=int(row["version_number"]),
-        payload=json.loads(str(row["payload_json"])),
-        created_by_user_id=None
-        if row["created_by_user_id"] is None
-        else str(row["created_by_user_id"]),
-        created_at=str(row["created_at"]),
-    )
+    return VersionResponse.from_row(row)
 
 
 def first_frame_task_response(row: BusinessRow) -> FirstFrameTaskResponse:
-    return FirstFrameTaskResponse(
-        id=str(row["id"]),
+    return FirstFrameTaskResponse.from_row(
+        row,
         project_id=str(row["project_id"]),
         status=str(row["status"]),
         stage=first_frame_task_stage(row),
-        attempt=int(row["attempt"]),
         result_version_id=(
             None if row["result_version_id"] is None else str(row["result_version_id"])
         ),
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
-        retryable=bool(row["retryable"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
     )
 
 

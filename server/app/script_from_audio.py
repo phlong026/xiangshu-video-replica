@@ -52,6 +52,7 @@ from app.media_tools import (
 from app.permissions import require_not_auditor, require_project_access
 from app.storage import StorageAdapter
 from app.task_lease import claim_script_from_audio_task
+from app.task_response import TaskResponse
 
 logger = logging.getLogger("app.script_from_audio")
 
@@ -78,22 +79,12 @@ class ScriptFromAudioResult(BaseModel):
     language: str | None = None
 
 
-class ScriptFromAudioTaskResponse(BaseModel):
+class ScriptFromAudioTaskResponse(TaskResponse):
     model_config = ConfigDict(extra="forbid")
 
-    id: str
     project_id: str
     source_asset_id: str
-    status: str
-    attempt: int
     result: ScriptFromAudioResult | None
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
     charged_credits: int | None = None
 
 
@@ -162,22 +153,12 @@ def script_from_audio_task_response(
         if conn is not None and row["status"] == "SUCCEEDED"
         else None
     )
-    return ScriptFromAudioTaskResponse(
-        id=str(row["id"]),
+    return ScriptFromAudioTaskResponse.from_row(
+        row,
         project_id=str(row["project_id"]),
         source_asset_id=str(row["source_asset_id"]),
         status=str(row["status"]),
-        attempt=int(row["attempt"]),
         result=result,
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
-        retryable=bool(row["retryable"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
         charged_credits=int(charge[0]) if charge is not None else None,
     )
 
@@ -635,7 +616,12 @@ def mark_script_from_audio_submission_started(
         raise script_from_audio_error(409, "SCRIPT_FROM_AUDIO_LEASE_LOST", "任务租约已失效。")
     from app.usage_billing import begin_source_attempt
 
-    if begin_source_attempt(conn, lease.id, service="asr") is None:
+    if (
+        begin_source_attempt(
+            conn, lease.id, service="asr", user_id=lease.created_by_user_id, source_kind="asr"
+        )
+        is None
+    ):
         raise script_from_audio_error(
             503, "SCRIPT_FROM_AUDIO_BILLING_MISSING", "转写计费单缺失，请联系管理员核实。"
         )
@@ -796,17 +782,20 @@ def complete_script_from_audio_task(
     )
     if updated.rowcount != 1:
         raise script_from_audio_error(409, "SCRIPT_FROM_AUDIO_LEASE_LOST", "任务租约已失效。")
-    from app.usage_billing import complete_source_attempt, find_operation, finish_source
+    from app.usage_billing import complete_operation_attempt, find_operation, finish_operation
 
+    operation_id = find_operation(conn, lease.id, service="asr", user_id=lease.created_by_user_id)
+    if operation_id is None:
+        raise script_from_audio_error(
+            503, "SCRIPT_FROM_AUDIO_BILLING_MISSING", "转写计费单缺失，请联系管理员核实。"
+        )
     if task["provider_task_id"]:
         # 旧任务可能已保存回执但缺调用行。保留已证实的调用和实测时长，
         # 让核对员据历史账单补价，避免对已发出的请求套用今天的费率。
-        operation_id = find_operation(conn, lease.id, service="asr")
-        if operation_id:
-            from app.billing_catalog import SERVICES
+        from app.billing_catalog import SERVICES
 
-            conn.execute(
-                """
+        conn.execute(
+            """
                 INSERT INTO billing_attempts(id,operation_id,attempt_key,service,provider,unit)
                 SELECT %s,o.id,'recovered-receipt','asr',%s,'second'
                 FROM billing_operations o WHERE o.id=%s AND o.state='PENDING'
@@ -814,19 +803,17 @@ def complete_script_from_audio_task(
                     AND a.service='asr')
                 ON CONFLICT DO NOTHING
                 """,
-                (str(uuid4()), SERVICES["asr"].provider, operation_id),
-            )
-    complete_source_attempt(conn, lease.id, usage=result.duration_sec)
-    if result.duration_sec is not None:
-        finish_source(conn, lease.id, units=result.duration_sec, succeeded=True)
-    else:
+            (str(uuid4()), SERVICES["asr"].provider, operation_id),
+        )
+    complete_operation_attempt(conn, operation_id, usage=result.duration_sec)
+    units = result.duration_sec
+    if units is None:
         # 供应商没回时长的成功结果按预留预算结算：文案已经交付，绝不能
         # 把计费单留在 PENDING（交付未扣费，且对账器按「SUCCEEDED 且有
         # 时长」过滤，永远兜不到这一行）。
         budget = conn.execute(
-            "SELECT budget_units FROM billing_operations WHERE source_id=%s AND service='asr' "
-            "ORDER BY billing_round DESC LIMIT 1",
-            (lease.id,),
+            "SELECT budget_units FROM billing_operations WHERE id=%s",
+            (operation_id,),
         ).fetchone()
         if budget is None or budget[0] is None:
             raise script_from_audio_error(
@@ -834,7 +821,8 @@ def complete_script_from_audio_task(
                 "SCRIPT_FROM_AUDIO_BILLING_MISSING",
                 "转写计费单缺失，请联系管理员核实。",
             )
-        finish_source(conn, lease.id, units=budget[0], succeeded=True)
+        units = budget[0]
+    finish_operation(conn, operation_id=operation_id, units=units, succeeded=True)
     conn.commit()
 
 
@@ -918,8 +906,17 @@ def fail_script_from_audio_task(
             conn,
             lease.id,
             usage=cause.usage_seconds if isinstance(cause, AsrProviderError) else None,
+            service="asr",
+            user_id=lease.created_by_user_id,
         )
-        finish_source(conn, lease.id, units=0, succeeded=False)
+        finish_source(
+            conn,
+            lease.id,
+            units=0,
+            succeeded=False,
+            service="asr",
+            user_id=lease.created_by_user_id,
+        )
     conn.commit()
 
 
