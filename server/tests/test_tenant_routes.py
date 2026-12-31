@@ -514,3 +514,77 @@ def test_ten_companies_and_transaction_scoped_renewals(client, dsn):
             company_scope(conn, ids[1])
             raise RuntimeError("回滚公司上下文")
         assert conn.execute("SELECT count(*) FROM tenant_renewals").fetchone()[0] == 0
+
+
+def test_recent_charges_match_original_payer_and_hide_non_charges(client, dsn, monkeypatch):
+    """同一笔积分从预留到实扣只显示一次，持钥员工不是付款公司。"""
+    from datetime import datetime
+
+    from app.api_key_service import API_KEY_HMAC_KEY_ENV, create_api_key
+    from app.db_portable import BusinessConnection
+    from app.usage_billing import accept_operation, finish_operation
+
+    monkeypatch.setenv(API_KEY_HMAC_KEY_ENV, secrets.token_urlsafe(48))
+    headers = _platform(client)
+    aid = _open(client, headers, "alpha")
+    _open(client, headers, "bravo")
+    session = _login(client, "alphaboss")
+    assert session.json()["recent_charges"] == []
+    opened = client.post(
+        MEMBERS,
+        headers=_headers(session),
+        json={
+            **REASON,
+            "username": "alice",
+            "display_name": "甲员工",
+            "password": PASS,
+            "allow_api_keys": True,
+            "businesses": ["analysis"],
+        },
+    )
+    uid = opened.json()["user_id"]
+    with psycopg.connect(dsn) as conn:
+        _, key = create_api_key(conn, user_id=uid)
+        conn.execute("UPDATE wallets SET available_credits=100 WHERE user_id=%s", (aid,))
+        conn.execute(
+            "INSERT INTO billing_tariffs (service,enabled,unit_credits) "
+            "VALUES ('analysis',true,2) ON CONFLICT (service) DO UPDATE "
+            "SET enabled=true,unit_credits=2"
+        )
+        db = BusinessConnection.postgres(conn)
+        db.api_key_id = key.id
+        db.auth_source = "api_key"
+        for i in range(14):
+            oid = accept_operation(
+                db, user_id=uid, service="analysis", source_id=f"private-{i}", units=1
+            )
+            if i < 13:
+                finish_operation(db, operation_id=oid, units=1, succeeded=i < 12)
+    with psycopg.connect(dsn) as conn:
+        posted = conn.execute(
+            "SELECT o.id,o.completed_at,-t.reserved_delta FROM wallet_transactions t "
+            "JOIN billing_operations o ON o.id=t.billing_operation_id "
+            "WHERE t.type='SETTLE' AND t.user_id=%s AND o.payer_user_id=%s "
+            "ORDER BY o.completed_at DESC,o.id DESC",
+            (uid, aid),
+        ).fetchall()
+    assert len(posted) == 12
+    result = client.get(SESSION, headers=WEB).json()
+    assert result["tenant"]["charged_credits"] == sum(p[2] for p in posted)
+    for item in result["recent_charges"]:
+        item["completed_at"] = datetime.fromisoformat(item["completed_at"]).isoformat()
+    assert result["recent_charges"] == [
+        {
+            "operation_id": oid,
+            "completed_at": when.isoformat(),
+            "service": "视频分析",
+            "display_name": "甲员工",
+            "charged_credits": charged,
+        }
+        for oid, when, charged in posted[:10]
+    ]
+    assert _login(client, "bravoboss").json()["recent_charges"] == []
+    assert len(_login(client, "alphaboss").json()["recent_charges"]) == 10
+    with psycopg.connect(dsn) as conn:
+        conn.execute("UPDATE tenants SET valid_until=now()-interval '1 second' WHERE id=%s", (aid,))
+    assert client.get(SESSION, headers=WEB).json()["recent_charges"] == []

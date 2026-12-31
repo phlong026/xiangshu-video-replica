@@ -14,6 +14,7 @@ import {
   useViralAutoCache,
   useViralCacheProgress,
   viralCacheKey,
+  viralCacheLocalUrl,
 } from "./viralCache";
 
 // 桌面端判定默认仍是 false（jsdom 里就是如此），需要验证完整缓存轮询的用例自行打开。
@@ -238,6 +239,7 @@ describe("归档数据源（缓存不再依赖会过期的源站直链）", () =
       url: "https://archive.test/viral/douyin/native-1.mp4?sign=abc",
       contentType: "video/mp4",
       cacheHit: true,
+      publicCache: true,
     });
     core.isTauri.mockReturnValue(true);
   });
@@ -245,6 +247,22 @@ describe("归档数据源（缓存不再依赖会过期的源站直链）", () =
     core.isTauri.mockReturnValue(false);
   });
 
+  it.each([undefined, false])(
+    "私有或旧版归档不落盘，已缓存视频也重新授权 %s",
+    async (publicCache) => {
+      const url = "https://archive.invalid/once";
+      api.fetchViralVideoMedia.mockResolvedValue({
+        url,
+        kind: "video",
+        publicCache,
+      });
+      await expect(ensureViralArchiveCache("douyin", "v")).resolves.toBe(url);
+      expect(core.invoke).not.toHaveBeenCalled();
+      core.invoke.mockResolvedValue("cached.mp4");
+      await expect(viralCacheLocalUrl("douyin", "v")).resolves.toBeNull();
+      expect(api.fetchViralVideoMedia).toHaveBeenCalledTimes(2);
+    },
+  );
   it("先取归档地址再入队，视频号同样走归档（无需密钥、无需计费直链）", async () => {
     await ensureViralArchiveCache("wechat_channels", "wx/1");
     // 只有 kind=video 的归档件是播放/抽音轨要用的原件。
@@ -297,6 +315,7 @@ describe("useViralAutoCache（翻页即缓存）", () => {
       url: `https://archive.test/${platform}/${videoId}.mp4`,
       contentType: "video/mp4",
       cacheHit: true,
+      publicCache: true,
     }));
     const { result } = renderHook(() =>
       useViralAutoCache([
@@ -324,6 +343,7 @@ describe("useViralAutoCache（翻页即缓存）", () => {
         url: "https://archive.test/douyin/native-1.mp4",
         contentType: "video/mp4",
         cacheHit: true,
+        publicCache: true,
       });
     const videos = [{ platformKey: "douyin", nativeId: "native-1" }];
     const { result, rerender } = renderHook(

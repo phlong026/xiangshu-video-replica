@@ -37,8 +37,8 @@ const MIN_SEGMENT_BYTES: u64 = 512 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
 /// 单次源站请求超时。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// 缓存根目录名，位于 app_data_dir 之下。
-const CACHE_DIR_NAME: &str = "viral-cache";
+/// 旧目录可能混有个人导入。新版本只遍历明确公开的缓存，不迁移或删除旧文件。
+const CACHE_DIR_NAME: &str = "viral-cache/public-v2";
 
 /// 常见浏览器的 UA。部分 CDN 对无 UA 的请求直接拒绝。
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
@@ -118,7 +118,7 @@ impl ViralCache {
         }
     }
 
-    /// 解析缓存根目录：`{app_data_dir}/viral-cache`。
+    /// 解析缓存根目录：`{app_data_dir}/viral-cache/public-v2`。
     pub fn from_app<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Self, String> {
         let base = app
             .path()

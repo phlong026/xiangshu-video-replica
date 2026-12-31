@@ -11,7 +11,7 @@
   padding: 0;
 }
 .uc-center {
-  --uc-gold: #e8b441;
+  --uc-gold: var(--brand-accent, #e8b441);
   --uc-muted: #a2a5ad;
   --uc-gutter: max(clamp(16px, 3vw, 32px), calc((100% - 1440px) / 2));
   color: #eef0f4;

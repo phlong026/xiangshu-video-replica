@@ -3,16 +3,17 @@ import { type FormEvent, useState } from "react";
 import { type CustomerApiError, customerVisibleErrorMessage } from "../api";
 import activationDeviceIcon from "../assets/brand/activation-device.png";
 import activationLockIcon from "../assets/brand/activation-lock.png";
-import zhongshuLogoMark from "../assets/brand/zhongshu-logo-mark.svg";
+import { BrandLogo, useBrand } from "../BrandIdentity";
 import type { CustomerActivationFormInput } from "./useCustomerSession";
 
 export function CustomerAccessBrand() {
+  const brand = useBrand();
   return (
     <div className="customer-access-brand">
-      <img alt="众墅之家" src={zhongshuLogoMark} />
+      <BrandLogo />
       <span className="customer-access-brand__name">
-        <strong>众墅之家</strong>
-        <small>AI 即创</small>
+        <strong>{brand?.name ?? "众墅之家"}</strong>
+        <small>{brand ? "视频创作平台" : "AI 即创"}</small>
       </span>
     </div>
   );
@@ -35,6 +36,7 @@ export function ActivationPage({
   error: CustomerApiError | null;
   onPairDevice?(): void;
 }) {
+  const brand = useBrand();
   const [activationCode, setActivationCode] = useState("");
   const [deviceName, setDeviceName] = useState("");
 
@@ -57,7 +59,9 @@ export function ActivationPage({
       >
         <CustomerAccessBrand />
         <div className="customer-access-body">
-          <h1 id="activation-title">激活众墅之家 · AI 即创</h1>
+          <h1 id="activation-title">
+            激活{brand?.name ?? "众墅之家 · AI 即创"}
+          </h1>
           <p className="customer-access-lead">
             输入有效激活码即可进入，本机会自动识别并关联您的账号。
           </p>

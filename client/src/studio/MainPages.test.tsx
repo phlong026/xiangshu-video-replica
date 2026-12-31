@@ -1465,6 +1465,36 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(loadStudioTaskDetail.mock.calls.length).toBeLessThanOrEqual(3);
   });
 
+  it("一键复刻按原授权列出含成片的实扣、预占和剩余上限", () => {
+    const replica: StudioTask = {
+      id: "pipeline-total-cost",
+      backendId: "pipeline-total-cost",
+      backendKind: "replica_pipeline",
+      title: "复刻任务",
+      type: "视频复刻",
+      status: "running",
+      submitted: "2026-12-03T12:00:00Z",
+      feeSummary: {
+        settledCredits: 8,
+        reservedCredits: 0,
+        newCredits: 0,
+        totalAuthorization: {
+          maxCredits: 50,
+          settledCredits: 8,
+          reservedCredits: 30,
+          newCredits: 0,
+        },
+      },
+    };
+    useStudio.mockReturnValue(studio(replica.id, { data: data([replica]) }));
+    render(<TaskDetailPage />);
+    expect(screen.getByText("最高授权")).toBeVisible();
+    expect(screen.getByText("50 积分")).toBeVisible();
+    expect(screen.getByText("30 积分")).toBeVisible();
+    expect(screen.getByText("可能新增")).toBeVisible();
+    expect(screen.queryByText(/仅汇总视频拆解/)).toBeNull();
+  });
+
   it("失败复刻无生成批次时仍显示预处理账单、首帧对照并可回原项目", async () => {
     const failedReplica: StudioTask = {
       id: "pipeline-failed-billing",

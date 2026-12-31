@@ -9,6 +9,7 @@ import {
   getAccountDiagnosisAvailability,
   listAccountDiagnoses,
 } from "../api";
+import { useBrand } from "../BrandIdentity";
 import { CustomerRechargeDialog } from "../customer/CustomerRechargeDialog";
 import { useStudio } from "./context";
 import { Button } from "./ui";
@@ -157,7 +158,10 @@ function ScoreTrend({
   );
 }
 
-function buildReportMarkdown(result: AccountDiagnosisResult): string {
+function buildReportMarkdown(
+  result: AccountDiagnosisResult,
+  company: string,
+): string {
   const doc = result.report;
   if (!doc) return "";
   const lines: string[] = [
@@ -204,7 +208,7 @@ function buildReportMarkdown(result: AccountDiagnosisResult): string {
       `| ${work.recommended ? "★ " : ""}${work.title || "（无标题）"} | ${work.digg} | ${work.comment} | ${work.share} | ${work.collect} |`,
     );
   }
-  lines.push("", `> 由众墅之家账号诊断生成 · ${new Date().toLocaleString()}`);
+  lines.push("", `> 由${company}账号诊断生成 · ${new Date().toLocaleString()}`);
   return lines.join("\n");
 }
 
@@ -215,6 +219,7 @@ function errorCode(cause: unknown): string | undefined {
 }
 
 export function AccountDiagnosisPage() {
+  const brand = useBrand();
   const { requireLogin, review, notify, navigate, customerAccount, state } =
     useStudio();
   const [input, setInput] = useState(state.accountDiagnosisInput ?? "");
@@ -315,7 +320,7 @@ export function AccountDiagnosisPage() {
 
   function exportReport() {
     if (!result) return;
-    const markdown = buildReportMarkdown(result);
+    const markdown = buildReportMarkdown(result, brand?.name ?? "众墅之家");
     const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");

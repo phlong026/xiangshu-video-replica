@@ -287,7 +287,7 @@ function useViralPlayback(
     loadingRef.current = true;
     setPlayback({ status: "loading" });
     try {
-      // §6.3：只播**本地已缓存**的视频，服务器不再参与播放。
+      // 本地文件只有本次服务端授权允许公开缓存时才能播放。
       const localUrl = await viralCacheLocalUrl(
         video.platformKey,
         video.nativeId,
@@ -952,7 +952,8 @@ function ReplicaPipelineControl({
           `人物场景形象：${replicaSceneLabel(scene)}\n` +
           `拆解 ${total.analysisCredits}，首帧 ${total.firstFrameCredits}（${total.firstFrameQuantity} 张），` +
           `成片 ${total.generationCredits}，时长 ${total.durationSeconds} 秒。\n` +
-          "确认后将按本报价发起任务，重试不会自动换价。是否确认？",
+          "分阶段预占，按实际用量结算。积分不足时暂停，充值后自动继续，重试沿用本次报价。\n" +
+          `当前已结算 0，预占中 0，可能新增最多 ${total.totalCredits} 积分。确认发起？`,
       );
       if (!acknowledged) {
         clearViralImportIdempotencyKey(user.id, scope, attemptKey);
@@ -1475,6 +1476,11 @@ function ReplicaPipelineControl({
           查看任务进度
         </Button>
       )}
+      {status?.stageDetail?.balanceWait === true && (
+        <Button variant="quiet" disabled={busy} onClick={abandon}>
+          放弃后续阶段
+        </Button>
+      )}
       {waitingForStoryboard && status?.projectId ? (
         <div className="replica-pipeline-review">
           <ul>
@@ -1979,9 +1985,13 @@ export function ViralCard({
             notify("已开始下载，请在新窗口完成保存");
           return;
         }
-        await ensureViralCacheForVideo({ platformKey, nativeId });
-        await awaitViralCacheReady(platformKey, nativeId);
-        const assetUrl = await viralCacheLocalUrl(platformKey, nativeId);
+        const direct = await ensureViralCacheForVideo({
+          platformKey,
+          nativeId,
+        });
+        if (!direct) await awaitViralCacheReady(platformKey, nativeId);
+        const assetUrl =
+          direct ?? (await viralCacheLocalUrl(platformKey, nativeId));
         if (!assetUrl) {
           notify("本地缓存尚未就绪，请稍后重试。");
           return;

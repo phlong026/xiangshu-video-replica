@@ -9,6 +9,7 @@ from psycopg.rows import dict_row
 
 from app.admin_cash_evidence import CASH_ORDER_ELIGIBLE
 from app.admin_write_contract import http_error
+from app.billing_catalog import SERVICES
 from app.billing_reports import _UNKNOWN_COST
 
 # 主体、用量、支付、退款均先按公司汇总。关联支付明细前不能摊开成员与计费行，
@@ -74,6 +75,24 @@ CROSS JOIN LATERAL (
 """
 
 
+# 和累计消耗在同一条语句取数，避免结算并发时明细比合计先更新。
+# 先按受理时冻结的付款人筛选并限量，持钥人名下的流水也计入原公司。
+_COMPANY_REPORT = f"""
+SELECT report.*,coalesce((
+    SELECT json_agg(item ORDER BY item.completed_at DESC,item.operation_id DESC) FROM (
+        SELECT o.id AS operation_id,o.completed_at,o.service,u.display_name,o.charged_credits
+        FROM billing_operations o
+        JOIN tenant_memberships m ON m.tenant_id=o.payer_user_id AND m.user_id=o.user_id
+        JOIN users u ON u.id=m.user_id AND u.parent_user_id=m.tenant_id
+        WHERE report.status='ACTIVE' AND o.payer_user_id=report.id
+          AND o.state='SUCCEEDED' AND o.charged_credits>0
+        ORDER BY o.completed_at DESC,o.id DESC LIMIT 10
+    ) item
+),'[]'::json) AS recent_charges
+FROM ({_TENANT_REPORT} WHERE t.id=%s) report
+"""
+
+
 def tenant_reports(conn: psycopg.Connection, *, tenant_id: str | None) -> list[dict[str, object]]:
     with conn.cursor(row_factory=dict_row) as cursor:
         if tenant_id is None:
@@ -99,9 +118,14 @@ def tenant_reports(conn: psycopg.Connection, *, tenant_id: str | None) -> list[d
                 ) costs ORDER BY report.valid_until,report.id"""
             ).fetchall()
         else:
-            rows = cursor.execute(_TENANT_REPORT + " WHERE t.id=%s", (tenant_id,)).fetchall()
+            rows = cursor.execute(_COMPANY_REPORT, (tenant_id,)).fetchall()
             if not rows:
                 raise http_error(409, "TENANT_INCOMPLETE", "请联系平台核对公司信息。")
+            for item in rows[0]["recent_charges"]:
+                subject = SERVICES.get(item["service"])
+                item["service"] = (
+                    subject.name if subject and subject.customer_charge_allowed else "创作消费"
+                )
     return rows
 
 

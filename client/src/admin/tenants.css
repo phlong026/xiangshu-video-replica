@@ -1,0 +1,45 @@
+.tenant-page,
+.tenant-fields,
+.tenant-fields label,
+.tenant-line {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.tenant-fields label {
+  gap: 5px;
+}
+.tenant-tools,
+.tenant-line header,
+.tenant-figures {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 20px;
+}
+.tenant-tools input {
+  max-width: 100%;
+  flex: 1 1 220px;
+}
+.tenant-line {
+  padding: 18px;
+  border: 1px solid var(--admin-line);
+  border-radius: 12px;
+  background: var(--admin-panel-strong);
+  overflow-wrap: anywhere;
+}
+.tenant-line header {
+  justify-content: space-between;
+  font-size: 16px;
+}
+.tenant-line header span {
+  color: var(--admin-accent-strong);
+  font-size: 14px;
+}
+.tenant-line p {
+  margin: 0;
+  color: var(--admin-copy-soft);
+}
+.tenant-figures {
+  font-variant-numeric: tabular-nums;
+}

@@ -2224,6 +2224,7 @@ export function TaskDetailPage() {
       deliverySyncLabel ||
       (task.backendStatus === "NEEDS_REVIEW_SETTLED" &&
         task.canRegenerate === false));
+  const authorizedFees = task.feeSummary?.totalAuthorization;
   const info = [
     ["任务类型", task.type],
     [
@@ -2481,17 +2482,28 @@ export function TaskDetailPage() {
           <Panel>
             <h2>费用汇总</h2>
             <dl className="studio-details">
-              <div>
-                <dt>拆解与首帧已结算</dt>
-                <dd>{task.feeSummary.settledCredits} 积分</dd>
-              </div>
-              <div>
-                <dt>拆解与首帧当前预占</dt>
-                <dd>{task.feeSummary.reservedCredits} 积分</dd>
-              </div>
+              {(authorizedFees
+                ? [
+                    ["最高授权", authorizedFees.maxCredits],
+                    ["已结算", authorizedFees.settledCredits],
+                    ["预占中", authorizedFees.reservedCredits],
+                    ["可能新增", authorizedFees.newCredits],
+                  ]
+                : [
+                    ["拆解与首帧已结算", task.feeSummary.settledCredits],
+                    ["拆解与首帧当前预占", task.feeSummary.reservedCredits],
+                  ]
+              ).map(([label, credits]) => (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  <dd>{credits} 积分</dd>
+                </div>
+              ))}
             </dl>
             <Hint>
-              仅汇总视频拆解与人物首帧处理费用；成片生成费用按生成批次另行结算。
+              {authorizedFees
+                ? "含拆解、首帧和首次成片费用，另行确认的重生成费用单独结算。"
+                : "仅汇总视频拆解与人物首帧处理费用；成片生成费用按生成批次另行结算。"}
             </Hint>
           </Panel>
         )}

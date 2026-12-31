@@ -12,8 +12,8 @@
   --admin-copy-faint: #a49e95;
   --admin-line: #37332d;
   --admin-line-strong: #474136;
-  --admin-accent: #c6a45f;
-  --admin-accent-strong: #e0c17c;
+  --admin-accent: var(--brand-accent, #c6a45f);
+  --admin-accent-strong: var(--brand-accent, #e0c17c);
   display: grid;
   place-items: center;
   padding: 24px;
@@ -199,12 +199,11 @@
 .admin-login__submit {
   min-height: 44px;
   margin-top: 4px;
-  background: linear-gradient(
-    135deg,
-    var(--admin-accent-strong),
-    var(--admin-accent)
+  background: var(
+    --brand-primary,
+    linear-gradient(135deg, var(--admin-accent-strong), var(--admin-accent))
   );
-  color: #201a0d;
+  color: var(--brand-ink, #201a0d);
   font-weight: 700;
 }
 
@@ -253,5 +252,26 @@
   }
   .admin-login__card {
     padding: 22px;
+  }
+}
+
+.admin-login__brand {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.admin-login__brand-mark strong {
+  color: var(--admin-accent);
+  font-size: var(--font-section);
+}
+.admin-login__brand-mark .brand-logo {
+  height: 68px;
+  flex: none;
+}
+@media (max-width: 900px) {
+  .admin-login__brand:has(.brand-logo) {
+    flex-direction: column;
+  }
+  .admin-login__brand-mark .brand-logo {
+    height: 48px;
   }
 }

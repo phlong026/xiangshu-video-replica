@@ -6159,6 +6159,22 @@ describe("全自动复刻入口（M8 v1）", () => {
       expect(screen.queryByText(/打开原项目|转手动继续/)).toBeNull();
     });
 
+    it("余额不足时保留原任务，允许放弃后续阶段", async () => {
+      fetchReplicaPipeline.mockResolvedValue({
+        id: "pipe",
+        status: "FIRST_FRAMING",
+        stageDetail: { balanceWait: true },
+        progress: { step: 3, total: 5, label: "积分不足，充值后自动继续" },
+      });
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      expect(screen.getByText(/充值后自动继续/)).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "放弃后续阶段" }),
+      ).toBeEnabled();
+      expect(initiateReplicaPipeline).not.toHaveBeenCalled();
+    });
+
     it("首帧失败后展示原任务费用和另行发起的代价，打开原项目不重拆", async () => {
       const value = studio({ review: false });
       useStudio.mockReturnValue(value);
@@ -6523,6 +6539,9 @@ describe("全自动复刻入口（M8 v1）", () => {
       );
       await waitFor(() => expect(confirmSpy).toHaveBeenCalledOnce());
       expect(confirmSpy.mock.calls[0]?.[0]).toContain("主角 · 版本 1");
+      expect(confirmSpy.mock.calls[0]?.[0]).toMatch(
+        /分阶段预占.*充值后自动继续/,
+      );
       expect(confirmSpy.mock.calls[0]?.[0]).toMatch(
         /最高 50 积分[\s\S]*拆解 8，首帧 12（3 张），成片 30，时长 15 秒/,
       );

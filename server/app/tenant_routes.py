@@ -346,6 +346,7 @@ def _dashboard(token: str) -> dict[str, object]:
         actor = resolve_company(conn, token)
         company_scope(conn, actor.tenant_id)
         info = tenant_reports(conn, tenant_id=actor.tenant_id)[0]
+        charges = info.pop("recent_charges")
         expired = actor.expired or info["status"] == "EXPIRED"
         if expired:
             # 到期管理页只保留身份、期限、续期和钱包摘要，不展示成员及经营数据。
@@ -363,6 +364,7 @@ def _dashboard(token: str) -> dict[str, object]:
         return {
             "csrf_token": csrf_token(token),
             "tenant": info,
+            "recent_charges": [] if expired else charges,
             "user_id": actor.user_id,
             "businesses": BUSINESS_LABELS,
             "members": [] if expired else member_reports(conn, actor.tenant_id),

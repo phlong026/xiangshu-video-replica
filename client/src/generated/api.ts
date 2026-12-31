@@ -6011,6 +6011,230 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/branding/{slug}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Public Brand */
+    get: operations["public_brand_api_branding__slug__get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/branding/{slug}/logo": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Public Logo */
+    get: operations["public_logo_api_branding__slug__logo_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/customer/branding": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Customer Brand */
+    get: operations["customer_brand_api_customer_branding_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/platform/tenants": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List Tenants */
+    get: operations["list_tenants_api_control_platform_tenants_get"];
+    put?: never;
+    /** Open Tenant */
+    post: operations["open_tenant_api_control_platform_tenants_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/platform/tenants/{tenant_id}/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Change Status */
+    post: operations["change_status_api_control_platform_tenants__tenant_id__status_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/platform/tenants/{tenant_id}/renew": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Renew */
+    post: operations["renew_api_control_platform_tenants__tenant_id__renew_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/platform/tenants/{tenant_id}/recharge": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Recharge */
+    post: operations["recharge_api_control_platform_tenants__tenant_id__recharge_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/platform/tenants/{tenant_id}/admin": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Handover */
+    post: operations["handover_api_control_platform_tenants__tenant_id__admin_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/session": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Dashboard */
+    get: operations["dashboard_api_company_session_get"];
+    put?: never;
+    /** Login */
+    post: operations["login_api_company_session_post"];
+    /** Logout */
+    delete: operations["logout_api_company_session_delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/renewal-request": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Renewal */
+    post: operations["request_renewal_api_company_renewal_request_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/members": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Add Member */
+    post: operations["add_member_api_company_members_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/members/{user_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Edit Member */
+    post: operations["edit_member_api_company_members__user_id__post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/company/brand": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Edit Brand */
+    post: operations["edit_brand_api_company_brand_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/customer/activate": {
     parameters: {
       query?: never;
@@ -9502,6 +9726,26 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
+    /** Account */
+    Account: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Username */
+      username: string;
+      /**
+       * Password
+       * Format: password
+       */
+      password: string;
+    };
     /** AccountSummary */
     AccountSummary: {
       /** User Id */
@@ -10507,6 +10751,32 @@ export interface components {
        */
       tags: string;
     };
+    /** Brand */
+    Brand: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Name */
+      name: string;
+      /** Primary Color */
+      primary_color: string | null;
+      /** Login Title */
+      login_title: string | null;
+      /** Login Description */
+      login_description: string | null;
+      /**
+       * Logo Png
+       * @default
+       */
+      logo_png: string | null;
+    };
     /** BrowserAccount */
     BrowserAccount: {
       /** Id */
@@ -11056,6 +11326,33 @@ export interface components {
       total_cost_fen: number;
       /** Profit Fen */
       profit_fen?: number | null;
+    };
+    /** CompanyBrand */
+    CompanyBrand: {
+      /** Slug */
+      slug: string;
+      /** Name */
+      name: string;
+      /** Logo Url */
+      logo_url: string | null;
+      /** Primary Color */
+      primary_color: string | null;
+      /** Login Title */
+      login_title: string | null;
+      /** Login Description */
+      login_description: string | null;
+      /** Version */
+      version: number;
+    };
+    /** CompanyLogin */
+    CompanyLogin: {
+      /** Username */
+      username: string;
+      /**
+       * Password
+       * Format: password
+       */
+      password: string;
     };
     /**
      * CompileH3PreviewRequest
@@ -12216,6 +12513,29 @@ export interface components {
     DownloadUrlsResponse: {
       /** Items */
       items: components["schemas"]["DownloadUrlItem"][];
+    };
+    /** EditMember */
+    EditMember: {
+      /** Businesses */
+      businesses: string[];
+      /** Allow Api Keys */
+      allow_api_keys: boolean;
+      /** Allow Publish Accounts */
+      allow_publish_accounts: boolean;
+      /** Monthly Quota Credits */
+      monthly_quota_credits: number | null;
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Is Active */
+      is_active: boolean;
     };
     /** EmailStateResponse */
     EmailStateResponse: {
@@ -13572,6 +13892,42 @@ export interface components {
       producer: components["schemas"]["MaterialUsageSection"];
       reference: components["schemas"]["MaterialUsageSection"];
     };
+    /** Member */
+    Member: {
+      /** Businesses */
+      businesses?: string[];
+      /**
+       * Allow Api Keys
+       * @default false
+       */
+      allow_api_keys: boolean;
+      /**
+       * Allow Publish Accounts
+       * @default false
+       */
+      allow_publish_accounts: boolean;
+      /** Monthly Quota Credits */
+      monthly_quota_credits?: number | null;
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Username */
+      username: string;
+      /**
+       * Password
+       * Format: password
+       */
+      password: string;
+      /** Display Name */
+      display_name: string;
+    };
     /** NotificationPolicy */
     NotificationPolicy: {
       /**
@@ -13636,6 +13992,37 @@ export interface components {
       limit: number;
       /** Offset */
       offset: number;
+    };
+    /** Opening */
+    Opening: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Username */
+      username: string;
+      /**
+       * Password
+       * Format: password
+       */
+      password: string;
+      /** Reference */
+      reference: string;
+      /**
+       * Valid Until
+       * Format: date-time
+       */
+      valid_until: string;
+      /** Slug */
+      slug: string;
+      /** Name */
+      name: string;
     };
     /** OperationEstimateRequest */
     OperationEstimateRequest: {
@@ -14637,6 +15024,23 @@ export interface components {
       /** Fair Queue Enabled */
       fair_queue_enabled: boolean;
     };
+    /** Recharge */
+    Recharge: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Reference */
+      reference: string;
+      /** Amount Fen */
+      amount_fen: number;
+    };
     /** RechargeOrderPage */
     RechargeOrderPage: {
       /** Items */
@@ -14968,6 +15372,17 @@ export interface components {
       /** Characterversionid */
       characterVersionId: string;
     };
+    /** ReplicaAuthorizationFees */
+    ReplicaAuthorizationFees: {
+      /** Maxcredits */
+      maxCredits: number;
+      /** Settledcredits */
+      settledCredits: number;
+      /** Reservedcredits */
+      reservedCredits: number;
+      /** Newcredits */
+      newCredits: number;
+    };
     /** ReplicaCandidate */
     ReplicaCandidate: {
       /** Assetid */
@@ -15080,6 +15495,7 @@ export interface components {
       reservedCredits: number;
       /** Newcredits */
       newCredits: number;
+      totalAuthorization?: components["schemas"]["ReplicaAuthorizationFees"];
     };
     /** ReplicaFirstFrame */
     ReplicaFirstFrame: {
@@ -16092,6 +16508,24 @@ export interface components {
       /** Model */
       model: string;
     };
+    /** Status */
+    Status: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "ACTIVE" | "SUSPENDED";
+    };
     /** StudioAnalyticsDay */
     StudioAnalyticsDay: {
       /** Day */
@@ -16639,6 +17073,26 @@ export interface components {
       is_super_admin?: boolean | null;
       /** Template */
       template?: ("operations" | "finance" | "content") | null;
+    };
+    /** Term */
+    Term: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /** Reference */
+      reference: string;
+      /**
+       * Valid Until
+       * Format: date-time
+       */
+      valid_until: string;
     };
     /** TicketCreateRequest */
     TicketCreateRequest: {
@@ -17607,6 +18061,11 @@ export interface components {
       contentType: string;
       /** Cachehit */
       cacheHit: boolean;
+      /**
+       * Publiccache
+       * @default false
+       */
+      publicCache: boolean;
       video?: components["schemas"]["ViralVideoItem"] | null;
     };
     /** ViralOperationWriteRequest */
@@ -18214,6 +18673,19 @@ export interface components {
       config?: {
         [key: string]: string;
       };
+    };
+    /** Write */
+    Write: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
     };
     /** ZPaySettingsUpdate */
     ZPaySettingsUpdate: {
@@ -30529,6 +31001,514 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["CustomerPasswordLoginResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  public_brand_api_branding__slug__get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        slug: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanyBrand"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  public_logo_api_branding__slug__logo_get: {
+    parameters: {
+      query: {
+        v: number;
+      };
+      header?: never;
+      path: {
+        slug: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  customer_brand_api_customer_branding_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanyBrand"] | null;
+        };
+      };
+    };
+  };
+  list_tenants_api_control_platform_tenants_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+    };
+  };
+  open_tenant_api_control_platform_tenants_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Opening"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  change_status_api_control_platform_tenants__tenant_id__status_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenant_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Status"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  renew_api_control_platform_tenants__tenant_id__renew_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenant_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Term"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  recharge_api_control_platform_tenants__tenant_id__recharge_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenant_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Recharge"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  handover_api_control_platform_tenants__tenant_id__admin_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenant_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Account"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  dashboard_api_company_session_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+    };
+  };
+  login_api_company_session_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CompanyLogin"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  logout_api_company_session_delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: boolean;
+          };
+        };
+      };
+    };
+  };
+  request_renewal_api_company_renewal_request_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Write"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  add_member_api_company_members_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Member"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  edit_member_api_company_members__user_id__post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        user_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["EditMember"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  edit_brand_api_company_brand_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["Brand"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
         };
       };
       /** @description Validation Error */

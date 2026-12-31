@@ -1,7 +1,7 @@
 .oral-library-page,
 .oral-voice-page,
 .oral-composer {
-  --oral-gold: #e5aa36;
+  --oral-gold: var(--brand-accent, #e5aa36);
   --oral-muted: #a5a69e;
 }
 

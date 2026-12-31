@@ -218,7 +218,7 @@ export async function awaitViralCacheReady(
  * 已缓存视频的可播放地址（asset 协议）；未缓存返回 null。
  *
  * 走 asset 协议而不是直接把文件路径交给 `<video>`：WebView 读不了 `file://`。
- * 该协议与 scope 在 tauri.conf.json 里限定为 `$APPDATA/viral-cache/**`，因此
+ * 该协议与 scope 在 tauri.conf.json 里限定为 `$APPDATA/viral-cache/public-v2/**`，因此
  * 即使前端拿到别的路径也放不了——播放能力被限制在缓存目录内。
  */
 export async function viralCacheLocalUrl(
@@ -230,7 +230,14 @@ export async function viralCacheLocalUrl(
     platform,
     videoId,
   });
-  return path ? convertFileSrc(path) : null;
+  if (!path) return null;
+  // 磁盘命中不等于仍有访问权。下架、转私有后不能复用原来的公开文件。
+  const media = await fetchViralVideoMedia(
+    platform as ViralPlatform,
+    videoId,
+    "video",
+  );
+  return media.publicCache === true ? convertFileSrc(path) : null;
 }
 
 /** 归档素材未就绪（服务端仍在校验/转存，或存储后端临时不可用）。 */
@@ -259,9 +266,11 @@ export function isViralMaterialUnready(error: unknown): boolean {
 export async function ensureViralArchiveCache(
   platform: ViralPlatform,
   videoId: string,
-): Promise<void> {
+): Promise<string | undefined> {
   if (!cacheAvailable()) return;
   const media = await fetchViralVideoMedia(platform, videoId, "video");
+  // 个人导入也有云端归档。仅明确公开的视频可写入跨账号共享的桌面缓存。
+  if (media.publicCache !== true) return media.url;
   await ensureViralCache({ platform, videoId, url: media.url });
 }
 
@@ -328,11 +337,11 @@ export async function enforceViralCacheLimit(
 export async function ensureViralCacheForVideo(video: {
   platformKey?: string;
   nativeId?: string;
-}): Promise<void> {
+}): Promise<string | undefined> {
   if (!cacheAvailable()) return;
   const { platformKey, nativeId } = video;
   if (!platformKey || !nativeId) return;
-  await ensureViralArchiveCache(platformKey as ViralPlatform, nativeId);
+  return ensureViralArchiveCache(platformKey as ViralPlatform, nativeId);
 }
 
 /** 与服务端单批上限一致（`ViralCacheReclaimRequest` 的 200 条）。 */

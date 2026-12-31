@@ -8,7 +8,7 @@ html:has(.studio-shell) {
   --studio-panel: #101111;
   --studio-text: #ecece8;
   --studio-muted: #999b95;
-  --studio-gold: #e5aa36;
+  --studio-gold: var(--brand-accent, #e5aa36);
   --studio-border: #292a27;
   --studio-sidebar: 224px;
   --studio-gutter: clamp(16px, 2vw, 32px);

@@ -187,7 +187,7 @@ server {
     # the same `allow`/`deny all` + `auth_basic` block used by
     # internal-p0.conf.example inside `location ^~ /admin/` below.
     location = /admin {
-        return 301 /admin/;
+        return 301 /admin/$is_args$args;
     }
 
     location = /admin/index.html {

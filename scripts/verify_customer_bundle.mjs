@@ -113,6 +113,8 @@ const FORBIDDEN_CONTENT_ADMIN = Object.freeze([
   "fetchAdminSession",
   "loginAdminWithPassword",
   "/api/control/",
+  "/api/company/",
+  "X-Company-CSRF",
   "X-Control-Proxy-Token",
   "激活码批次",
   "总览仪表盘",
@@ -133,6 +135,8 @@ const FORBIDDEN_CONTENT_ADMIN = Object.freeze([
  *  伪绿的关键：needle 失效与制品干净在输出上原本完全同形。 */
 const POSITIVE_CONTROL_NEEDLES = Object.freeze([
   "/api/control/",
+  "/api/company/",
+  "X-Company-CSRF",
   "总览仪表盘",
   "审计事件列表",
   "资金中心",

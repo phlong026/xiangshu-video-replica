@@ -45,7 +45,7 @@ let internalAccessToken: string | null = null;
 let customerSessionToken: string | null = null;
 let customerSessionOwner: symbol | null = null;
 let workspaceCredentialEpoch = 0;
-let coverRequests = new AbortController();
+let workspaceMediaRequests = new AbortController();
 // The customer-production admin session exchanges its CSRF value once and
 // keeps it in memory only.  Control-plane writes share this value so the
 // existing account/billing screens stay behind the same per-operator session
@@ -1181,13 +1181,14 @@ export async function getCurrentUser(): Promise<CurrentUser> {
 
 function advanceWorkspaceCredential() {
   workspaceCredentialEpoch += 1;
-  coverRequests.abort();
-  coverRequests = new AbortController();
+  clearDownloadUrlCache();
+  for (const fill of materialFills.values()) fill.controller.abort();
+  workspaceMediaRequests.abort();
+  workspaceMediaRequests = new AbortController();
 }
 
 export function setInternalAccessToken(token: string | null): void {
   advanceWorkspaceCredential();
-  bumpDownloadUrlCacheEpoch();
   const normalized = token?.trim() ?? "";
   internalAccessToken = normalized || null;
 }
@@ -1197,7 +1198,6 @@ export function setInternalAccessToken(token: string | null): void {
  * shared project/analysis/generation API adapter can authenticate requests. */
 export function setCustomerSessionToken(token: string | null): void {
   advanceWorkspaceCredential();
-  bumpDownloadUrlCacheEpoch();
   const normalized = token?.trim() ?? "";
   customerSessionToken = normalized || null;
   customerSessionOwner = null;
@@ -1213,7 +1213,6 @@ export function attachCustomerSessionToken(token: string): () => void {
   }
   const owner = Symbol("customer-workspace-session");
   advanceWorkspaceCredential();
-  bumpDownloadUrlCacheEpoch();
   customerSessionToken = normalized;
   customerSessionOwner = owner;
   return () => {
@@ -1974,11 +1973,17 @@ export async function downloadVideoToFile(
   getUrl: () => Promise<string>,
   filename: string,
 ): Promise<VideoDownloadResult> {
+  const session = workspaceMediaRequests.signal;
+  const readBlob = async (message: string) => {
+    session.throwIfAborted();
+    const url = await getUrl();
+    session.throwIfAborted();
+    const blob = await fetchGenerationResultBlob(url, message, session);
+    session.throwIfAborted();
+    return blob;
+  };
   if (!isTauri()) {
-    const blob = await fetchGenerationResultBlob(
-      await getUrl(),
-      "下载视频失败",
-    );
+    const blob = await readBlob("下载视频失败");
     downloadBlob(blob, filename);
     return { status: "started" };
   }
@@ -2002,10 +2007,7 @@ export async function downloadVideoToFile(
   let finished = false;
   let started = false;
   try {
-    const blob = await fetchGenerationResultBlob(
-      await getUrl(),
-      "下载生成结果失败",
-    );
+    const blob = await readBlob("下载生成结果失败");
     blobUrl = URL.createObjectURL(blob);
     let resolveCompletion: (value: NativeVideoDownloadFinished) => void =
       () => {};
@@ -2030,11 +2032,13 @@ export async function downloadVideoToFile(
         if (payload.download_id === destination.download_id) finish(payload);
       },
     );
+    session.throwIfAborted();
     timeout = window.setTimeout(unconfirmed, 300_000);
     await invoke("start_video_download", {
       downloadId: destination.download_id,
       url: blobUrl,
     });
+    session.throwIfAborted();
     const anchor = document.createElement("a");
     anchor.href = blobUrl;
     anchor.download = filename;
@@ -2101,6 +2105,7 @@ export async function downloadVideoToFile(
 async function fetchGenerationResultBlob(
   url: string,
   errorPrefix: string,
+  session: AbortSignal,
 ): Promise<Blob> {
   const inlinePrefix = "data:video/mp4;base64,";
   if (url.startsWith(inlinePrefix)) {
@@ -2127,7 +2132,7 @@ async function fetchGenerationResultBlob(
   try {
     // 任务权限由应用接口校验；下载文件时不向供应商传递会话凭据。
     const response = await fetch(url, {
-      signal: controller.signal,
+      signal: AbortSignal.any([controller.signal, session]),
       credentials: "omit",
     });
     if (!response.ok) {
@@ -4180,11 +4185,6 @@ function clearDownloadUrlCache(): void {
   downloadUrlCache.clear();
 }
 
-/** 会话凭据代际变化时整体失效签名缓存（换号/登出绝不复用旧授权）。 */
-function bumpDownloadUrlCacheEpoch(): void {
-  clearDownloadUrlCache();
-}
-
 export async function getAssetDownloadUrl(
   assetId: string,
   options: { fresh?: boolean } = {},
@@ -4195,12 +4195,15 @@ export async function getAssetDownloadUrl(
   if (cached && Date.now() < cached.expiresAt) {
     return { url: cached.url };
   }
+  const assertSession = captureWorkspaceCredentialContext();
   const result = await requestApiJson<DownloadUrl>(
     `/api/assets/${encodeURIComponent(assetId)}/download-url`,
     "读取源画面失败",
-    { method: "POST" },
+    { method: "POST", signal: workspaceMediaRequests.signal },
     CLOUD_OP_TIMEOUT_MS,
   );
+  // 即使传输层在取消后才返回，也不能让上一会话的授权重新写入缓存。
+  assertSession();
   const url = resolveManagedMediaUrl(result.url);
   downloadUrlCache.set(assetId, {
     url,
@@ -6611,6 +6614,8 @@ async function customerErrorFromResponse(
 }
 
 type CustomerRequestOptions = {
+  signal?: AbortSignal;
+  cache?: RequestCache;
   browserSession?: boolean;
   method?: string;
   body?: unknown;
@@ -6689,6 +6694,9 @@ async function requestCustomerNow(
     !isSessionRequest ||
     sessionTokenAtStart === null ||
     options.credential?.token === sessionTokenAtStart;
+  const cancel = () => controller.abort();
+  if (options.signal?.aborted) cancel();
+  else options.signal?.addEventListener("abort", cancel, { once: true });
   const headers = new Headers();
   headers.set("X-Request-Id", requestId);
   if (options.body !== undefined) {
@@ -6706,6 +6714,7 @@ async function requestCustomerNow(
   try {
     const response = await fetch(`${apiBaseUrl()}${path}`, {
       method: options.method ?? (options.body !== undefined ? "POST" : "GET"),
+      cache: options.cache,
       headers,
       body:
         options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -6721,6 +6730,7 @@ async function requestCustomerNow(
   } catch (error) {
     throw customerTransportError(error, requestId);
   } finally {
+    options.signal?.removeEventListener("abort", cancel);
     window.clearTimeout(timeout);
   }
 }
@@ -7137,6 +7147,18 @@ export async function customerMarkAnnouncementRead(
     id: announcementId,
     credential,
     method: "POST",
+  });
+}
+
+export function customerBranding(
+  credential: CustomerSessionCredential,
+  signal: AbortSignal,
+) {
+  return customerJson<unknown>("/api/customer/branding", {
+    credential,
+    signal,
+    cache: "no-store",
+    shouldDispatchLifecycle: () => !signal.aborted,
   });
 }
 
@@ -7716,7 +7738,11 @@ export type ViralListOptions = Omit<
 export type ViralMediaResponse = Omit<
   Schema["ViralMediaResponse"],
   "kind" | "video"
-> & { kind: "audio" | "video"; video?: ViralVideoItem | null };
+> & {
+  kind: "audio" | "video";
+  video?: ViralVideoItem | null;
+  publicCache?: boolean;
+};
 
 export type ViralStatisticsResponse = Omit<
   Schema["ViralStatisticsResponse"],
@@ -8055,7 +8081,7 @@ export async function fetchViralCover(
   const assertCurrent = captureWorkspaceCredentialContext();
   const signalForBody = AbortSignal.any([
     signal,
-    coverRequests.signal,
+    workspaceMediaRequests.signal,
     AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   ]);
   const response = await requestApi(
@@ -8074,20 +8100,26 @@ export async function fetchViralCover(
 }
 
 /** 按需取媒体：缺省音频优先；kind=video 时取低清视频（播放用）。 */
-export function fetchViralVideoMedia(
+export async function fetchViralVideoMedia(
   platform: ViralPlatform,
   videoId: string,
   kind?: "audio" | "video",
 ): Promise<ViralMediaResponse> {
-  return requestApiJson(
+  const assertCurrent = captureWorkspaceCredentialContext();
+  const media = await requestApiJson<ViralMediaResponse>(
     "/api/viral/videos/media",
     "视频素材准备失败",
-    jsonBody(
-      "POST",
-      kind ? { platform, videoId, kind } : { platform, videoId },
-    ),
+    {
+      ...jsonBody(
+        "POST",
+        kind ? { platform, videoId, kind } : { platform, videoId },
+      ),
+      signal: workspaceMediaRequests.signal,
+    },
     VIRAL_MEDIA_TIMEOUT_MS,
   );
+  assertCurrent();
+  return media;
 }
 
 /**

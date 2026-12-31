@@ -994,6 +994,34 @@ describe("AdminApp", () => {
     expect(screen.queryByText(/metaso|minimax|cos/i)).toBeNull();
   });
 
+  it("平台登录和找回密码不渲染公司内容，独立公司入口保留短码", async () => {
+    window.history.replaceState(null, "", "/admin/?company=first");
+    try {
+      const backend = installFetch();
+      render(<AdminApp />);
+      expect(
+        await screen.findByRole("link", { name: "公司管理员登录" }),
+      ).toHaveAttribute("href", "/admin/?companyAdmin=1&company=first");
+      fireEvent.click(screen.getByRole("button", { name: "找回密码" }));
+      expect(
+        screen.getByRole("heading", { name: "运营管理后台" }),
+      ).toBeVisible();
+      expect(
+        backend.mock.calls.some(([url]) => url.includes("/api/branding/")),
+      ).toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: /返回账号密码登录/ }));
+      await signInWithPassword();
+      expect(screen.queryByRole("img", { name: "甲公司" })).toBeNull();
+      expect(document.title).not.toContain("甲公司");
+      expect(window.location.search).toBe("");
+      expect(
+        backend.mock.calls.some(([url]) => url.includes("/api/customer/")),
+      ).toBe(false);
+    } finally {
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
   it("opens customer management only after account-password login", async () => {
     installFetch();
 
@@ -1709,6 +1737,7 @@ describe("AdminApp", () => {
         "成本核对",
         "资金中心",
         "报表中心",
+        "公司管理",
         "客户列表",
         "软件授权",
         "客户运营",

@@ -158,6 +158,8 @@ def test_api_wiring_matches_nginx_and_health_contract() -> None:
     compose = _compose_text()
     nginx = NGINX.read_text(encoding="utf-8")
     assert "127.0.0.1:8001:8000" in compose and "127.0.0.1:8002:8000" in compose
+    # 缺尾斜线的公司管理链接必须保留入口和公司短码。
+    assert "return 301 /admin/$is_args$args;" in nginx
     assert "127.0.0.1:8001" in nginx and "127.0.0.1:8002" in nginx
     # Health checks: db pg_isready; api /health via the in-image python.
     assert "pg_isready" in compose
