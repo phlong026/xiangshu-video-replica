@@ -1135,7 +1135,7 @@
     },
     "20261231T1000_tenants": {
       "file": "versions/20261231T1000_tenants.py",
-      "sha256": "c8b38081e2b254efb1cb3feab30443ceb812f170de0bbda041249332a846e898"
+      "sha256": "d33618b1a78fc3a169ef012839d38a499b6f984bc636f0ec950970cd8cebf871"
     }
   },
   "task": "MIGRATION-GUARD-20260912"

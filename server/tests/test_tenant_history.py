@@ -173,3 +173,70 @@ def test_company_upgrade_preserves_customer_history_and_blocks_unsafe_rollback(m
             ]
     finally:
         drop_test_database(DATABASE)
+
+
+def test_historical_keyed_video_settlements_restore_only_verified_grants(monkeypatch) -> None:
+    require_pg_or_explicit_skip()
+    monkeypatch.setenv(API_KEY_HMAC_KEY_ENV, secrets.token_urlsafe(48))
+    dsn = create_test_database(DATABASE)
+    try:
+        _upgrade(dsn, BEFORE)
+        with psycopg.connect(dsn) as conn:
+            _seed(conn)
+            _, other_key = create_api_key(conn, user_id="actor")
+            conn.execute("""
+                INSERT INTO billing_operations
+                    (id,user_id,service,module,source_id,pricing_snapshot_json,unit,
+                     budget_units,actual_units,reserved_credits,charged_credits,
+                     state,completed_at,api_key_id,auth_source)
+                SELECT v.oid,'actor',v.service,'viral',
+                       replace(v.service,'_','-')||':'||v.prefix||':douyin:clip:'||v.oid,
+                       CASE WHEN v.oid='unknown' THEN '{}' ELSE b.pricing_snapshot_json END,
+                       'call',1,1,2,2,'SUCCEEDED',now(),
+                       CASE WHEN v.oid<>'ordinary' THEN b.api_key_id END,
+                       CASE WHEN v.oid='ordinary' THEN 'internal' ELSE 'api_key' END
+                FROM billing_operations b CROSS JOIN (VALUES
+                    ('detail','viral_detail','old'),('copy','viral_copy','old'),
+                    ('unknown','viral_detail','old'),('other-key','viral_detail','old'),
+                    ('other-round','viral_detail','old'),('bad-prefix','viral_detail','old-x'),
+                    ('existing','viral_detail','actor'),('ordinary','viral_detail','old')
+                ) v(oid,service,prefix) WHERE b.id='key-quote'
+            """)
+            conn.execute(
+                """INSERT INTO wallet_transactions
+                   (id,user_id,type,available_delta,reserved_delta,billing_operation_id,
+                    billing_round,idempotency_key,auth_source,api_key_id)
+                   SELECT 'tx-'||id,CASE WHEN id='ordinary' THEN 'old' ELSE user_id END,
+                          'SETTLE',0,-2,id,CASE WHEN id='other-round' THEN 2 ELSE 1 END,
+                          'tx-'||id,auth_source,CASE WHEN id='other-key' THEN %s ELSE api_key_id END
+                   FROM billing_operations WHERE module='viral'""",
+                (other_key.id,),
+            )
+            original = _facts(conn)
+            grants = """SELECT operation_id,wallet_owner_id,actor_user_id,platform,video_id
+                        FROM admin_video_authorizations ORDER BY 1"""
+            keys = "SELECT * FROM admin_video_settlements ORDER BY settlement_id"
+            original_keys = conn.execute(keys).fetchall()
+            legacy = [
+                ("existing", "actor", "actor", "douyin", "clip:existing"),
+                ("ordinary", "old", "actor", "douyin", "clip:ordinary"),
+            ]
+            assert conn.execute(grants).fetchall() == legacy
+
+        for _ in range(2):
+            _upgrade(dsn, REVISION)
+            with psycopg.connect(dsn) as conn:
+                assert _facts(conn) == original
+                assert conn.execute(grants).fetchall() == [
+                    ("copy", "old", "actor", "douyin", "clip:copy"),
+                    ("detail", "old", "actor", "douyin", "clip:detail"),
+                    *legacy,
+                ]
+                assert len(conn.execute(keys).fetchall()) == len(original_keys) + 2
+            _downgrade(dsn, BEFORE)
+            with psycopg.connect(dsn) as conn:
+                assert _facts(conn) == original
+                assert conn.execute(keys).fetchall() == original_keys
+                assert conn.execute(grants).fetchall() == legacy
+    finally:
+        drop_test_database(DATABASE)

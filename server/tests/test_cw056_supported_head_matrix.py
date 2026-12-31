@@ -799,7 +799,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 生命周期成功时间键新增九个部分索引，PG16 升降级往返核验。
 # PG16 往返验证：视频结算索引改用表达式 B 树，成功视频计费新增一个部分索引。
 # 2026-12-26: 账务来源字段、改写任务关联、两个队列索引与只读事实视图（PG 16）。
-HEAD_SCHEMA_DIGEST = "e85539b876cbe1d198aeeea7535b3a9abaaddf53ca80e9b731238f196d0fcf78"
+HEAD_SCHEMA_DIGEST = "8c8de43a0ebd6e3991d440591c4529db6905e1fd650945bb65992b687f9dd2d0"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (

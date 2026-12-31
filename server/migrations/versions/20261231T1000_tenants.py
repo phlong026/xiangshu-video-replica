@@ -7,17 +7,32 @@ down_revision = "20261227T1300_merge_admin_billing"
 branch_labels = None
 depends_on = None
 
+# 旧触发器按持钥人的前缀解析，可能漏掉由另一钱包实际出资的结算。
+# 只凭同单、同轮、同钥的已结算流水和已确证的付款人重建完整视频键。
+_HISTORICAL_VIDEO_KEYS = """
+    SELECT w.id AS settlement_id,o.id AS operation_id,o.payer_user_id AS wallet_owner_id,
+           k.platform,k.video_id
+    FROM billing_operations o JOIN wallet_transactions w
+      ON w.billing_operation_id=o.id AND w.billing_round=o.billing_round
+      AND w.api_key_id=o.api_key_id AND w.type='SETTLE'
+    CROSS JOIN LATERAL admin_video_key_parts(o.service,o.source_id,o.payer_user_id) k
+    WHERE o.service IN ('viral_detail','viral_copy') AND o.state='SUCCEEDED'
+      AND o.user_id IS NOT NULL AND o.api_key_id IS NOT NULL
+      AND o.payer_user_id IS NOT NULL AND o.payer_user_id<>w.user_id
+"""
+
 
 def _video_settlement(*, frozen: bool) -> None:
     # 兼容旧版本回退，函数体与原修订保持一致。持钥人和实际出资人可能不同。
     owner = "w.user_id"
     correction = "coalesce(w.user_id,u.parent_user_id,o.user_id)"
-    key_column = ",api_key_id" if frozen else ""
+    key_columns = ",api_key_id,billing_round" if frozen else ""
     if frozen:
-        # 普通流水按账本归属，API Key 流水的 user_id 是持钥人，只认同一把钥匙的冻结钱包。
+        # 普通流水按账本归属。持钥流水只认同钥、同轮操作的冻结钱包。
         owner = (
             "CASE WHEN w.api_key_id IS NULL THEN w.user_id "
-            "WHEN w.api_key_id=o.api_key_id THEN o.payer_user_id END"
+            "WHEN w.api_key_id=o.api_key_id AND w.billing_round=o.billing_round "
+            "THEN o.payer_user_id END"
         )
         correction = (
             f"CASE WHEN w.id IS NULL THEN coalesce(u.parent_user_id,o.user_id) ELSE {owner} END"
@@ -59,7 +74,7 @@ def _video_settlement(*, frozen: bool) -> None:
         FROM keys WHERE strpos(video_key,':') > 0;
 
         CREATE OR REPLACE TRIGGER correct_admin_video_settlement
-        AFTER UPDATE OF type,user_id,billing_operation_id{key_column} ON wallet_transactions
+        AFTER UPDATE OF type,user_id,billing_operation_id{key_columns} ON wallet_transactions
         FOR EACH ROW EXECUTE FUNCTION capture_admin_video_settlement();
     """)
 
@@ -250,6 +265,11 @@ CREATE TRIGGER tenant_payer_guard BEFORE INSERT OR UPDATE OF payer_user_id,user_
 """)
 
     _video_settlement(frozen=True)
+    op.execute(f"""
+        INSERT INTO admin_video_settlements
+        {_HISTORICAL_VIDEO_KEYS}
+        ON CONFLICT (settlement_id) DO NOTHING
+    """)
 
 
 def downgrade() -> None:
@@ -266,6 +286,15 @@ DO $$ BEGIN
         RAISE EXCEPTION '存在公司数据或不可回退的在途费用，请恢复经核对的备份';
     END IF;
 END $$;
+""")
+    # 旧键的主体必为流水本人。只撤回与补录结果逐列一致的代付键，保留原键和原账。
+    op.execute(f"""
+        DELETE FROM admin_video_settlements s USING ({_HISTORICAL_VIDEO_KEYS}) h
+        WHERE s.settlement_id=h.settlement_id AND s.operation_id=h.operation_id
+          AND s.wallet_owner_id=h.wallet_owner_id AND s.platform=h.platform
+          AND s.video_id=h.video_id
+    """)
+    op.execute("""
 DROP TRIGGER tenant_payer_guard ON billing_operations;
 DROP FUNCTION tenant_guard_payer();
 ALTER TABLE billing_operations DROP COLUMN payer_user_id;

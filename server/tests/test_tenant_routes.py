@@ -725,7 +725,7 @@ def test_company_charge_pages_export_and_switch_are_scoped(client, dsn, monkeypa
 
 
 def test_keyed_video_settlement_preserves_employee_and_frozen_wallet(client, dsn, monkeypatch):
-    """旧视频授权按冻结钱包解析。流水归持钥人，更正钥匙时必须重新核验。"""
+    """旧视频授权按冻结钱包解析。流水归持钥人，更正钥匙或计费轮次需重新核验。"""
     from app.api_key_service import API_KEY_HMAC_KEY_ENV, create_api_key
 
     monkeypatch.setenv(API_KEY_HMAC_KEY_ENV, secrets.token_urlsafe(48))
@@ -754,22 +754,28 @@ def test_keyed_video_settlement_preserves_employee_and_frozen_wallet(client, dsn
                        '{}','call',1,3,3,'SUCCEEDED',now())""",
             (employee, company, key.id, f"viral-detail:{company}:douyin:a:b"),
         )
-        conn.execute(
-            """INSERT INTO wallet_transactions
+        settle = """INSERT INTO wallet_transactions
                (id,user_id,type,available_delta,reserved_delta,billing_operation_id,
                 billing_round,idempotency_key,auth_source,api_key_id)
-               VALUES ('tx',%s,'SETTLE',0,-3,'video',1,'tx','api_key',%s)""",
-            (employee, key.id),
-        )
+               VALUES ('tx',%s,'SETTLE',0,-3,'video',%s,'tx','api_key',%s)"""
         grants = """
             SELECT w.user_id,a.actor_user_id,a.wallet_owner_id,a.video_id
             FROM wallet_transactions w JOIN admin_video_authorizations a
               ON w.billing_operation_id=a.operation_id WHERE w.id='tx'
         """
         expected = [(employee, employee, company, "a:b")]
+        with conn.transaction(force_rollback=True):
+            conn.execute(settle, (employee, 2, key.id))
+            assert conn.execute(grants).fetchall() == []
+        conn.execute(settle, (employee, 1, key.id))
         assert conn.execute(grants).fetchall() == expected
         change = "UPDATE wallet_transactions SET api_key_id=%s WHERE id='tx'"
         conn.execute(change, (other.id,))
         assert conn.execute(grants).fetchall() == []
         conn.execute(change, (key.id,))
+        assert conn.execute(grants).fetchall() == expected
+        change_round = "UPDATE wallet_transactions SET billing_round=%s WHERE id='tx'"
+        conn.execute(change_round, (2,))
+        assert conn.execute(grants).fetchall() == []
+        conn.execute(change_round, (1,))
         assert conn.execute(grants).fetchall() == expected
