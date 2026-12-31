@@ -72,6 +72,11 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      # 2026-12-31 2.6.24 实测:两个 macos job 并发排队时,后分配者会撞
+      # 约 15 分钟的 runner 分配守卫被集中 cancelled(六轮构建 arm64 与
+      # x86_64 从未同 run 同时成功)。串行化让每个 mac job 拥有独立的
+      # 分配窗口,代价是总时长拉长到约 45 分钟。
+      max-parallel: 1
       matrix:
         include:
           - platform: windows-x86_64
