@@ -67,6 +67,7 @@ const {
   listReplicaPipelineCharacters,
   fetchReplicaPipeline,
   cancelReplicaPipeline,
+  quoteReplicaPipeline,
 } = vi.hoisted(() => ({
   useStudio: vi.fn<() => StudioContextValue>(),
   findActiveReplicaPipeline: vi.fn<
@@ -107,6 +108,8 @@ const {
     stage: "analyze",
   })),
   cancelReplicaPipeline: vi.fn(async () => ({})),
+  quoteReplicaPipeline:
+    vi.fn<(...args: unknown[]) => Promise<Record<string, unknown>>>(),
   loadTaskPreview: vi.fn(),
   loadViralVideos: vi.fn<typeof import("./live").loadViralVideos>(async () => ({
     videos: [],
@@ -206,6 +209,7 @@ vi.mock("../api", async (importOriginal) => ({
   listReplicaPipelineCharacters,
   fetchReplicaPipeline,
   cancelReplicaPipeline,
+  quoteReplicaPipeline,
   createViralImportTask,
   resolveViralLink,
   getViralImportTask,
@@ -1614,6 +1618,80 @@ describe("V1.4 任务详情真实成片预览", () => {
       expect(findActiveReplicaPipeline).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("待确认费用时轮询读回别的流水线：报价作废，读回本条后重新取价", async () => {
+    // 评审 R4-04：报价倒计时只在待确认状态下走，错号期间停走的那几秒不计入——
+    // 不清掉的话，恢复后实际已过期的报价仍显示可确认。
+    embeddedReplicaTask({
+      progressLabel: "等待确认费用",
+      backendStatus: "AWAIT_CONFIRM",
+      pendingAction: "confirm_quote",
+    });
+    const awaiting = waitingPipeline({
+      status: "AWAIT_CONFIRM",
+      totalQuoteConfirmed: false,
+      firstFrame: undefined,
+      stageDetail: {
+        sourceAssetId: "asset-source",
+        firstFrame: { firstFrameAssetId: "candidate-image" },
+      },
+    });
+    const drifted = waitingPipeline({
+      id: "rplc-other",
+      status: "AWAIT_CONFIRM",
+      firstFrame: undefined,
+    });
+    let readingAnotherPipeline = false;
+    fetchReplicaPipeline.mockImplementation(async () =>
+      readingAnotherPipeline ? drifted : awaiting,
+    );
+    quoteReplicaPipeline.mockClear();
+    quoteReplicaPipeline.mockResolvedValue({
+      quoteToken: "qt-1",
+      estimatedCredits: 30,
+      maxCredits: 30,
+      priceTier: "standard",
+      durationSeconds: 8,
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<TaskDetailPage />);
+      expect(
+        await screen.findByRole("button", {
+          name: "确认并生成（预估 30 积分）",
+        }),
+      ).toBeInTheDocument();
+      expect(quoteReplicaPipeline).toHaveBeenCalledTimes(1);
+
+      readingAnotherPipeline = true;
+      await vi.advanceTimersByTimeAsync(5_100);
+      expect(
+        await screen.findByText(/复刻进度暂未同步，正在自动核对原任务/),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: /确认并生成/ }),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText(/本次新增/)).not.toBeInTheDocument();
+
+      // 读回本条：旧报价不再拿出来用，重新取价后才能确认。
+      readingAnotherPipeline = false;
+      await vi.advanceTimersByTimeAsync(5_100);
+      expect(
+        await screen.findByRole("button", {
+          name: "确认并生成（预估 30 积分）",
+        }),
+      ).toBeInTheDocument();
+      expect(quoteReplicaPipeline).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      fetchReplicaPipeline.mockImplementation(async () => ({
+        id: "pipeline-upload",
+        projectId: "proj-1",
+        status: "ANALYZING",
+        stage: "analyze",
+      }));
     }
   });
 

@@ -847,6 +847,11 @@ function ReplicaPipelineControl({
           setPipeline((current) =>
             current && "status" in current ? { id: pipelineId } : current,
           );
+          // 报价一并作废：倒计时只在待确认状态下走，错号期间停走的几秒会让实际已过期
+          // 的报价在恢复后仍显示可确认（评审 R4-04）；清掉后恢复时会重新取价。
+          setQuote(null);
+          setQuoteError(null);
+          setQuoteAgeMs(0);
           throw new Error("复刻任务响应不匹配。");
         }
         setPipeline(next);
