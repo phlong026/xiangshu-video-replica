@@ -333,6 +333,10 @@ function WorkbenchWorks() {
     )
     .slice(0, 3);
   const active = data.tasks.filter(taskNeedsRefresh);
+  // 「N 个任务进行中」只数机器真的在跑的：轮到客户操作的复刻仍要轮询刷新（在 active
+  // 里），但机器已停，不算进行中——否则同一首页一边说「1 个任务进行中」、一边说
+  // 「生成中 0 · 排队 0 · 有任务待你处理」（评审 R6-05，F07 的另一半）。
+  const inFlight = data.tasks.filter(taskIsActive).length;
   const thumbnailIds = work
     .flatMap((task) => (task.resultId && !task.poster ? [task.resultId] : []))
     .sort()
@@ -410,7 +414,7 @@ function WorkbenchWorks() {
         <>
           <p className="studio-works-summary">
             最近 {work.length} 条成片记录
-            {active.length ? ` · ${active.length} 个任务进行中` : ""}
+            {inFlight ? ` · ${inFlight} 个任务进行中` : ""}
           </p>
           <div className="studio-works-grid">
             {work.map((task) => {

@@ -2699,6 +2699,52 @@ describe("工作台我的成片", () => {
     expect(banner).not.toHaveTextContent("有任务待核对");
   });
 
+  it("已有成片时，「N 个任务进行中」不把轮到客户操作的复刻算进去", () => {
+    // 评审 R6-05：待办的复刻仍要轮询刷新，但机器已停，不算进行中——否则同一首页
+    // 一边说「1 个任务进行中」，一边说「生成中 0 · 排队 0 · 有任务待你处理」。
+    const waiting: StudioTask = {
+      id: "rplc-waiting-count",
+      backendId: "rplc-waiting-count",
+      backendKind: "replica_pipeline",
+      backendStatus: "FIRST_FRAMING",
+      type: "视频复刻",
+      status: "running",
+      title: "等选首帧的复刻",
+      submitted: "2026-09-03T12:00:00Z",
+      progressLabel: "请选择首帧",
+      pendingAction: "first_frame_choice",
+    };
+    useStudio.mockReturnValue(
+      studio(undefined, {
+        state: createState("workbench"),
+        data: data([waiting, taskA]),
+      }),
+    );
+    const { unmount } = render(<WorkbenchPage />);
+    const section = screen.getByRole("region", { name: "我的成片" });
+    expect(
+      within(section).getByText(/最近 1 条成片记录/),
+    ).not.toHaveTextContent("个任务进行中");
+    expect(
+      screen.getByRole("button", { name: /有任务待你处理/ }),
+    ).toHaveTextContent("生成中 0 · 排队 0 · 有任务待你处理");
+    unmount();
+
+    // 机器真的在跑的才算进行中；待办本身仍然进横幅、照常轮询。
+    useStudio.mockReturnValue(
+      studio(undefined, {
+        state: createState("workbench"),
+        data: data([runningTask, waiting, taskA]),
+      }),
+    );
+    render(<WorkbenchPage />);
+    expect(
+      within(screen.getByRole("region", { name: "我的成片" })).getByText(
+        /最近 1 条成片记录/,
+      ),
+    ).toHaveTextContent("1 个任务进行中");
+  });
+
   it("首页只展示最近三条可交付成片，封面缺失时也可查看", () => {
     const older: StudioTask = {
       ...taskA,
