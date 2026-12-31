@@ -62,12 +62,25 @@ const {
   updateStudioNotificationPreferences,
   extractLocalVideoAudio,
   findActiveReplicaPipeline,
+  confirmFirstFrame,
   initiateUploadedReplicaPipeline,
   listReplicaPipelineCharacters,
   fetchReplicaPipeline,
+  cancelReplicaPipeline,
+  quoteReplicaPipeline,
 } = vi.hoisted(() => ({
   useStudio: vi.fn<() => StudioContextValue>(),
-  findActiveReplicaPipeline: vi.fn(async () => ({ pipelineId: null })),
+  findActiveReplicaPipeline: vi.fn<
+    (
+      platform: string,
+      source: string,
+      attemptKey?: string,
+    ) => Promise<{
+      pipelineId: string | null;
+      blockingPipelineId?: string | null;
+    }>
+  >(async () => ({ pipelineId: null })),
+  confirmFirstFrame: vi.fn(async () => ({})),
   initiateUploadedReplicaPipeline: vi.fn(async () => ({
     id: "pipeline-upload",
     projectId: "proj-1",
@@ -85,12 +98,18 @@ const {
       },
     ],
   })),
-  fetchReplicaPipeline: vi.fn(async () => ({
+  // 各用例回的复刻详情形状不一，按宽松的记录类型声明，免得逐个补全字段。
+  fetchReplicaPipeline: vi.fn<
+    (...args: unknown[]) => Promise<Record<string, unknown>>
+  >(async () => ({
     id: "pipeline-upload",
     projectId: "proj-1",
     status: "ANALYZING",
     stage: "analyze",
   })),
+  cancelReplicaPipeline: vi.fn(async () => ({})),
+  quoteReplicaPipeline:
+    vi.fn<(...args: unknown[]) => Promise<Record<string, unknown>>>(),
   loadTaskPreview: vi.fn(),
   loadViralVideos: vi.fn<typeof import("./live").loadViralVideos>(async () => ({
     videos: [],
@@ -185,9 +204,12 @@ vi.mock("../api", async (importOriginal) => ({
     transcribeCredits: 10,
   })),
   findActiveReplicaPipeline,
+  confirmFirstFrame,
   initiateUploadedReplicaPipeline,
   listReplicaPipelineCharacters,
   fetchReplicaPipeline,
+  cancelReplicaPipeline,
+  quoteReplicaPipeline,
   createViralImportTask,
   resolveViralLink,
   getViralImportTask,
@@ -1342,6 +1364,551 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(retryStudioTask).not.toHaveBeenCalled();
   });
 
+  function embeddedReplicaTask(overrides: Partial<StudioTask>): {
+    task: StudioTask;
+    value: StudioContextValue;
+  } {
+    const task: StudioTask = {
+      id: "rplc-waiting",
+      backendId: "rplc-waiting",
+      backendKind: "replica_pipeline",
+      backendStatus: "FIRST_FRAMING",
+      type: "视频复刻",
+      status: "running",
+      title: "乡墅参观复刻",
+      submitted: "2026-12-30T07:16:00Z",
+      progressLabel: "请选择首帧",
+      progressStep: 3,
+      progressTotal: 5,
+      pendingAction: "first_frame_choice",
+      projectId: "project-1",
+      sourceAssetId: "asset-source",
+      sourceFrameAssetId: "frame-source",
+      ...overrides,
+    };
+    const value = studio(task.id, {
+      state: {
+        ...createState("task-detail"),
+        selectedTaskId: task.id,
+        selectedTaskKind: "replica_pipeline",
+        selectedTaskBackendId: task.backendId,
+      },
+      data: data([task]),
+      user: { ...studio().user, id: "waiting-owner" },
+    });
+    loadStudioTaskDetail.mockResolvedValue({
+      kind: "replica_pipeline",
+      row: replicaFixture(task),
+    });
+    useStudio.mockReturnValue(value);
+    return { task, value };
+  }
+
+  const rejectedCandidates = [
+    {
+      assetId: "candidate-image",
+      state: "rejected" as const,
+      issueCodes: ["HEAD_ONLY_REPLACEMENT"],
+      issues: ["只替换了局部头脸"],
+    },
+    {
+      assetId: "candidate-image-2",
+      state: "rejected" as const,
+      issueCodes: ["IDENTITY_REVIEW"],
+      issues: ["目标人物相似度中等，需人工确认"],
+    },
+  ];
+
+  function waitingPipeline(overrides: Record<string, unknown> = {}) {
+    return {
+      id: "rplc-waiting",
+      projectId: "project-1",
+      platform: "wechat_channels",
+      videoId: "wx-source-1",
+      status: "FIRST_FRAMING",
+      stage: "first_frame",
+      createdAt: "2026-12-30T07:16:00Z",
+      awaitingSince: null,
+      stageDetail: {
+        sourceAssetId: "asset-source",
+        firstFrame: {
+          review: {
+            candidatesVersionId: "frame-pool",
+            assetIds: rejectedCandidates.map((candidate) => candidate.assetId),
+          },
+        },
+      },
+      firstFrame: {
+        substage: "candidates",
+        generatedCount: 2,
+        checkedCount: 2,
+        passedCount: 0,
+        candidatesVersionId: "frame-pool",
+        autoRetryStopped: "STRUCTURAL_QUALITY_FAILURE",
+        candidates: rejectedCandidates,
+      },
+      ...overrides,
+    };
+  }
+
+  it("等客户选首帧的复刻在详情页内嵌处理卡片：按这条流水线读取，候选就地选定", async () => {
+    // 2026-12-30 生产：等客户选图三个多小时零提醒，客户进了详情页也只看到
+    // 「任务状态实时以服务端记录为准」。此前的「去选择首帧」跳到的是手动的复刻页，
+    // 那里没有在途任务的处理入口（评审 F06）。
+    const firstFrame = {
+      substage: "candidates" as const,
+      generatedCount: 2,
+      checkedCount: 2,
+      passedCount: 0,
+      candidatesVersionId: "frame-pool",
+      autoRetryStopped: "STRUCTURAL_QUALITY_FAILURE",
+      candidates: rejectedCandidates,
+      candidateAssetIds: rejectedCandidates.map(
+        (candidate) => candidate.assetId,
+      ),
+    };
+    const { value } = embeddedReplicaTask({ firstFrame });
+    findActiveReplicaPipeline.mockClear();
+    fetchReplicaPipeline.mockResolvedValue(waitingPipeline());
+    confirmFirstFrame.mockClear();
+    render(<TaskDetailPage />);
+    expect(await screen.findByText("待你选择首帧")).toBeVisible();
+    expect(
+      screen.getByText(/候选首帧已生成，在下方选定一张后自动继续/),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("任务状态实时以服务端记录为准"),
+    ).not.toBeInTheDocument();
+    // 处理卡片按这条任务的流水线编号直接读取，不按来源找回（评审 R2-03）；
+    // 客户已经在任务页，不再回跳。
+    await waitFor(() =>
+      expect(fetchReplicaPipeline).toHaveBeenCalledWith("rplc-waiting"),
+    );
+    expect(findActiveReplicaPipeline).not.toHaveBeenCalled();
+    expect(await screen.findByText("只替换了局部头脸")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "去选择首帧" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "查看任务进度" }),
+    ).not.toBeInTheDocument();
+
+    // 候选图加载完成后才能选：加载前按钮禁用，避免客户盲选。
+    fireEvent.load(await screen.findByRole("img", { name: "候选首帧 1" }));
+    const choose = screen.getByRole("button", { name: "使用候选 1" });
+    await waitFor(() => expect(choose).toBeEnabled());
+    fireEvent.click(choose);
+    await waitFor(() =>
+      expect(confirmFirstFrame).toHaveBeenCalledWith(
+        "project-1",
+        "candidate-image",
+        {
+          candidatesVersionId: "frame-pool",
+          allowUnverified: true,
+        },
+      ),
+    );
+    // 提交后整批候选的按钮都变为已提交，防止重复确认。
+    expect(
+      (await screen.findAllByRole("button", { name: "已提交确认" })).length,
+    ).toBe(2);
+    expect(value.navigate).not.toHaveBeenCalledWith(
+      "replica",
+      expect.anything(),
+    );
+    // 详情自带的只读候选区不再重复渲染一遍。
+    expect(screen.queryByText("首帧对照")).not.toBeInTheDocument();
+  });
+
+  it("缺时长与来源信息的旧任务同样嵌入处理卡片，不留没有入口的详情", async () => {
+    // 评审 R2-02：视频时长与来源信息只是「发起新复刻」的前提；此前缺时长时卡片
+    // 不挂载，详情只剩「待你选择首帧」与一句无法发起的提示，没有可操作入口。
+    embeddedReplicaTask({
+      sourceAssetId: undefined,
+      sourceFrameAssetId: undefined,
+    });
+    fetchReplicaPipeline.mockResolvedValue(waitingPipeline());
+    confirmFirstFrame.mockClear();
+    render(<TaskDetailPage />);
+    expect(await screen.findByText("待你选择首帧")).toBeVisible();
+    expect(
+      screen.queryByText(/视频时长未知、不足 4 秒或缺少来源信息/),
+    ).not.toBeInTheDocument();
+    fireEvent.load(await screen.findByRole("img", { name: "候选首帧 1" }));
+    const choose = screen.getByRole("button", { name: "使用候选 1" });
+    await waitFor(() => expect(choose).toBeEnabled());
+    fireEvent.click(choose);
+    // 项目与候选都来自这条流水线自己的进度，不依赖任务行上的来源信息。
+    await waitFor(() =>
+      expect(confirmFirstFrame).toHaveBeenCalledWith(
+        "project-1",
+        "candidate-image",
+        {
+          candidatesVersionId: "frame-pool",
+          allowUnverified: true,
+        },
+      ),
+    );
+  });
+
+  it("流水线读取回来的不是这条任务时只提示同步中，不露出别的任务的处理入口", async () => {
+    // 评审 R2-03：同一来源先后两条流水线，A 的详情不能露出 B 的候选与确认按钮。
+    embeddedReplicaTask({});
+    fetchReplicaPipeline.mockResolvedValue(
+      waitingPipeline({ id: "rplc-other", firstFrame: undefined }),
+    );
+    render(<TaskDetailPage />);
+    expect(await screen.findByText("待你选择首帧")).toBeVisible();
+    expect(
+      await screen.findByText(/复刻进度暂未同步，正在自动核对原任务/),
+    ).toBeVisible();
+    // 不替换成别的任务，也不露出新发起入口。
+    expect(screen.queryByText(/启动中/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "使用候选 1" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "打开原项目" }),
+    ).not.toBeInTheDocument();
+    expect(findActiveReplicaPipeline).not.toHaveBeenCalled();
+  });
+
+  it("轮询先读回本条、再读回别的流水线时收起上一轮的处理入口，读回本条后恢复", async () => {
+    // 评审 R3-03：首次就读错号的情形上一条用例已覆盖；这里覆盖「上一轮还正确、
+    // 下一轮才错号」——不能一边提示同步异常，一边留着上一轮的候选与按钮可点。
+    embeddedReplicaTask({});
+    fetchReplicaPipeline.mockResolvedValueOnce(waitingPipeline());
+    fetchReplicaPipeline.mockResolvedValue(
+      waitingPipeline({ id: "rplc-other", firstFrame: undefined }),
+    );
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<TaskDetailPage />);
+      fireEvent.load(await screen.findByRole("img", { name: "候选首帧 1" }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "使用候选 1" }),
+        ).toBeEnabled(),
+      );
+      expect(screen.queryByText(/复刻进度暂未同步/)).not.toBeInTheDocument();
+
+      await vi.advanceTimersByTimeAsync(5_100);
+      expect(
+        await screen.findByText(/复刻进度暂未同步，正在自动核对原任务/),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "使用候选 1" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "打开原项目" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "放弃" }),
+      ).not.toBeInTheDocument();
+
+      // 再下一轮读回本条：入口回来，同步异常提示消失，期间没有发起任何新任务。
+      fetchReplicaPipeline.mockResolvedValue(waitingPipeline());
+      await vi.advanceTimersByTimeAsync(5_100);
+      expect(
+        await screen.findByRole("button", { name: "使用候选 1" }),
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.queryByText(/复刻进度暂未同步/)).not.toBeInTheDocument(),
+      );
+      expect(findActiveReplicaPipeline).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("待确认费用时轮询读回别的流水线：报价作废，读回本条后重新取价", async () => {
+    // 评审 R4-04：报价倒计时只在待确认状态下走，错号期间停走的那几秒不计入——
+    // 不清掉的话，恢复后实际已过期的报价仍显示可确认。
+    embeddedReplicaTask({
+      progressLabel: "等待确认费用",
+      backendStatus: "AWAIT_CONFIRM",
+      pendingAction: "confirm_quote",
+    });
+    const awaiting = waitingPipeline({
+      status: "AWAIT_CONFIRM",
+      totalQuoteConfirmed: false,
+      firstFrame: undefined,
+      stageDetail: {
+        sourceAssetId: "asset-source",
+        firstFrame: { firstFrameAssetId: "candidate-image" },
+      },
+    });
+    const drifted = waitingPipeline({
+      id: "rplc-other",
+      status: "AWAIT_CONFIRM",
+      firstFrame: undefined,
+    });
+    let readingAnotherPipeline = false;
+    fetchReplicaPipeline.mockImplementation(async () =>
+      readingAnotherPipeline ? drifted : awaiting,
+    );
+    quoteReplicaPipeline.mockClear();
+    quoteReplicaPipeline.mockResolvedValue({
+      quoteToken: "qt-1",
+      estimatedCredits: 30,
+      maxCredits: 30,
+      priceTier: "standard",
+      durationSeconds: 8,
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<TaskDetailPage />);
+      expect(
+        await screen.findByRole("button", {
+          name: "确认并生成（预估 30 积分）",
+        }),
+      ).toBeInTheDocument();
+      expect(quoteReplicaPipeline).toHaveBeenCalledTimes(1);
+
+      readingAnotherPipeline = true;
+      await vi.advanceTimersByTimeAsync(5_100);
+      expect(
+        await screen.findByText(/复刻进度暂未同步，正在自动核对原任务/),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: /确认并生成/ }),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText(/本次新增/)).not.toBeInTheDocument();
+
+      // 读回本条：旧报价不再拿出来用，重新取价后才能确认。
+      readingAnotherPipeline = false;
+      await vi.advanceTimersByTimeAsync(5_100);
+      expect(
+        await screen.findByRole("button", {
+          name: "确认并生成（预估 30 积分）",
+        }),
+      ).toBeInTheDocument();
+      expect(quoteReplicaPipeline).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      fetchReplicaPipeline.mockImplementation(async () => ({
+        id: "pipeline-upload",
+        projectId: "proj-1",
+        status: "ANALYZING",
+        stage: "analyze",
+      }));
+    }
+  });
+
+  it("待确认费用时正确与错号交替读回：读取次数只随轮询间隔增长", async () => {
+    // 评审 R5-03：报价一到、错号一作废，原本都会让轮询 effect 重建并立刻再读一次——
+    // 正确与错号交替时每条响应都触发下一条请求，绕开 5 秒间隔，确认入口一闪一灭。
+    embeddedReplicaTask({
+      progressLabel: "等待确认费用",
+      backendStatus: "AWAIT_CONFIRM",
+      pendingAction: "confirm_quote",
+    });
+    const awaiting = waitingPipeline({
+      status: "AWAIT_CONFIRM",
+      totalQuoteConfirmed: false,
+      firstFrame: undefined,
+    });
+    const drifted = waitingPipeline({
+      id: "rplc-other",
+      status: "AWAIT_CONFIRM",
+      firstFrame: undefined,
+    });
+    let reads = 0;
+    fetchReplicaPipeline.mockImplementation(async () => {
+      reads += 1;
+      // 前三次读回依次是：本条、错号、本条；之后一直是本条。
+      return reads === 2 ? drifted : awaiting;
+    });
+    quoteReplicaPipeline.mockClear();
+    quoteReplicaPipeline.mockResolvedValue({
+      quoteToken: "qt-1",
+      estimatedCredits: 30,
+      maxCredits: 30,
+      priceTier: "standard",
+      durationSeconds: 8,
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<TaskDetailPage />);
+      expect(
+        await screen.findByRole("button", {
+          name: "确认并生成（预估 30 积分）",
+        }),
+      ).toBeInTheDocument();
+      expect(reads).toBe(1);
+      expect(quoteReplicaPipeline).toHaveBeenCalledTimes(1);
+
+      // 第 5 秒错号（报价作废）、第 10 秒读回本条并重新取价：都只在轮询到点时发生，
+      // 报价变化本身不再触发读取。
+      await vi.advanceTimersByTimeAsync(10_500);
+      expect(reads).toBe(3);
+      expect(quoteReplicaPipeline).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(reads).toBe(5);
+      expect(quoteReplicaPipeline).toHaveBeenCalledTimes(2);
+      expect(
+        await screen.findByRole("button", {
+          name: "确认并生成（预估 30 积分）",
+        }),
+      ).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+      fetchReplicaPipeline.mockImplementation(async () => ({
+        id: "pipeline-upload",
+        projectId: "proj-1",
+        status: "ANALYZING",
+        stage: "analyze",
+      }));
+    }
+  });
+
+  it("等客户重新生成首帧时，详情按「去原项目重新生成」说明，不让客户选已失效的候选", async () => {
+    // 候选随人物或源画面变化整体失效：没有图可选（评审 F13）。
+    embeddedReplicaTask({
+      id: "rplc-regenerate",
+      backendId: "rplc-regenerate",
+      title: "换了人物的复刻",
+      progressLabel: "等待重新选定首帧",
+      sourceFrameAssetId: undefined,
+    });
+    fetchReplicaPipeline.mockResolvedValue(
+      waitingPipeline({
+        id: "rplc-regenerate",
+        stageDetail: {
+          sourceAssetId: "asset-source",
+          firstFrame: {
+            review: {
+              candidatesVersionId: "frame-pool",
+              assetIds: [],
+              inputsChanged: true,
+            },
+          },
+        },
+      }),
+    );
+    render(<TaskDetailPage />);
+    expect(await screen.findByText("待你选择首帧")).toBeVisible();
+    expect(
+      screen.getByText(/人物或源画面已更新，之前的候选不再可用/),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/候选首帧已生成，在下方选定一张/),
+    ).not.toBeInTheDocument();
+    // 处理卡片同样只给去原项目的入口，不摆任何可选候选。
+    expect(
+      await screen.findByText(/请在原项目重新生成首帧并选定/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "打开原项目" })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "使用候选 1" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "去重新生成首帧" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("内嵌卡片放弃后保留这条任务直到读回终态，不给重新发起入口，并刷新详情", async () => {
+    // 内嵌模式没有「重新发起」：放弃后若像独立页那样清掉当前任务，详情会只剩一句
+    // 状态文案，客户既看不到结果也没有入口。
+    const { value } = embeddedReplicaTask({});
+    fetchReplicaPipeline.mockResolvedValueOnce(waitingPipeline());
+    fetchReplicaPipeline.mockResolvedValue(
+      waitingPipeline({
+        status: "FAILED",
+        firstFrame: undefined,
+        stageDetail: {
+          sourceAssetId: "asset-source",
+          firstFrame: {},
+          failureMessage: "任务已停止，已产出的内容保留在项目中。",
+        },
+      }),
+    );
+    cancelReplicaPipeline.mockClear();
+    vi.mocked(value.refresh).mockClear();
+    render(<TaskDetailPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "放弃" }));
+    await waitFor(() =>
+      expect(cancelReplicaPipeline).toHaveBeenCalledWith("rplc-waiting"),
+    );
+    expect(
+      await screen.findByText("任务已停止，已产出的内容保留在项目中。"),
+    ).toBeVisible();
+    expect(
+      await screen.findByRole("button", { name: "打开原项目继续" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "重新发起" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "使用候选 1" }),
+    ).not.toBeInTheDocument();
+    // 终态一到就刷新任务列表，详情不必等下一轮轮询才离开「待处理」。
+    await waitFor(() => expect(value.refresh).toHaveBeenCalled());
+  });
+
+  it("等客户确认分镜的复刻在详情里沿用既有的分镜复核入口", async () => {
+    const { value } = embeddedReplicaTask({
+      id: "rplc-story",
+      backendId: "rplc-story",
+      backendStatus: "ANALYZING",
+      title: "分镜待确认的复刻",
+      submitted: "2026-12-30T09:00:00Z",
+      progressLabel: "拆解已完成，1 处待确认",
+      progressStep: 2,
+      pendingAction: "storyboard_review",
+      sourceFrameAssetId: undefined,
+    });
+    findActiveReplicaPipeline.mockClear();
+    fetchReplicaPipeline.mockResolvedValue(
+      waitingPipeline({
+        id: "rplc-story",
+        platform: "upload",
+        videoId: "asset-source",
+        status: "ANALYZING",
+        stage: "analyze",
+        firstFrame: undefined,
+        stageDetail: {
+          sourceAssetId: "asset-source",
+          storyboardReview: {
+            analysisVersionId: "analysis-review",
+            shotCardVersionId: "shots-review",
+            issues: [
+              {
+                code: "MOTION_CONFLICT",
+                shot_id: "s1",
+                message: "人物动作与运动状态矛盾",
+              },
+            ],
+          },
+        },
+      }),
+    );
+    render(<TaskDetailPage />);
+    expect(await screen.findByText("待你确认分镜")).toBeVisible();
+    await waitFor(() =>
+      expect(fetchReplicaPipeline).toHaveBeenCalledWith("rplc-story"),
+    );
+    expect(findActiveReplicaPipeline).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText("s1：人物动作与运动状态矛盾"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "去确认分镜" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "确认分镜后继续" }));
+    // 既有复核入口：带 storyboardReviewProjectId 进原项目，修正保存后自动继续。
+    expect(value.navigate).toHaveBeenCalledWith(
+      "replica",
+      expect.objectContaining({
+        storyboardReviewProjectId: "project-1",
+        draft: expect.objectContaining({
+          projectId: "project-1",
+          sourceAssetId: "asset-source",
+        }),
+      }),
+    );
+  });
+
   it.each([
     ["FIRST_FRAMING", true, undefined, false],
     ["GENERATING", true, undefined, false],
@@ -2077,6 +2644,107 @@ describe("V1.4 工作台首页爆款精选", () => {
 });
 
 describe("工作台我的成片", () => {
+  it("轮到客户操作的复刻在首页横幅里标「待你处理」，并排在生成中的前面", () => {
+    const waiting: StudioTask = {
+      id: "rplc-waiting",
+      backendId: "rplc-waiting",
+      backendKind: "replica_pipeline",
+      backendStatus: "FIRST_FRAMING",
+      type: "视频复刻",
+      status: "running",
+      title: "乡墅参观复刻",
+      submitted: "2026-09-01T12:00:00Z",
+      progressLabel: "请选择首帧",
+      pendingAction: "first_frame_choice",
+    };
+    const value = studio(undefined, {
+      state: createState("workbench"),
+      data: data([runningTask, waiting, taskA]),
+    });
+    useStudio.mockReturnValue(value);
+    render(<WorkbenchPage />);
+    const banner = screen.getByRole("button", { name: /有任务待你处理/ });
+    expect(within(banner).getByText("待你选择首帧")).toBeInTheDocument();
+    // 横幅只放两条：等客户操作的排在生成中的前面，否则等于没提醒。
+    const items = banner.querySelectorAll(".studio-home-progress-item");
+    expect(items[0]).toHaveTextContent("乡墅参观复刻");
+    expect(items[0]).toHaveTextContent("待你选择首帧");
+    expect(items[1]).toHaveTextContent(runningTask.title);
+    // 机器已停的任务不计入「生成中」（评审 F07）。
+    expect(banner).toHaveTextContent("生成中 1 · 排队 0 · 有任务待你处理");
+  });
+
+  it("等客户确认费用的复刻在首页横幅里标「待你处理」，不同时标「待核对」", () => {
+    // 轮询状态是待确认，但轮到客户操作：两个提示并存会让客户不知道该做什么。
+    const waiting: StudioTask = {
+      id: "rplc-quote",
+      backendId: "rplc-quote",
+      backendKind: "replica_pipeline",
+      backendStatus: "AWAIT_CONFIRM",
+      type: "视频复刻",
+      status: "uncertain",
+      title: "等确认费用的复刻",
+      submitted: "2026-09-02T12:00:00Z",
+      progressLabel: "等待确认费用",
+      pendingAction: "confirm_quote",
+    };
+    const value = studio(undefined, {
+      state: createState("workbench"),
+      data: data([waiting]),
+    });
+    useStudio.mockReturnValue(value);
+    render(<WorkbenchPage />);
+    const banner = screen.getByRole("button", { name: /有任务待你处理/ });
+    expect(banner).toHaveTextContent("生成中 0 · 排队 0 · 有任务待你处理");
+    expect(banner).not.toHaveTextContent("有任务待核对");
+  });
+
+  it("已有成片时，「N 个任务进行中」不把轮到客户操作的复刻算进去", () => {
+    // 评审 R6-05：待办的复刻仍要轮询刷新，但机器已停，不算进行中——否则同一首页
+    // 一边说「1 个任务进行中」，一边说「生成中 0 · 排队 0 · 有任务待你处理」。
+    const waiting: StudioTask = {
+      id: "rplc-waiting-count",
+      backendId: "rplc-waiting-count",
+      backendKind: "replica_pipeline",
+      backendStatus: "FIRST_FRAMING",
+      type: "视频复刻",
+      status: "running",
+      title: "等选首帧的复刻",
+      submitted: "2026-09-03T12:00:00Z",
+      progressLabel: "请选择首帧",
+      pendingAction: "first_frame_choice",
+    };
+    useStudio.mockReturnValue(
+      studio(undefined, {
+        state: createState("workbench"),
+        data: data([waiting, taskA]),
+      }),
+    );
+    const { unmount } = render(<WorkbenchPage />);
+    const section = screen.getByRole("region", { name: "我的成片" });
+    expect(
+      within(section).getByText(/最近 1 条成片记录/),
+    ).not.toHaveTextContent("个任务进行中");
+    expect(
+      screen.getByRole("button", { name: /有任务待你处理/ }),
+    ).toHaveTextContent("生成中 0 · 排队 0 · 有任务待你处理");
+    unmount();
+
+    // 机器真的在跑的才算进行中；待办本身仍然进横幅、照常轮询。
+    useStudio.mockReturnValue(
+      studio(undefined, {
+        state: createState("workbench"),
+        data: data([runningTask, waiting, taskA]),
+      }),
+    );
+    render(<WorkbenchPage />);
+    expect(
+      within(screen.getByRole("region", { name: "我的成片" })).getByText(
+        /最近 1 条成片记录/,
+      ),
+    ).toHaveTextContent("1 个任务进行中");
+  });
+
   it("首页只展示最近三条可交付成片，封面缺失时也可查看", () => {
     const older: StudioTask = {
       ...taskA,
@@ -3510,6 +4178,34 @@ describe("V1.4 任务中心列表", () => {
     },
   );
 
+  it("轮到客户操作的复刻归「待处理」，不占「进行中」也不算「待核对」", () => {
+    // 评审 F07：等选首帧、等分镜、等确认费用此前都计入「生成中」，在任务中心的
+    // 「待处理」筛选里找不到。
+    const waiting: StudioTask = {
+      id: "rplc-waiting-tabs",
+      backendId: "rplc-waiting-tabs",
+      backendKind: "replica_pipeline",
+      backendStatus: "AWAIT_CONFIRM",
+      type: "视频复刻",
+      status: "uncertain",
+      title: "等确认费用的复刻",
+      submitted: "2026-09-02T12:00:00Z",
+      progressLabel: "等待确认费用",
+      pendingAction: "confirm_quote",
+    };
+    const value = tasksPage();
+    useStudio.mockReturnValue({
+      ...value,
+      data: data([runningTask, waiting]),
+    });
+    render(<TasksPage />);
+    expect(screen.getByRole("tab", { name: "进行中 1" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "待处理 1" })).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "待处理 1" }));
+    expect(screen.getByText(waiting.title)).toBeVisible();
+    expect(screen.getByText("待你确认费用")).toBeVisible();
+  });
+
   it("筛选和无关更新不重扫历史任务，轮询替换列表后重新统计", () => {
     let reads = 0;
     const history = Array.from(
@@ -3759,6 +4455,35 @@ describe("V1.4 任务中心列表", () => {
       "aria-valuenow",
       "3",
     );
+  });
+
+  it("轮到客户操作的复刻在状态列标「待你选择首帧」，不显示成生成中", () => {
+    const waiting: StudioTask = {
+      id: "pipeline-waiting",
+      backendKind: "replica_pipeline",
+      backendId: "pipeline-waiting",
+      title: "乡墅参观复刻",
+      type: "视频复刻",
+      status: "running",
+      submitted: "2026-12-30T07:16:00Z",
+      progressLabel: "请选择首帧",
+      progressStep: 3,
+      progressTotal: 5,
+      pendingAction: "first_frame_choice",
+    };
+    useStudio.mockReturnValue(tasksPage({ data: data([waiting]) }));
+
+    render(<TasksPage />);
+
+    const row = screen.getByText(waiting.title).closest("tr");
+    expect(row).not.toBeNull();
+    expect(within(row as HTMLElement).getByText("待你选择首帧")).toBeVisible();
+    expect(
+      within(row as HTMLElement).queryByText("生成中"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(row as HTMLElement).getByText("第 3/5 步 · 请选择首帧"),
+    ).toBeVisible();
   });
 
   it("首帧失败任务显示服务端原因并归入待处理", () => {

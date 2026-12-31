@@ -63,7 +63,7 @@ def messages_db(messages_dsn: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[
         # 会话事件表默认拒绝 TRUNCATE / 改写；测试清理时挂起触发器（§036）。
         pg.execute("SET session_replication_role = replica")
         pg.execute(
-            "TRUNCATE studio_notification_preferences, "
+            "TRUNCATE studio_notification_preferences, replica_pipeline_tasks, "
             "wallet_transactions, billing_operations, recharge_orders, wallets, "
             "generation_record_status_events, generation_tasks, generation_batches, "
             "projects, announcements, announcement_reads, customer_session_events, "
@@ -636,3 +636,197 @@ def test_mark_all_keeps_legacy_notification_endpoint_in_sync(messages_db: str) -
         from app.main import app
 
         app.dependency_overrides.clear()
+
+
+def _seed_replica_waits(dsn: str) -> datetime:
+    """三条轮到客户操作的复刻（每人只能有一条在途，所以分给三个账号）+ 一条机器自己在跑的。"""
+    since = datetime.now(UTC) - timedelta(minutes=43)
+    with psycopg.connect(dsn, autocommit=True) as pg:
+        pg.execute(
+            "INSERT INTO users (id, username, display_name, role) VALUES "
+            "('u1','u1','客户一','customer'), ('u2','u2','客户二','customer'), "
+            "('u3','u3','客户三','customer'), ('u4','u4','客户四','customer')"
+        )
+        pg.execute(
+            "INSERT INTO projects (id, owner_user_id, name) VALUES "
+            "('rp-1','u1','等选首帧'), ('rp-2','u2','机器在跑'), ('rp-3','u3','等确认分镜'), "
+            "('rp-4','u4','等确认费用')"
+        )
+        waits = [
+            (
+                "rplc-choice",
+                "u1",
+                "rp-1",
+                "FIRST_FRAMING",
+                json.dumps(
+                    {
+                        "firstFrame": {
+                            "substage": "candidates",
+                            "reviewSince": since.isoformat(),
+                            "review": {"candidatesVersionId": "c-1", "assetIds": ["a-1", "a-2"]},
+                        }
+                    }
+                ),
+                None,
+            ),
+            (
+                "rplc-running",
+                "u2",
+                "rp-2",
+                "FIRST_FRAMING",
+                json.dumps({"firstFrame": {"substage": "candidates"}}),
+                None,
+            ),
+            (
+                "rplc-story",
+                "u3",
+                "rp-3",
+                "ANALYZING",
+                json.dumps(
+                    {"storyboardReview": {"issues": [], "storyboardReviewSince": since.isoformat()}}
+                ),
+                None,
+            ),
+            (
+                "rplc-quote",
+                "u4",
+                "rp-4",
+                "AWAIT_CONFIRM",
+                "{}",
+                datetime.now(UTC) - timedelta(minutes=10),
+            ),
+        ]
+        for pipeline_id, owner, project_id, status, detail, awaiting_since in waits:
+            pg.execute(
+                "INSERT INTO replica_pipeline_tasks "
+                "(id, owner_user_id, project_id, platform, video_id, request_hash, status, "
+                " stage, idempotency_key, next_poll_at, stage_detail, awaiting_since) "
+                "VALUES (%s, %s, %s, 'wechat_channels', %s, 'hash', %s, 'running', %s, now(), "
+                "%s::jsonb, %s)",
+                (
+                    pipeline_id,
+                    owner,
+                    project_id,
+                    f"video-{pipeline_id}",
+                    status,
+                    f"{owner}:key-{pipeline_id}",
+                    detail,
+                    awaiting_since,
+                ),
+            )
+    return since
+
+
+def test_replica_waits_that_need_the_customer_become_todo_messages(messages_db: str) -> None:
+    """2026-12-30 生产：一条复刻等客户选首帧卡了三个多小时、零提醒。
+
+    轮到客户操作的三种等待进「任务动态」，跳转指向复刻任务；发生时刻取等待起点，
+    流水线轮询刷新 updated_at 不会让已读的提醒变回未读；机器自己在跑的不出现。
+    """
+    since = _seed_replica_waits(messages_db)
+    client = _client("u1")
+    try:
+        page = client.get("/api/studio/messages", params={"category": "task"}).json()
+        items = _by_id(page["items"])
+        todo = items["replica:rplc-choice:first_frame_choice"]
+        assert todo["title"] == "一键复刻等待你选择首帧"
+        assert "2 张候选首帧" in todo["summary"]
+        assert todo["category"] == "task" and todo["tone"] == "warning"
+        assert todo["unread"] is True
+        assert _as_utc(todo["occurred_at"]) == since
+        assert todo["action"] == {
+            "kind": "task",
+            "label": "去处理",
+            "task_kind": "replica_pipeline",
+            "task_id": "rplc-choice",
+        }
+        assert page["by_category"]["task"] == 1
+
+        assert (
+            client.post(
+                "/api/studio/messages/read",
+                json={"keys": ["replica:rplc-choice:first_frame_choice"]},
+            ).json()["marked"]
+            == 1
+        )
+        # 轮询一轮：updated_at 被刷新，但等待起点没变，提醒保持已读。
+        with psycopg.connect(messages_db, autocommit=True) as pg:
+            pg.execute(
+                "UPDATE replica_pipeline_tasks SET updated_at = clock_timestamp() "
+                "WHERE id = 'rplc-choice'"
+            )
+        assert client.get("/api/studio/messages/summary").json()["by_category"]["task"] == 0
+        assert (
+            _by_id(client.get("/api/studio/messages").json()["items"])[
+                "replica:rplc-choice:first_frame_choice"
+            ]["unread"]
+            is False
+        )
+
+        # 首帧任务结果待核对：卡片没有选图入口，不提醒客户去选（评审 F08）。
+        with psycopg.connect(messages_db, autocommit=True) as pg:
+            pg.execute(
+                "INSERT INTO first_frame_tasks (id, created_by_user_id, idempotency_key, "
+                "request_hash, request_json, status, project_id) "
+                "VALUES ('ff-uncertain', 'u1', 'ff-uncertain-key', 'ff-uncertain-hash', "
+                "'{}', 'SUBMISSION_UNCERTAIN', 'rp-1')"
+            )
+            pg.execute(
+                "UPDATE replica_pipeline_tasks SET first_frame_task_id = 'ff-uncertain' "
+                "WHERE id = 'rplc-choice'"
+            )
+        assert client.get("/api/studio/messages").json()["items"] == []
+        with psycopg.connect(messages_db, autocommit=True) as pg:
+            pg.execute(
+                "UPDATE first_frame_tasks SET status = 'SUCCEEDED' WHERE id = 'ff-uncertain'"
+            )
+        assert (
+            _by_id(client.get("/api/studio/messages").json()["items"])[
+                "replica:rplc-choice:first_frame_choice"
+            ]["title"]
+            == "一键复刻等待你选择首帧"
+        )
+
+        # 观察超时留下的临时等待：子任务已被管理员恢复（不再是待核对），流水线还没
+        # 重新裁决——同样不提醒，否则客户刚按提醒选了图就被随后的自动裁决盖掉
+        # （评审 R3-02）；真正的裁决转人工（不带来源）后才提醒。
+        with psycopg.connect(messages_db, autocommit=True) as pg:
+            # jsonb 的 || 是浅合并，合并 firstFrame 会把 review 整个替换掉：按键写入。
+            pg.execute(
+                "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set(stage_detail, "
+                "'{firstFrame,reviewReason}', to_jsonb(%s::text)) WHERE id = 'rplc-choice'",
+                ("UNCERTAIN_TIMEOUT",),
+            )
+        assert client.get("/api/studio/messages").json()["items"] == []
+        with psycopg.connect(messages_db, autocommit=True) as pg:
+            pg.execute(
+                "UPDATE replica_pipeline_tasks SET stage_detail = "
+                "stage_detail #- '{firstFrame,reviewReason}' WHERE id = 'rplc-choice'"
+            )
+        assert (
+            _by_id(client.get("/api/studio/messages").json()["items"])[
+                "replica:rplc-choice:first_frame_choice"
+            ]["title"]
+            == "一键复刻等待你选择首帧"
+        )
+
+        # 机器自己在跑（还没轮到客户）的复刻不产生待办。
+        assert _client("u2").get("/api/studio/messages").json()["items"] == []
+
+        story = _client("u3").get("/api/studio/messages").json()["items"][0]
+        assert story["id"] == "replica:rplc-story:storyboard_review"
+        assert story["title"] == "一键复刻等待你确认分镜"
+        assert story["action"]["task_kind"] == "replica_pipeline"
+
+        quote = _client("u4").get("/api/studio/messages").json()["items"][0]
+        assert quote["id"] == "replica:rplc-quote:confirm_quote"
+        assert quote["title"] == "一键复刻等待你确认费用"
+        assert quote["action"]["task_id"] == "rplc-quote"
+    finally:
+        from app.main import app
+
+        app.dependency_overrides.clear()
+
+
+def _as_utc(value: str) -> datetime:
+    return datetime.fromisoformat(value).astimezone(UTC)

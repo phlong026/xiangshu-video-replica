@@ -334,6 +334,9 @@ class FirstFrameGenerationWork:
     effective_prompt: str
     aspect_ratio: str | None = None
     replace_scene: bool = False
+    # 本次出图附带的质检修正要求：只影响发给生成服务的提示词与请求哈希，
+    # 不进候选池绑定（见 generation_prompt）。
+    retry_guidance: str | None = None
 
 
 @dataclass(frozen=True)
@@ -353,6 +356,7 @@ class FirstFrameGenerationPlan:
     effective_prompt: str
     aspect_ratio: str | None = None
     replace_scene: bool = False
+    retry_guidance: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1834,6 +1838,7 @@ def quality_retry_prompt(base_prompt: str, issue_codes: list[str], attempt: int)
     guidance = {
         "PERSON_COUNT_INVALID": "保持源画面的人数，不得新增、复制或删除人物。",
         "IDENTITY_MISMATCH": "人物身份必须严格遵循角色参考图，修正脸型、五官和发型漂移。",
+        "IDENTITY_REVIEW": "人物身份特征需更贴近角色参考图：修正脸型、五官和发型的差异。",
         "FULL_PERSON_RECONSTRUCTION_INCOMPLETE": (
             "只重构目标人物的全部可见区域，确保头、颈、身体、服装、手脚属于同一人物。"
         ),
@@ -1853,6 +1858,9 @@ def quality_retry_prompt(base_prompt: str, issue_codes: list[str], attempt: int)
     }
     unique_codes = list(dict.fromkeys(issue_codes))
     corrections = "\n".join(f"- {guidance[code]}" for code in unique_codes if code in guidance)
+    if not corrections:
+        # 没有任何可执行的修正要求就原样返回，不给模型留一条空白的「必须修正以下问题」。
+        return base_prompt
     return f"{base_prompt}\n\n自动质检未通过，第 {attempt} 次生成必须修正以下问题：\n{corrections}"
 
 
@@ -1936,6 +1944,7 @@ def prepare_first_frame_generation(
     aspect_ratio: str | None = None,
     replace_scene: bool = False,
     shot_card_version_id: str | None = None,
+    retry_guidance: str | None = None,
 ) -> FirstFrameGenerationPlan:
     require_not_auditor(
         conn,
@@ -2038,6 +2047,7 @@ def prepare_first_frame_generation(
         effective_prompt=effective_prompt,
         aspect_ratio=aspect_ratio,
         replace_scene=replace_scene,
+        retry_guidance=retry_guidance or None,
     )
 
 
@@ -2069,7 +2079,21 @@ def load_first_frame_generation_work(
         effective_prompt=effective_prompt,
         aspect_ratio=plan.aspect_ratio,
         replace_scene=plan.replace_scene,
+        retry_guidance=plan.retry_guidance,
     )
+
+
+def generation_prompt(work: FirstFrameGenerationWork) -> str:
+    """实际发给生成服务的提示词：稳定的用户级提示词 + 本次出图的质检修正要求。
+
+    修正要求不能并进 ``effective_prompt``：候选池按它判定「同一组输入」才结转
+    上一批候选（``_first_frame_pool_binding``），并进去之后带上修正的第二张会与
+    第一张断开结转，转人工时客户只能在最新一张里选，先付过费的那张反而选不到
+    （2026-12-30 评审 F03）。它进请求哈希，所以同一条要求的重试仍能命中失败
+    前驱留下的可恢复候选检查点。
+    """
+    guidance = work.retry_guidance
+    return f"{work.effective_prompt}\n\n{guidance}" if guidance else work.effective_prompt
 
 
 def perform_first_frame_generation(
@@ -2170,7 +2194,7 @@ def perform_first_frame_generation(
             if isinstance(provider, ApilioImageProvider):
                 generated = provider.edit(
                     model=work.model,
-                    prompt=work.effective_prompt,
+                    prompt=generation_prompt(work),
                     source_image=work.source_image,
                     character_reference_images=work.reference_images,
                     output_count=work.quantity,
@@ -2180,7 +2204,7 @@ def perform_first_frame_generation(
             else:
                 generated = provider.edit(
                     model=work.model,
-                    prompt=work.effective_prompt,
+                    prompt=generation_prompt(work),
                     source_image=work.source_image,
                     character_reference_images=work.reference_images,
                     output_count=work.quantity,
@@ -2432,6 +2456,8 @@ def complete_first_frame_generation(
             "aspect_ratio": work.aspect_ratio,
             "replace_scene": work.replace_scene,
             "prompt": work.effective_prompt,
+            # 本次出图附带的质检修正要求只留档，不参与候选池绑定。
+            "retry_guidance": work.retry_guidance,
             "review_mode": "HUMAN_CONFIRMATION",
             "reconstruction_mode": FIRST_FRAME_RECONSTRUCTION_MODE,
             "character_contract": {
@@ -3251,7 +3277,7 @@ def generate_scene_async(
         before_paid_call()
         task_id = provider.submit_edit(
             model=work.model,
-            prompt=work.effective_prompt,
+            prompt=generation_prompt(work),
             source_image=work.source_image,
             character_reference_images=work.reference_images,
             output_count=work.quantity,

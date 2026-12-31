@@ -208,6 +208,45 @@ it("点击消息写单条已读回执，并按任务身份跳转详情", async (
   });
 });
 
+it("一键复刻待办按流水线编号跳转任务详情，不归到视频批次", async () => {
+  const replicaItem: StudioMessage = {
+    id: "replica:rplc-1:first_frame_choice",
+    category: "task",
+    kind: "replica_first_frame_choice",
+    title: "一键复刻等待你选择首帧",
+    summary: "已生成 2 张候选首帧 · 在任务卡片里选定一张后自动继续",
+    tone: "warning",
+    status_label: "待处理",
+    occurred_at: new Date().toISOString(),
+    unread: true,
+    amount_credits: null,
+    detail: null,
+    action: {
+      kind: "task",
+      label: "去处理",
+      task_kind: "replica_pipeline",
+      task_id: "rplc-1",
+    },
+  };
+  mocks.getStudioMessages.mockResolvedValue(page([replicaItem]));
+  render(<MessageCenter />);
+  fireEvent.click(screen.getByRole("button", { name: "打开消息中心" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: /一键复刻等待你选择首帧/ }),
+  );
+  await waitFor(() =>
+    expect(mocks.markStudioMessagesRead).toHaveBeenCalledWith({
+      keys: ["replica:rplc-1:first_frame_choice"],
+    }),
+  );
+  expect(studio.navigate).toHaveBeenCalledWith("task-detail", {
+    selectedTaskId: "rplc-1",
+    selectedTaskKind: "replica_pipeline",
+    selectedTaskBackendId: "rplc-1",
+    returnTo: "tasks",
+  });
+});
+
 it("全部已读按当前分类下发，公告点击后在原位展开全文", async () => {
   mocks.getStudioMessages.mockResolvedValue(page([announcementItem]));
   render(<MessageCenter />);

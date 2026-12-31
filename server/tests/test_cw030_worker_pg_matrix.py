@@ -2670,6 +2670,7 @@ def _single_shot_work(fingerprint: str, *, main_character_version_id: str = "cha
         aspect_ratio="9:16",
         replace_scene=False,
         quantity=1,
+        retry_guidance=None,
     )
 
 
@@ -2741,6 +2742,47 @@ def test_first_frame_single_shot_regen_accumulates_into_latest_candidates(pg_sta
     complete("ff-b1", override_work=stale_binding_work)
     payload = _latest_first_frame_payload(pg_state)
     assert [c["asset_id"] for c in payload["candidates"]] == ["ff-b1"]
+
+
+def test_first_frame_correction_keeps_earlier_candidates_selectable(pg_state, monkeypatch):
+    """带质检修正要求的重生成仍属于同一组输入：不带要求的上一张必须随新版本结转，
+    否则确认与 H3 围栏只认最新候选版本，先付费的那张在转人工选图时反而选不到
+    （2026-12-30 评审 F03）。"""
+    from types import SimpleNamespace
+
+    from app import first_frames as ff
+    from app.first_frames import StoredFirstFrameCandidates, complete_first_frame_generation
+
+    _seed_base(pg_state)
+    _seed_source_frame_asset(pg_state)
+    work = _single_shot_work(_SHA_A)
+    corrected = SimpleNamespace(
+        **{**vars(work), "retry_guidance": "自动质检未通过，第 2 次生成必须修正"}
+    )
+    provider = SimpleNamespace(provider_name="apilio")
+    monkeypatch.setattr(ff, "require_current_first_frame_inputs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        ff, "resolve_project_appearance_spec", lambda *args, **kwargs: work.project_appearance
+    )
+    monkeypatch.setattr(
+        ff, "apply_selected_scene_look", lambda *args, **kwargs: work.project_appearance
+    )
+
+    for current, asset_id in ((work, "ff-a1"), (corrected, "ff-a2")):
+        with pg_transaction() as raw:
+            complete_first_frame_generation(
+                BusinessConnection.postgres(raw),
+                work=current,
+                provider=provider,
+                stored=StoredFirstFrameCandidates(
+                    candidates=[_candidate(asset_id)], created_assets=[]
+                ),
+            )
+    payload = _latest_first_frame_payload(pg_state)
+    assert [c["asset_id"] for c in payload["candidates"]] == ["ff-a1", "ff-a2"]
+    # 修正要求只留档；并进 prompt 会让它参与候选池绑定。
+    assert payload["prompt"] == "template"
+    assert payload["retry_guidance"] == "自动质检未通过，第 2 次生成必须修正"
 
 
 def test_first_frame_candidate_pool_is_capped_to_newest_six(pg_state, monkeypatch):
@@ -3402,6 +3444,222 @@ def test_first_frame_replacement_contract_change_does_not_reuse_old_checkpoint(
     assert new_task["id"] != old_task["id"]
     assert new_task["request_hash"] != old_task["request_hash"]
     assert new_task["result_json"] is None
+
+
+def test_first_frame_correction_changes_the_request_hash_only_when_present(pg_state, monkeypatch):
+    """质检修正要求进请求哈希：换一条要求就是另一次请求（不会复用别的候选留下的
+    检查点），同一条要求的重试哈希不变（能命中失败前驱留下的可恢复检查点）；
+    不带要求的请求哈希与升级前完全一致——存量任务的续跑与失败前驱查找都靠它
+    （评审 F04）。"""
+    from types import SimpleNamespace
+
+    from app.image_tasks import enqueue_first_frame_task, load_image_task_actor
+
+    _seed_base(pg_state)
+    prepared: list[str | None] = []
+
+    def plan(*args, **kwargs):
+        prepared.append(kwargs.get("retry_guidance"))
+        return SimpleNamespace(
+            source_frame_selection_version_id="source-selection",
+            source_frame_asset_id="source-asset",
+            character_inputs=SimpleNamespace(reference_asset_ids=["scene"]),
+            project_appearance=SimpleNamespace(
+                fingerprint="contract-fingerprint", source_analysis_version_id="analysis"
+            ),
+        )
+
+    monkeypatch.setattr("app.image_tasks.prepare_first_frame_generation", plan)
+    common = dict(
+        project_id="proj-1",
+        model="gpt-image-2",
+        prompt=None,
+        quantity=1,
+        character_version_id=None,
+        character_reference_selection_id=None,
+    )
+    hashes: dict[str, str] = {}
+    for key, guidance in (
+        ("plain", None),
+        ("plain-again", None),
+        # 空白修正要求 = 没有要求：否则同一份提示词会算出另一个请求哈希（评审 R3-05）。
+        ("blank", ""),
+        ("spaces", "   "),
+        ("fix", "修正要求"),
+        ("fix-again", "修正要求"),
+        ("other-fix", "另一条修正要求"),
+    ):
+        with pg_transaction() as raw:
+            conn = BusinessConnection.postgres(raw)
+            actor = load_image_task_actor(conn, "u1")
+            task = enqueue_first_frame_task(
+                conn, actor=actor, idempotency_key=key, retry_guidance=guidance, **common
+            )
+        hashes[key] = str(task["request_hash"])
+        stored = json.loads(str(task["request_json"]))
+        # 不带要求的任务不写这个键：存量任务重放时按键逐个比对。
+        assert (
+            ("retry_guidance" not in stored)
+            if not (guidance or "").strip()
+            else stored["retry_guidance"] == guidance
+        )
+
+    assert prepared == [
+        None,
+        None,
+        None,
+        None,
+        "修正要求",
+        "修正要求",
+        "另一条修正要求",
+    ]
+    assert hashes["plain"] == hashes["plain-again"]
+    assert hashes["blank"] == hashes["plain"]
+    assert hashes["spaces"] == hashes["plain"]
+    assert hashes["fix"] == hashes["fix-again"]
+    assert len({hashes["plain"], hashes["fix"], hashes["other-fix"]}) == 3
+    # 升级前的请求结构（没有 retry_guidance 这个键）算出来的哈希就是现在不带要求
+    # 的哈希：存量任务续跑、失败前驱查找都靠这一点（评审 R2-08）。
+    from app.image_tasks import canonical_request_hash
+
+    pre_upgrade_request = {
+        "model": "gpt-image-2",
+        "prompt": None,
+        "quantity": 1,
+        "character_version_id": None,
+        "character_reference_selection_id": None,
+        "source_frame_selection_version_id": "source-selection",
+        "source_frame_asset_id": "source-asset",
+        "reference_asset_ids": ["scene"],
+        "project_appearance_fingerprint": "contract-fingerprint",
+        "source_analysis_version_id": "analysis",
+    }
+    assert hashes["plain"] == canonical_request_hash(pre_upgrade_request)
+
+
+def test_first_frame_replay_compares_the_correction_in_both_directions(pg_state, monkeypatch):
+    """同一个幂等键重放时，修正要求的有无与内容都算参数变化。「原先没有、这次有」本来
+    就查得出；「原先有、这次取消」此前漏掉——没有要求的请求不写这个键，按本次请求的
+    键逐个比对时根本没比到它，会把带要求的旧任务当成重放返回（评审 R4-06）。空白与
+    没有要求等价。"""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.image_tasks import enqueue_first_frame_task, load_image_task_actor
+
+    _seed_base(pg_state)
+
+    def plan(*args, **kwargs):
+        return SimpleNamespace(
+            source_frame_selection_version_id="source-selection",
+            source_frame_asset_id="source-asset",
+            character_inputs=SimpleNamespace(reference_asset_ids=["scene"]),
+            project_appearance=SimpleNamespace(
+                fingerprint="contract-fingerprint", source_analysis_version_id="analysis"
+            ),
+        )
+
+    monkeypatch.setattr("app.image_tasks.prepare_first_frame_generation", plan)
+    common = dict(
+        project_id="proj-1",
+        model="gpt-image-2",
+        prompt=None,
+        quantity=1,
+        character_version_id=None,
+        character_reference_selection_id=None,
+    )
+
+    def submit(key: str, guidance: str | None):
+        with pg_transaction() as raw:
+            conn = BusinessConnection.postgres(raw)
+            actor = load_image_task_actor(conn, "u1")
+            return enqueue_first_frame_task(
+                conn, actor=actor, idempotency_key=key, retry_guidance=guidance, **common
+            )
+
+    def assert_conflict(key: str, guidance: str | None) -> None:
+        with pytest.raises(HTTPException) as conflict:
+            submit(key, guidance)
+        assert conflict.value.status_code == 409
+        assert conflict.value.detail["code"] == "FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT"
+
+    with_guidance = submit("replay-with-guidance", "修正要求")
+    # 同一条要求（首尾空白不算差别）：幂等重放，返回原任务。
+    assert submit("replay-with-guidance", " 修正要求 ")["id"] == with_guidance["id"]
+    # 取消要求：参数变了，不能当成重放。
+    for guidance in (None, "", "   "):
+        assert_conflict("replay-with-guidance", guidance)
+    # 换一条要求：同样拦下。
+    assert_conflict("replay-with-guidance", "另一条修正要求")
+
+    # 反方向：原先没有要求，这次加上。
+    plain = submit("replay-plain", None)
+    assert_conflict("replay-plain", "修正要求")
+    # 升级前落库的空串（当时没有归一）：重放时视同没有要求。
+    with pg_transaction() as raw:
+        raw.execute(
+            "UPDATE first_frame_tasks SET request_json = "
+            '(request_json::jsonb || \'{"retry_guidance": ""}\'::jsonb)::text WHERE id = %s',
+            (plain["id"],),
+        )
+    assert submit("replay-plain", None)["id"] == plain["id"]
+    assert submit("replay-plain", "   ")["id"] == plain["id"]
+
+
+def test_first_frame_retry_without_correction_reuses_failed_predecessor_checkpoint(
+    pg_state, monkeypatch
+):
+    """升级前入队、不带修正要求的首帧任务失败后留下可恢复的候选检查点：按同样参数
+    再入队（仍然不带要求）要命中这条失败前驱、把检查点带过来，而不是从头再付一次
+    费（评审 R2-08：请求哈希不变的实际意义）。"""
+    from types import SimpleNamespace
+
+    from app.image_tasks import enqueue_first_frame_task, load_image_task_actor
+
+    _seed_base(pg_state)
+
+    def plan(*args, **kwargs):
+        return SimpleNamespace(
+            source_frame_selection_version_id="source-selection",
+            source_frame_asset_id="source-asset",
+            character_inputs=SimpleNamespace(reference_asset_ids=["scene"]),
+            project_appearance=SimpleNamespace(
+                fingerprint="contract-fingerprint", source_analysis_version_id="analysis"
+            ),
+        )
+
+    monkeypatch.setattr("app.image_tasks.prepare_first_frame_generation", plan)
+    common = dict(
+        project_id="proj-1",
+        model="gpt-image-2",
+        prompt=None,
+        quantity=1,
+        character_version_id=None,
+        character_reference_selection_id=None,
+    )
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        actor = load_image_task_actor(conn, "u1")
+        old_task = enqueue_first_frame_task(
+            conn, actor=actor, idempotency_key="legacy-plain", **common
+        )
+    _exec(
+        pg_state,
+        "UPDATE first_frame_tasks SET status='FAILED',result_json=%s WHERE id=%s",
+        (_FIRST_FRAME_CHECKPOINT_JSON, str(old_task["id"])),
+    )
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        actor = load_image_task_actor(conn, "u1")
+        retry = enqueue_first_frame_task(
+            conn, actor=actor, idempotency_key="legacy-plain-retry", **common
+        )
+
+    assert retry["id"] != old_task["id"]
+    assert retry["request_hash"] == old_task["request_hash"]
+    assert retry["result_json"] is not None
+    assert retry["status"] == "PENDING"
 
 
 def test_rewrite_instructions_and_extended_profile_contract():

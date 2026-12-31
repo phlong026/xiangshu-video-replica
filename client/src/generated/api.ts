@@ -13585,7 +13585,9 @@ export interface components {
         | "sensitive_events"
         | "collection_budget"
         | "provider_balance_error"
-        | "uncertain_generation_review";
+        | "uncertain_generation_review"
+        | "first_frame_quality_rejection"
+        | "first_frame_choice_pending";
       /**
        * Enabled
        * @default true
@@ -15025,6 +15027,14 @@ export interface components {
       sourceFrameAssetId?: string;
       failure?: components["schemas"]["ReplicaFailure"];
       firstFrame?: components["schemas"]["ReplicaFirstFrame"];
+      /**
+       * Needsaction
+       * @enum {string}
+       */
+      needsAction?:
+        | "first_frame_choice"
+        | "storyboard_review"
+        | "confirm_quote";
       delivery?: components["schemas"]["BatchDelivery"];
       /** Awaitingsince */
       awaitingSince: string | null;
@@ -15097,6 +15107,8 @@ export interface components {
       candidates: components["schemas"]["ReplicaCandidate"][];
       /** Reviewstate */
       reviewState?: string;
+      /** Autoretrystopped */
+      autoRetryStopped?: string;
     };
     /** ReplicaGuideSeenRequest */
     ReplicaGuideSeenRequest: {
@@ -15278,6 +15290,14 @@ export interface components {
       sourceFrameAssetId?: string;
       failure?: components["schemas"]["ReplicaFailure"];
       firstFrame?: components["schemas"]["ReplicaFirstFrame"];
+      /**
+       * Needsaction
+       * @enum {string}
+       */
+      needsAction?:
+        | "first_frame_choice"
+        | "storyboard_review"
+        | "confirm_quote";
     };
     /** ReplicaTotalQuoteRequest */
     ReplicaTotalQuoteRequest: {

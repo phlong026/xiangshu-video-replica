@@ -353,6 +353,13 @@ def _load_first_frame_checkpoint_candidates(
     return loaded
 
 
+def _normalize_retry_guidance(value: object) -> str | None:
+    """质检修正要求只认非空白：空串、纯空白与缺省都是「没有要求」。"""
+    if isinstance(value, str):
+        return value.strip() or None
+    return None
+
+
 def _frame_parameters(payload: dict[str, Any]) -> dict[str, Any]:
     # 升级前未启用的参数没有入指纹。受理、续跑与重试均按原规则重建。
     params = {
@@ -365,7 +372,7 @@ def _frame_parameters(payload: dict[str, Any]) -> dict[str, Any]:
     for key in ("replace_scene", "compensated"):
         if payload.get(key) is True:
             params[key] = True
-    for key in ("aspect_ratio", "shot_card_version_id", "pipeline_id"):
+    for key in ("aspect_ratio", "shot_card_version_id", "pipeline_id", "retry_guidance"):
         if payload.get(key) is not None:
             params[key] = payload[key]
     return params
@@ -415,7 +422,12 @@ def enqueue_first_frame_task(
     pricing_snapshot: dict[str, Any] | None = None,
     pipeline_id: str | None = None,
     compensated: bool = False,
+    retry_guidance: str | None = None,
 ) -> BusinessRow:
+    # 质检修正要求只认非空白：生成计划把空串归一成「没有要求」，请求参数若原样带上
+    # 空串，同一份提示词会算出两个请求哈希，失败前驱与幂等重放都对不上（评审 R3-05）。
+    # 在入口归一，请求参数、生成计划与落库的 request_json 拿到的都是同一个值。
+    retry_guidance = _normalize_retry_guidance(retry_guidance)
     # Authorization must precede the idempotent replay lookup. Otherwise an
     # unrelated user who guesses a project/key pair can observe another
     # account's durable task without entering the normal preparation path.
@@ -449,6 +461,7 @@ def enqueue_first_frame_task(
             "shot_card_version_id": shot_card_version_id,
             "pipeline_id": pipeline_id,
             "compensated": compensated,
+            "retry_guidance": retry_guidance,
         }
     )
     replay = conn.execute(
@@ -469,6 +482,14 @@ def enqueue_first_frame_task(
         if stored_payload.get("shot_card_version_id") != shot_card_version_id:
             raise _task_error(
                 409, "FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT", "分镜版本已变化，请重新提交。"
+            )
+        # 修正要求单独比：没有要求的请求不写这个键，下面按「本次请求的键」逐个比对会
+        # 漏掉「原先有要求、这次取消」的方向（评审 R4-06）。空白视同没有要求。
+        if _normalize_retry_guidance(stored_payload.get("retry_guidance")) != retry_guidance:
+            raise _task_error(
+                409,
+                "FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT",
+                "生成参数已经变化，请重新提交。",
             )
         if canonical_request_hash(stored_parameters) != canonical_request_hash(request_parameters):
             raise _task_error(
@@ -493,6 +514,7 @@ def enqueue_first_frame_task(
         aspect_ratio=aspect_ratio,
         replace_scene=replace_scene,
         shot_card_version_id=shot_card_version_id,
+        retry_guidance=retry_guidance,
     )
     request_payload = _frame_request(request_parameters, plan)
     request_hash = canonical_request_hash(request_payload)
@@ -1088,6 +1110,7 @@ def prepare_first_frame_task(
                 str | None, payload.get("character_reference_selection_id")
             ),
             shot_card_version_id=cast(str | None, payload.get("shot_card_version_id")),
+            retry_guidance=cast(str | None, payload.get("retry_guidance")),
         )
     except HTTPException as exc:
         if exc.status_code == 409:
@@ -2157,6 +2180,60 @@ def first_frame_reconcile_decision(
     return "RETRY", "IMAGE_TASK_RECONCILE_PROVIDER_INCONCLUSIVE"
 
 
+def _pipeline_uncertain_start(value: object) -> str:
+    """进入待核对的那一刻 → 流水线登记待核对起点用的同一种文本（带时区的 ISO）。
+
+    ``first_frame_tasks.completed_at`` 是文本列，两处写入待核对状态的地方都会给它
+    写上当时的时间；读不出来时退到核对那一刻。
+    """
+    parsed: datetime | None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            parsed = None
+    else:
+        parsed = None
+    if parsed is None:
+        return datetime.now(UTC).isoformat()
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat()
+
+
+def _record_pipeline_uncertain_start(
+    conn: BusinessConnection, *, task_id: str, parked_at: object
+) -> None:
+    """替一键复刻流水线登记「这张首帧任务曾经待核对」的起点与任务号。
+
+    流水线是在轮询时才看到任务待核对并记下起点的；任务真正进入待核对与流水线
+    第一次看到之间有空档，管理员在这个空档里就核对完的话，流水线根本不知道
+    这张任务待核对过——恢复出来的终态被当成普通失败：付费额度已用满时直接判
+    整条复刻失败，客户在任务进入待核对之后做的确认也被当成旧确认（评审 R6-01）。
+    这里在核对收口的同一事务里把起点（任务进入待核对的时刻）与任务号写进流水线
+    的 stage_detail，流水线下一轮按「接在待核对之后」裁决。只替还没登记过这张
+    任务的流水线写：流水线自己记的起点更准，不覆盖。不改 updated_at：这是替流水线
+    记的内部标记，不是流水线自己走了一步（流水线消费标记时自会刷新它）。
+    """
+    conn.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set("
+        "COALESCE(stage_detail, '{}'::jsonb), '{firstFrame}', "
+        "COALESCE(stage_detail -> 'firstFrame', '{}'::jsonb) || "
+        "jsonb_build_object('uncertainSince', %s::text, 'uncertainTaskId', %s::text), "
+        "true) "
+        "WHERE first_frame_task_id = %s AND stage_detail ? 'totalAuthorization' "
+        "AND COALESCE(stage_detail #>> '{firstFrame,uncertainTaskId}', '') <> %s",
+        (
+            _pipeline_uncertain_start(parked_at),
+            task_id,
+            task_id,
+            task_id,
+        ),
+    )
+
+
 def apply_first_frame_reconcile(
     conn: BusinessConnection,
     *,
@@ -2168,6 +2245,12 @@ def apply_first_frame_reconcile(
     """Admin reconcile phase 2: fenced state transition plus audit trail."""
 
     now = _now_text()
+    # 下面的 UPDATE 会改写 completed_at：先读出任务进入待核对的时刻，替流水线记起点用。
+    parked = conn.execute(
+        "SELECT completed_at FROM first_frame_tasks "
+        "WHERE id = %s AND status = 'SUBMISSION_UNCERTAIN'",
+        (task_id,),
+    ).fetchone()
     if decision == "RESUME":
         updated = conn.execute(
             """
@@ -2206,6 +2289,10 @@ def apply_first_frame_reconcile(
     if updated.rowcount != 1:
         conn.rollback()
         raise _task_error(409, "IMAGE_TASK_STATE_CHANGED", "任务状态已变化，请刷新后重试。")
+    # 流水线可能还没轮询到这张任务：替它记下待核对的起点（评审 R6-01）。
+    _record_pipeline_uncertain_start(
+        conn, task_id=task_id, parked_at=parked["completed_at"] if parked is not None else None
+    )
     billing_closed = _first_frame_billing_closed(conn, task_id, lock=True)
     if decision == "RESUME" and billing_closed:
         # 核对远端回执期间原账单已关闭；回滚并重新读取，不打开新的预占。

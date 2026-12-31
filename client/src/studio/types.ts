@@ -230,6 +230,8 @@ export type StudioTask = {
   /** 后台复刻主任务的真实阶段，不用虚构百分比。 */
   progressLabel?: string;
   submissionUncertain?: boolean;
+  /** 一键复刻轮到客户操作（选首帧 / 确认分镜 / 确认费用）：机器已停，客户不动就一直等。 */
+  pendingAction?: "first_frame_choice" | "storyboard_review" | "confirm_quote";
   progressStep?: number;
   progressTotal?: number;
   updatedAt?: string;

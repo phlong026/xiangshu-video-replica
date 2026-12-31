@@ -512,11 +512,19 @@ def test_pipeline_waiting_for_first_frame_choice_tells_customer_to_pick(
         suffix="pick",
         review={"candidatesVersionId": "cands-1", "assetIds": ["a-1", "a-2"]},
     )
+    # 自动重试叫停过：候选卡片要说明为什么不再自动生成，否则客户以为流水线卡住。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set(stage_detail, "
+        "'{firstFrame,autoRetryStopped}', %s::jsonb) WHERE id = %s",
+        ('"STRUCTURAL_QUALITY_FAILURE"', pipeline_id),
+    )
     payload = read_replica_pipeline(
         pipeline_id, biz, CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
     )
     assert payload["progress"] == {"step": 3, "total": 5, "label": "请选择首帧"}
     assert payload["stageDetail"]["firstFrame"]["review"]["assetIds"] == ["a-1", "a-2"]
+    assert payload["needsAction"] == "first_frame_choice"
+    assert payload["firstFrame"]["autoRetryStopped"] == "STRUCTURAL_QUALITY_FAILURE"
 
     stale_id, stale_owner = _seed_pipeline_waiting_for_first_frame_choice(
         biz,
@@ -532,10 +540,283 @@ def test_pipeline_waiting_for_first_frame_choice_tells_customer_to_pick(
     )
     assert payload["progress"] == {"step": 3, "total": 5, "label": "等待重新选定首帧"}
     assert payload["stageDetail"]["firstFrame"]["review"]["inputsChanged"] is True
+    assert payload["needsAction"] == "first_frame_choice"
+    assert "autoRetryStopped" not in payload["firstFrame"]
     biz.execute(
         "DELETE FROM replica_pipeline_tasks WHERE owner_user_id = ANY(%s)",
         ([owner, stale_owner],),
     )
+
+
+def test_pipeline_first_frame_pending_reconcile_is_not_a_customer_todo(
+    biz: BusinessConnection,
+) -> None:
+    """首帧任务结果待核对期间不带选图待办：等待标记是观察期满时写下的，卡片此时
+    显示的是待核对状态、没有选图入口，客户收到提醒也做不了（评审 F08）。"""
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    owner = "pipeline-choice-owner-reconcile"
+    pipeline_id, _ = _seed_pipeline_waiting_for_first_frame_choice(
+        biz,
+        suffix="reconcile",
+        review={"candidatesVersionId": "cands-1", "assetIds": ["a-1"]},
+    )
+
+    def payload() -> dict[str, object]:
+        return read_replica_pipeline(
+            pipeline_id,
+            biz,
+            CurrentUser(id=owner, username=owner, display_name=owner, role="customer"),
+        )
+
+    assert payload()["needsAction"] == "first_frame_choice"
+    biz.execute(
+        "UPDATE first_frame_tasks SET status = 'SUBMISSION_UNCERTAIN' WHERE id = %s",
+        ("choice-first-frame-task-reconcile",),
+    )
+    uncertain = payload()
+    assert "needsAction" not in uncertain
+    assert uncertain["firstFrame"]["reviewState"] == "submission_uncertain"
+    assert uncertain["progress"]["label"] == "首帧结果待核对"
+
+    biz.execute(
+        "UPDATE first_frame_tasks SET status = 'SUCCEEDED' WHERE id = %s",
+        ("choice-first-frame-task-reconcile",),
+    )
+    assert payload()["needsAction"] == "first_frame_choice"
+    biz.execute("DELETE FROM replica_pipeline_tasks WHERE owner_user_id = %s", (owner,))
+
+
+def test_pipeline_temporary_wait_after_watch_timeout_is_never_a_customer_todo(
+    biz: BusinessConnection,
+) -> None:
+    """观察超时留下的等待是临时的：首帧任务还在待核对时不算待办；管理员恢复核对后、
+    流水线重新裁决之前（子任务已经有了新状态、review 还在）也不能变成待办——否则
+    客户刚按提醒选了图，随后的自动裁决会把它盖掉。详情里同样不暴露 review，卡片
+    就不会摆出候选；真正的裁决转人工（不带来源）后才开放（评审 R3-02）。"""
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import (
+        _FIRST_FRAME_PUBLIC_KEYS,
+        _pipeline_summary_select,
+        read_replica_pipeline,
+    )
+
+    pipeline_id, owner = _seed_pipeline_waiting_for_first_frame_choice(
+        biz,
+        suffix="tempwait",
+        # 候选版本号必须是真实存在的版本：摘要 SQL 直接按库里的 review.candidatesVersionId
+        # 关联版本载荷，只摘掉投影里的 review 挡不住它把旧候选摆出来（评审 R5-05）。版本里
+        # 也得真有候选——空载荷的版本会让「摘要不摆候选」的断言形同虚设（评审 R6-04）。
+        review={"candidatesVersionId": "cands-tempwait", "assetIds": ["a-1"]},
+    )
+    task_id = "choice-first-frame-task-tempwait"
+    biz.execute(
+        "INSERT INTO versions (id, project_id, kind, version_number, payload_json, "
+        "created_by_user_id) VALUES ('cands-tempwait', %s, 'first_frame_candidates', 1, %s, %s)",
+        (
+            "list-project-tempwait",
+            json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "asset_id": "a-1",
+                            "quality": {"passed": False, "issue_codes": ["OUTFIT_MISMATCH"]},
+                        }
+                    ]
+                }
+            ),
+            owner,
+        ),
+    )
+    # jsonb 的 || 是浅合并，合并 firstFrame 会把 review 整个替换掉：按键写入。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set(jsonb_set(stage_detail, "
+        "'{firstFrame,reviewReason}', to_jsonb(%s::text)), '{firstFrame,reviewSince}', "
+        "to_jsonb(%s::text)) WHERE id = %s",
+        (rp.FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT, "2026-12-01T00:00:00+00:00", pipeline_id),
+    )
+
+    def payload() -> dict[str, object]:
+        return read_replica_pipeline(
+            pipeline_id,
+            biz,
+            CurrentUser(id=owner, username=owner, display_name=owner, role="customer"),
+        )
+
+    def set_task_status(status: str) -> None:
+        biz.execute("UPDATE first_frame_tasks SET status = %s WHERE id = %s", (status, task_id))
+
+    def joined_version() -> object:
+        """摘要 SQL 实际关联到的候选版本：临时等待时应在 SQL 层就不关联（评审 R6-03）。"""
+        row = biz.execute(_pipeline_summary_select("p.id = %s"), (pipeline_id,)).fetchone()
+        return row["first_frame_result_version_id"]
+
+    def set_review(review: dict[str, object]) -> None:
+        biz.execute(
+            "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set(stage_detail, "
+            "'{firstFrame,review}', %s::jsonb) WHERE id = %s",
+            (json.dumps(review), pipeline_id),
+        )
+
+    set_task_status("SUBMISSION_UNCERTAIN")
+    during_watch = payload()
+    assert "needsAction" not in during_watch
+    assert during_watch["progress"]["label"] == "首帧结果待核对"
+    assert "review" not in during_watch["stageDetail"]["firstFrame"]
+    assert not during_watch["firstFrame"]["candidates"]
+    assert during_watch["firstFrame"]["candidatesVersionId"] is None
+    assert joined_version() is None
+
+    # 管理员核对结束、流水线还没跑到下一轮：子任务已经不是待核对，旧的等待标记还在。
+    for status in ("FAILED", "SUCCEEDED", "PENDING", "RUNNING"):
+        set_task_status(status)
+        gap = payload()
+        assert "needsAction" not in gap, status
+        assert gap["progress"]["label"] not in ("请选择首帧", "等待重新选定首帧"), status
+        exposed = gap["stageDetail"]["firstFrame"]
+        assert "review" not in exposed, status
+        assert "reviewSince" not in exposed, status
+        # 摘要也不按临时等待摆候选：核对出了新结果（子任务 SUCCEEDED）的那一瞬间也一样。
+        assert not gap["firstFrame"]["candidates"], status
+        assert gap["firstFrame"]["candidatesVersionId"] is None, status
+        assert joined_version() is None, status
+
+    # 只经子任务自己的 result_version_id 命中候选版本（review 里没有版本号）：临时等待
+    # 同样不读。
+    biz.execute(
+        "UPDATE first_frame_tasks SET status = 'SUCCEEDED', result_version_id = 'cands-tempwait' "
+        "WHERE id = %s",
+        (task_id,),
+    )
+    set_review({"assetIds": ["a-1"]})
+    via_result = payload()
+    assert not via_result["firstFrame"]["candidates"]
+    assert via_result["firstFrame"]["candidatesVersionId"] is None
+    assert joined_version() is None
+
+    # 流水线跑过恢复那一轮、任务重新在途：临时等待已清，裁决标记只留在库里，详情对外
+    # 一概不给（评审 R4-03）；首帧编排状态（预算计数、叫停补发标记、问题码、任务号、
+    # 转人工的确认起点……）同样只留在库里——对外按白名单给字段（评审 R5-04）。源画面的
+    # 展示信息（开场镜头说明、时间点、是否沿用原开场）是卡片实际读取的，必须还在
+    # （评审 R6-02：白名单漏一个就是展示回归）。
+    row = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    resumed = row["stage_detail"]["firstFrame"]
+    resumed["uncertainWaitResolvedSince"] = resumed.pop("reviewSince")
+    resumed.pop("review", None)
+    resumed.pop("reviewReason", None)
+    resumed.update(
+        {
+            "substage": "candidates",
+            "sourceFrameAssetId": "source-frame-asset",
+            "sourceFrameTimeSeconds": 1.5,
+            "openingShot": {"scene": "乡墅前庭", "subject": "讲解者", "action": "走向镜头"},
+            "preservedOpening": False,
+            "candidateGuidance": "修正要求原文",
+            "selectionNotBefore": "2026-12-01T00:00:00+00:00",
+            "compensatedRetried": True,
+            "candidateTaskCompensated": True,
+            "lastIssueCodes": ["OUTFIT_MISMATCH"],
+            "structuralRejections": 2,
+            "paidCandidateTasks": 3,
+            "freeCandidateTasks": 1,
+            "candidateTaskId": task_id,
+            "uncertainSince": "2026-12-01T00:00:00+00:00",
+            "uncertainTaskId": task_id,
+            "qualityAvailable": True,
+            "expectedPersonCount": 2,
+            "candidatesVersionId": "cands-tempwait",
+            "reviewRequired": False,
+            "sourceFrameTaskId": "source-task",
+            "sourceFrameSelectionVersionId": "source-selection",
+        }
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(row["stage_detail"]), pipeline_id),
+    )
+    set_task_status("PENDING")
+    after_resume = payload()
+    assert "needsAction" not in after_resume
+    exposed = after_resume["stageDetail"]["firstFrame"]
+    assert exposed == {
+        "substage": "candidates",
+        "sourceFrameAssetId": "source-frame-asset",
+        "sourceFrameTimeSeconds": 1.5,
+        "openingShot": {"scene": "乡墅前庭", "subject": "讲解者", "action": "走向镜头"},
+        "preservedOpening": False,
+    }
+    assert set(exposed) <= set(_FIRST_FRAME_PUBLIC_KEYS)
+
+    # 正向对照（评审 R6-04）：真正的裁决转人工不带来源，这时才轮到客户——候选来自真实
+    # 版本载荷，带质检原话，证明夹具里的版本确实能被摘要 SQL 关联到。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set(stage_detail, "
+        "'{firstFrame,reviewReason}', 'null'::jsonb) WHERE id = %s",
+        (pipeline_id,),
+    )
+    set_review({"candidatesVersionId": "cands-tempwait", "assetIds": ["a-1"]})
+    set_task_status("FAILED")
+    real_wait = payload()
+    assert real_wait["needsAction"] == "first_frame_choice"
+    assert real_wait["progress"]["label"] == "请选择首帧"
+    assert joined_version() == "cands-tempwait"
+    assert real_wait["firstFrame"]["candidates"] == [
+        {
+            "assetId": "a-1",
+            "state": "rejected",
+            "issueCodes": ["OUTFIT_MISMATCH"],
+            "issues": ["目标人物服装不符"],
+        }
+    ]
+    # review 里没有版本号时经子任务自己的 result_version_id 关联：同一份真实载荷。
+    biz.execute(
+        "UPDATE first_frame_tasks SET result_version_id = 'cands-tempwait' WHERE id = %s",
+        (task_id,),
+    )
+    set_review({"assetIds": ["a-1"]})
+    via_result = payload()
+    assert via_result["firstFrame"]["candidatesVersionId"] == "cands-tempwait"
+    assert via_result["firstFrame"]["candidates"][0]["issues"] == ["目标人物服装不符"]
+    biz.execute("DELETE FROM replica_pipeline_tasks WHERE owner_user_id = %s", (owner,))
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "expected"),
+    [
+        (rp.STATUS_ANALYZING, {"storyboardReview": {"issues": []}}, "storyboard_review"),
+        (rp.STATUS_ANALYZING, {}, None),
+        (rp.STATUS_AWAIT_CONFIRM, {}, "confirm_quote"),
+        (rp.STATUS_FIRST_FRAMING, {"firstFrame": {"substage": "candidates"}}, None),
+        (rp.STATUS_GENERATING, {}, None),
+    ],
+)
+def test_summary_flags_only_the_waits_that_need_the_customer(
+    biz: BusinessConnection, status: str, detail: dict[str, object], expected: str | None
+) -> None:
+    """needsAction 只标「客户不动就一直等」的三种等待；机器自己在跑的等待不算，
+    任务中心与消息中心据此区分「待你处理」和「处理中」。"""
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    owner = f"needs-action-owner-{status}-{expected or 'none'}"
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix=f"needs-{status}-{expected or 'none'}",
+        status=status,
+        detail=detail,
+    )
+    payload = read_replica_pipeline(
+        pipeline_id, biz, CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    )
+    if expected is None:
+        assert "needsAction" not in payload
+    else:
+        assert payload["needsAction"] == expected
+    biz.execute("DELETE FROM replica_pipeline_tasks WHERE owner_user_id = %s", (owner,))
 
 
 def test_confirming_first_frame_wakes_pipeline_waiting_for_choice(
@@ -653,6 +934,149 @@ def test_admin_replica_pipeline_list_filters_searches_and_paginates(
         assert invalid.value.detail["code"] == "REPLICA_PIPELINE_STATUS_INVALID"
     finally:
         close_pg_pool()
+
+
+def test_admin_replica_pipeline_list_shows_first_frame_budget_and_wait(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-30：一条复刻连做 5 张首帧后等客户选图三个多小时，管理端列表只显示
+    「准备首帧」——看不出预算已烧完、自动重试已叫停，也看不出等了多久。"""
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from app.admin_replica_pipeline_routes import list_admin_replica_pipelines
+    from app.db_pg import DATABASE_URL_ENV, close_pg_pool
+
+    owner = "admin-first-frame-owner"
+    since = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+    with psycopg.connect(dsn, autocommit=True) as raw:
+        seed = BusinessConnection.postgres(raw)
+        waiting = _seed_pipeline_list_item(
+            seed,
+            owner=owner,
+            suffix="admin-waiting",
+            status=rp.STATUS_FIRST_FRAMING,
+            detail={
+                "sourceTitle": "等客户选首帧",
+                "firstFrame": {
+                    "substage": "candidates",
+                    "paidCandidateTasks": 3,
+                    "freeCandidateTasks": 2,
+                    "structuralRejections": 2,
+                    "autoRetryStopped": "STRUCTURAL_QUALITY_FAILURE",
+                    "reviewSince": since,
+                    "review": {"candidatesVersionId": "c-1", "assetIds": ["a-1"]},
+                },
+            },
+        )
+        progressing = _seed_pipeline_list_item(
+            seed,
+            owner=f"{owner}-2",
+            suffix="admin-progressing",
+            status=rp.STATUS_FIRST_FRAMING,
+            detail={
+                "sourceTitle": "还在出图",
+                "firstFrame": {
+                    "substage": "candidates",
+                    "paidCandidateTasks": 1,
+                    "reviewSince": since,
+                },
+            },
+        )
+        # 等待期间超过执行期限失败：失败收口按 JSONB 合并写入，等待标记与起点都
+        # 会残留在 stage_detail 里，但客户已经无从选图。
+        failed = _seed_pipeline_list_item(
+            seed,
+            owner=f"{owner}-3",
+            suffix="admin-expired-wait",
+            status=rp.STATUS_FAILED,
+            detail={
+                "sourceTitle": "等选图时超时失败",
+                "failureCode": "REPLICA_EXECUTION_DEADLINE",
+                "firstFrame": {
+                    "substage": "candidates",
+                    "paidCandidateTasks": 3,
+                    "reviewSince": since,
+                    "review": {"candidatesVersionId": "c-1", "assetIds": ["a-1"]},
+                    "structuralRejections": 2,
+                    "autoRetryStopped": "STRUCTURAL_QUALITY_FAILURE",
+                },
+            },
+        )
+        # 观察超时留下的临时等待：管理员恢复核对只改子任务，流水线下一轮才重新裁决；
+        # 在那之前不报「等客户选图」，等待起点也不展示（评审 R3-02）。
+        temp_wait = _seed_pipeline_list_item(
+            seed,
+            owner=f"{owner}-4",
+            suffix="admin-temp-wait",
+            status=rp.STATUS_FIRST_FRAMING,
+            detail={
+                "sourceTitle": "观察超时留下的临时等待",
+                "firstFrame": {
+                    "substage": "candidates",
+                    "paidCandidateTasks": 2,
+                    "reviewSince": since,
+                    "review": {"candidatesVersionId": "c-1", "assetIds": ["a-1"]},
+                    "reviewReason": rp.FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT,
+                },
+            },
+        )
+    actor = SimpleNamespace(id="admin_u", role="admin")
+    close_pg_pool()
+    monkeypatch.setenv(DATABASE_URL_ENV, dsn)
+    try:
+        page = list_admin_replica_pipelines(actor, status=None, q=owner, limit=50, offset=0)
+    finally:
+        close_pg_pool()
+    assert {item["id"] for item in page["items"]} == {
+        waiting,
+        progressing,
+        failed,
+        temp_wait,
+    }
+    by_id = {item["id"]: item for item in page["items"]}
+    assert by_id[waiting]["needsAction"] == "first_frame_choice"
+    assert by_id[waiting]["firstFrame"] == {
+        "paidCandidateTasks": 3,
+        "freeCandidateTasks": 2,
+        "structuralRejections": 2,
+        "autoRetryStopped": "STRUCTURAL_QUALITY_FAILURE",
+        "awaitingChoiceSince": since,
+    }
+    # 还没轮到客户：即使 stage_detail 里残留起点，也不报「等选图」。
+    assert by_id[progressing]["needsAction"] is None
+    assert by_id[progressing]["firstFrame"] == {
+        "paidCandidateTasks": 1,
+        "freeCandidateTasks": 0,
+        "structuralRejections": 0,
+        "autoRetryStopped": None,
+        "awaitingChoiceSince": None,
+    }
+    # 已失败的任务：等待标记残留也不显示「等客户选图」（评审 F09）；连击与「已叫停」
+    # 也只在首帧阶段才算现状，终态不展示（评审 R2-05）。
+    assert by_id[failed]["needsAction"] is None
+    assert by_id[failed]["firstFrame"] == {
+        "paidCandidateTasks": 3,
+        "freeCandidateTasks": 0,
+        "structuralRejections": 0,
+        "autoRetryStopped": None,
+        "awaitingChoiceSince": None,
+    }
+    # 临时等待：review 与起点都在，但不等客户、也不报等待时长。
+    assert by_id[temp_wait]["needsAction"] is None
+    assert by_id[temp_wait]["firstFrame"] == {
+        "paidCandidateTasks": 2,
+        "freeCandidateTasks": 0,
+        "structuralRejections": 0,
+        "autoRetryStopped": None,
+        "awaitingChoiceSince": None,
+    }
+    # 四条种子都是可领取的首帧行：必须清掉，否则会被本文件后面的领取类用例领走。
+    with psycopg.connect(dsn, autocommit=True) as raw:
+        raw.execute(
+            "DELETE FROM replica_pipeline_tasks WHERE owner_user_id = ANY(%s)",
+            ([owner, f"{owner}-2", f"{owner}-3", f"{owner}-4"],),
+        )
 
 
 def test_pipeline_rename_is_owner_scoped_and_syncs_existing_batch(

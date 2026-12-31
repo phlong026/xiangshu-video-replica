@@ -152,11 +152,16 @@ class HiflySettingsUnavailable(RuntimeError):
     """The encrypted provider settings are missing or unreadable."""
 
 
+# 业务码「余额/积分不足」。告警按它识别余额耗尽，不依赖响应原话的措辞：
+# 2026-12-30 口播线连续 5 条因此失败，响应里没有 insufficient_balance 字样，
+# 只认措辞的余额告警一条都没报。
+VENDOR_CODE_INSUFFICIENT_CREDITS = 1002
+
 _VENDOR_CODE_MESSAGES: dict[int, str] = {
     11: "数字人接口参数校验未通过，请检查提交内容",
     14: "数字人接口未找到对应资源",
     1001: "数字人任务并发已达上限，请稍后重试",
-    1002: "数字人服务余额不足，请联系管理员",
+    VENDOR_CODE_INSUFFICIENT_CREDITS: "数字人服务余额不足，请联系管理员",
     1005: "当前服务套餐不支持该能力（如照片制作分身）",
     1006: "当前服务套餐权限不足",
     1009: "声音克隆数量已达套餐上限",

@@ -1771,6 +1771,12 @@ export const listWorkerObservations =
 
 // --- 全自动复刻编排任务（管理端只读）------------------------------------------
 
+/** 轮到客户操作的等待态（选首帧 / 确认分镜 / 确认费用）；机器自己在跑时为 null。 */
+export type AdminReplicaNeedsAction =
+  | "first_frame_choice"
+  | "storyboard_review"
+  | "confirm_quote";
+
 export interface AdminReplicaPipelineItem {
   id: string;
   title: string;
@@ -1791,6 +1797,16 @@ export interface AdminReplicaPipelineItem {
   createdAt: string;
   updatedAt: string;
   finishedAt: string | null;
+  // 以下两项旧服务端不返回：页面按「没有」处理，不报错。
+  needsAction?: AdminReplicaNeedsAction | null;
+  firstFrame?: {
+    paidCandidateTasks: number;
+    freeCandidateTasks: number;
+    structuralRejections: number;
+    autoRetryStopped: string | null;
+    /** 仍在等客户选图时的等待起点；选定后清空。 */
+    awaitingChoiceSince: string | null;
+  } | null;
 }
 
 export interface AdminReplicaPipelines

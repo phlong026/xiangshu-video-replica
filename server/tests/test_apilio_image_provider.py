@@ -50,6 +50,7 @@ def test_sync_first_frame_keeps_external_work_outside_write_fences(monkeypatch, 
         reference_assets=[],
         project_appearance=None,
         effective_prompt="prompt",
+        retry_guidance=None,
         aspect_ratio=None,
         replace_scene=False,
     )
@@ -692,6 +693,7 @@ def test_first_frame_quality_timeout_delivers_paid_checkpoint_without_regenerati
         quantity=1,
         model="gpt-image-2",
         effective_prompt="replace person",
+        retry_guidance=None,
         project_appearance=SimpleNamespace(
             outfit_description="workwear", appearance_source="VIDEO_ANALYSIS"
         ),
@@ -962,6 +964,7 @@ def test_scene_replacement_has_no_ai_review_or_automatic_regeneration(resuming, 
         quantity=1,
         model="gpt-image-2",
         effective_prompt="replace person",
+        retry_guidance=None,
         project_appearance=SimpleNamespace(appearance_source=appearance_source),
     )
     checkpoints = []
@@ -1012,6 +1015,7 @@ def test_three_first_frames_go_directly_to_human_review_without_inspection():
         quantity=3,
         model="gpt-image-2",
         effective_prompt="replace primary subject",
+        retry_guidance=None,
         project_appearance=SimpleNamespace(appearance_source="SCENE_LOOK"),
     )
 
@@ -2097,6 +2101,7 @@ def test_multi_person_resume_rechecks_legacy_quality_without_bystander_evidence(
     work = SimpleNamespace(
         model="gpt-image-2",
         effective_prompt="替换主讲人",
+        retry_guidance=None,
         quantity=1,
         source_image=image(b"source", "image/png", "source.png"),
         reference_images=[image(b"reference", "image/png", "reference.png")],
@@ -2415,6 +2420,7 @@ def test_automatic_first_frame_requires_confirmed_person_count_before_provider_c
     work = SimpleNamespace(
         model="gpt-image-2",
         effective_prompt="替换主讲人",
+        retry_guidance=None,
         quantity=3,
         source_image=image(b"source", "image/png", "source.png"),
         reference_images=[image(b"reference", "image/png", "reference.png")],
@@ -2456,6 +2462,7 @@ def test_scene_provider_timeout_does_not_resubmit_paid_generation():
         quantity=1,
         model="gpt-image-2",
         effective_prompt="replace person",
+        retry_guidance=None,
         project_appearance=SimpleNamespace(appearance_source="SCENE_LOOK"),
     )
     with pytest.raises(HTTPException):
@@ -2597,6 +2604,7 @@ def test_async_scene_persists_receipt_before_poll_and_resume_never_posts(monkeyp
     work = SimpleNamespace(
         model="gpt-image-2",
         effective_prompt="replace person",
+        retry_guidance=None,
         source_image=image(b"source", "image/png", "source.png"),
         reference_images=[image(b"scene", "image/png", "scene.png")],
         quantity=1,
@@ -2708,6 +2716,7 @@ def test_async_scene_failed_receipt_write_never_polls(monkeypatch):
     work = SimpleNamespace(
         model="gpt-image-2",
         effective_prompt="replace",
+        retry_guidance=None,
         source_image=image(b"source", "image/png", "source.png"),
         reference_images=[],
         quantity=1,
@@ -2725,6 +2734,63 @@ def test_async_scene_failed_receipt_write_never_polls(monkeypatch):
             before_paid_call=lambda: None,
             heartbeat=None,
         )
+
+
+@pytest.mark.parametrize("path", ["generic", "apilio", "scene"])
+def test_first_frame_correction_is_sent_with_the_generation_prompt(path, monkeypatch):
+    """质检修正要求随提示词发给生成服务——通用同步、专用同步与异步三条路径都带；
+    ``effective_prompt`` 原样不动，候选池绑定靠它判定同一组输入（评审 F03）。"""
+    from types import SimpleNamespace
+
+    from app.first_frames import (
+        GeneratedImage,
+        generate_scene_async,
+        generation_prompt,
+        perform_first_frame_generation,
+    )
+
+    guidance = "自动质检未通过，第 2 次生成必须修正以下问题：禁止只换脸或只覆盖头部。"
+    work = SimpleNamespace(
+        model="gpt-image-2",
+        effective_prompt="replace person",
+        retry_guidance=guidance,
+        quantity=1,
+        source_image=image(b"source", "image/png", "source.png"),
+        reference_images=[],
+        project_appearance=SimpleNamespace(appearance_source="VIDEO_ANALYSIS"),
+    )
+    assert generation_prompt(work) == f"replace person\n\n{guidance}"
+    prompts: list[str] = []
+
+    class Provider:
+        def edit(self, **kwargs):
+            prompts.append(kwargs["prompt"])
+            return [GeneratedImage(content=b"result", content_type="image/png")]
+
+    if path == "scene":
+        provider = ApilioImageProvider(api_key="test-key")
+        monkeypatch.setattr(
+            provider, "submit_edit", lambda **kwargs: prompts.append(kwargs["prompt"]) or "t1"
+        )
+        monkeypatch.setattr(provider, "poll_edit", lambda *args, **kwargs: [])
+        generate_scene_async(
+            work,
+            provider=provider,
+            submission=None,
+            save_submission=lambda value: None,
+            before_paid_call=lambda: None,
+            heartbeat=None,
+        )
+    else:
+        provider = Provider() if path == "generic" else ApilioImageProvider(api_key="test-key")
+        if path == "apilio":
+            monkeypatch.setattr(provider, "edit", Provider().edit)
+        perform_first_frame_generation(work, provider=provider)
+    assert prompts == [f"replace person\n\n{guidance}"]
+    # 修正要求不并回 effective_prompt：它参与候选池绑定。
+    assert work.effective_prompt == "replace person"
+    plain = SimpleNamespace(**{**vars(work), "retry_guidance": None})
+    assert generation_prompt(plain) == "replace person"
 
 
 def test_apilio_accepts_typed_data_uri_in_b64_json():
@@ -2985,6 +3051,7 @@ def test_automatic_first_frames_resume_inspection_without_regenerating_images():
     work = SimpleNamespace(
         model="gpt-image-2",
         effective_prompt="选定人物",
+        retry_guidance=None,
         quantity=3,
         character_inputs=SimpleNamespace(reference_asset_roles=["scene_image"]),
         source_image=image(b"source", "image/png", "source.png"),

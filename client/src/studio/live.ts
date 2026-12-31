@@ -989,6 +989,7 @@ function replicaTask(pipeline: ReplicaFact): StudioTask {
     type: "视频复刻",
     status: reviewLabel ? "uncertain" : replicaTaskStatus(pipeline.status),
     submissionUncertain: Boolean(reviewLabel),
+    ...(pipeline.needsAction && { pendingAction: pipeline.needsAction }),
     progress: undefined,
     progressLabel: reviewLabel ?? progress.label,
     progressStep: progress.step,

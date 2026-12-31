@@ -39,10 +39,13 @@ from app.alert_policy import (
     NotificationPolicy,
     load_alert_rules,
     policy_for,
+    preserved_policy_entries,
 )
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
 from app.failure_runbook import failure_explanation
+from app.hifly import VENDOR_CODE_INSUFFICIENT_CREDITS
+from app.replica_pipeline import FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT
 
 router = APIRouter(prefix="/api/control", tags=["admin-alerts"])
 logger = logging.getLogger(__name__)
@@ -55,6 +58,18 @@ FAILURE_RATE_MIN_SAMPLE = 5
 # 复刻任务的成片提交结果待核对超过该时长仍未完成自动对账：通常在几分钟内
 # 对账完成，超过时限说明自动对账反复失败，任务一直占着客户的在途名额。
 UNCERTAIN_GENERATION_REVIEW_MINUTES = 120
+# 一键复刻等客户选首帧超过该时长仍未处理：卡片与消息中心都提醒过了还是没动，
+# 多半是客户放弃了或没看到；任务自发起起按有效运行时长累计 24 小时仍未推进到
+# 确认费用会自动过期（执行期限从发起算，不是从开始等选图算），已扣费用不退。
+FIRST_FRAME_CHOICE_PENDING_MINUTES = 120
+# 首帧自动质检里「重试也大概率不过」的问题码：画面结构没按人物/服装重建。
+# 与流水线结构性早停用的是同一组，这里只用于告警归类。
+FIRST_FRAME_STRUCTURAL_ISSUES = (
+    "HEAD_ONLY_REPLACEMENT",
+    "OUTFIT_MISMATCH",
+    "FULL_PERSON_RECONSTRUCTION_INCOMPLETE",
+    "ORIGINAL_BODY_RETAINED",
+)
 
 # 接收人候选 = 管理端两种角色；设置页接收人下拉与更新校验共用这份定义。
 _RECIPIENT_ROLES = ("admin", "auditor")
@@ -472,24 +487,188 @@ def _sensitive_audit_digest(
     ]
 
 
-def _provider_balance_error_count(conn: BusinessConnection, *, window_minutes: int) -> int:
-    """近窗口「上游余额不足」失败的调用数。
+# 各家用业务码表示「余额/积分不足」的 (服务商, 错误码)。键值都是代码里的常量，
+# 不来自输入，直接拼进 SQL；服务商名只用于匹配，不出现在任何文案里。
+_BALANCE_ERROR_VENDOR_CODES: dict[str, tuple[str, ...]] = {
+    "hifly": (str(VENDOR_CODE_INSUFFICIENT_CREDITS),),
+}
+# 业务码按落库的原始字符串比对：调用日志允许按响应原文记录，可能是「" 1002 "」这样
+# 带空白的，而业务层解析字符串业务码时是去首尾空白、去前导正号、按十进制整数比
+# （「"001002"」「"+1002"」都认成 1002；正负号与数字之间有空格、下划线一律不认）。这里
+# 同样归一：先去首尾空白，再去一个前导正号与前导 0（btrim 默认只去空格，所以都用
+# 正则），否则响应里没有余额文案的这类会漏报（评审 R5-06 / R6-06）。
+_BALANCE_ERROR_VENDOR_CODE_SQL = " OR ".join(
+    f"(provider = '{provider}' "
+    f"AND regexp_replace(regexp_replace(provider_error_code, '^\\s+|\\s+$', '', 'g'), "
+    f"'^\\+?0*(?=[0-9])', '') = '{code}')"
+    for provider, codes in _BALANCE_ERROR_VENDOR_CODES.items()
+    for code in codes
+)
+
+# 任务类型 → 对值守说的中性服务名（不出现数据源供应商名称）。只收录代码里
+# 确定会写 external_call_logs 的类型；这张表允许调用方自带标识（如内部存储、
+# 充值渠道的调用），认不出的一律归入固定名称。
+_BALANCE_SERVICE_LABELS = {
+    "VIDEO": "视频生成服务",
+    "FIRST_FRAME_IMAGE": "首帧图像服务",
+    "CHARACTER_SHEET_IMAGE": "人物形象图服务",
+    "CHARACTER_SHEET_QUALITY": "人物形象图质检服务",
+    "CHARACTER_VIEW_IMAGE": "人物视图服务",
+    "ANALYSIS": "视频拆解服务",
+    "SOURCE_FRAME": "抽帧服务",
+    "ORAL_VIDEO": "数字人口播服务",
+    "ORAL_AVATAR": "数字人形象服务",
+    "ORAL_VOICE": "声音克隆服务",
+    "SCRIPT_REWRITE": "文案改写服务",
+    "SCRIPT_FROM_AUDIO": "音频转写服务",
+    "VIRAL_REFRESH": "爆款信息刷新服务",
+    "PAN123": "素材存储服务",
+    "RECHARGE_ORDER": "充值订单服务",
+}
+_UNKNOWN_SERVICE_LABEL = "外部服务"
+
+
+def _balance_service_label(task_type: str) -> str:
+    # 认不出的类型用固定名称、绝不回显原标识：任务类型来自调用方，直接拼进文案
+    # 会把数据源供应商名称带进告警标题与邮件（评审 F05）。
+    return _BALANCE_SERVICE_LABELS.get(task_type, _UNKNOWN_SERVICE_LABEL)
+
+
+def _balance_errors_by_service(balance_errors: dict[str, int]) -> dict[str, int]:
+    """按中性服务名归并后的失败次数：多个认不出的类型合成一项，避免标题里
+    「2 项服务（外部服务、外部服务）」把同一名称报成多项。"""
+    merged: dict[str, int] = {}
+    for task_type, count in balance_errors.items():
+        label = _balance_service_label(task_type)
+        merged[label] = merged.get(label, 0) + count
+    return merged
+
+
+# 余额/积分不足的各家写法。英文只认资金语义：`insufficient` 单独出现太宽，
+# 「insufficient permissions」「insufficient audio duration」这类无关失败
+# 不能触发高危的余额告警（评审 F10）。HTTP 402 是「需要付款」的标准语义，
+# 所有接入服务一致，保留。
+_BALANCE_ERROR_MESSAGE_PATTERN = (
+    r"余额不足|积分不足|insufficient[_ -]?(balance|credit|fund)|out of (credits?|balance|funds?)"
+)
+
+
+def _provider_balance_errors(conn: BusinessConnection, *, window_minutes: int) -> dict[str, int]:
+    """近窗口「上游余额不足」失败的调用数，按任务类型分组。
 
     12-01 的余额不足持续 7 小时只留下一堆失败：失败率告警要凑窗口样本，
-    这类错误一条就该报，不等比例阈值。
+    这类错误一条就该报，不等比例阈值。判定不能只认 ``insufficient_balance``：
+    12-30 口播线 5 条全败，服务商回的是业务码「积分不足」，响应里没有这个字样，
+    告警一条都没报。各家写法不同——HTTP 402、错误码、中文原话——都算。
     """
-    row = conn.execute(
+    rows = conn.execute(
         f"""
-        SELECT count(*) FROM external_call_logs
+        SELECT task_type, count(*) AS total FROM external_call_logs
         WHERE outcome = 'PROVIDER_ERROR'
-          AND response_body LIKE %s
+          AND (response_body LIKE %s
+               OR http_status = 402
+               OR provider_message ~* %s
+               OR {_BALANCE_ERROR_VENDOR_CODE_SQL})
           AND {utc_timestamp_sql("created_at")} >= clock_timestamp()
                 - (%s * interval '1 minute')
+        GROUP BY task_type
         """,
-        ("%insufficient_balance%", window_minutes),
+        ("%insufficient_balance%", _BALANCE_ERROR_MESSAGE_PATTERN, window_minutes),
+    ).fetchall()
+    return {str(row["task_type"] or ""): int(row["total"]) for row in rows}
+
+
+def _first_frame_quality_rejections(
+    conn: BusinessConnection, *, window_minutes: int
+) -> tuple[int, int, int, dict[str, int]]:
+    """近窗口一键复刻出图成功的首帧里，因结构性问题被自动质检否决的张数。
+
+    返回 (出图成功总数, 未通过质检数, 其中结构性否决数, 各问题码否决数)。只看流水线
+    自己的首帧（幂等键 ``pipeline:`` 开头）——手动项目的候选由客户自己判断，不算故障信号。
+    """
+    rows = conn.execute(
+        f"""
+        SELECT CASE WHEN pg_input_is_valid(v.payload_json, 'jsonb')
+                    THEN v.payload_json::jsonb #> '{{candidates,-1,quality}}' END AS quality
+        FROM first_frame_tasks t
+        JOIN versions v ON v.id = t.result_version_id
+        WHERE t.idempotency_key LIKE %s
+          AND t.status = 'SUCCEEDED'
+          AND {utc_timestamp_sql("t.updated_at")} >= clock_timestamp()
+                - (%s * interval '1 minute')
+        """,
+        ("pipeline:%", window_minutes),
+    ).fetchall()
+    total = 0
+    rejected = 0
+    structural = 0
+    by_issue: dict[str, int] = {}
+    for row in rows:
+        # 只取末张候选的质检字段：窗口最长七天，整份候选 payload 里带着
+        # 每张图的归档信息，全量读回 Python 既占传输也没有用处（评审 F14）。
+        try:
+            quality = (
+                json.loads(row["quality"]) if isinstance(row["quality"], str) else row["quality"]
+            )
+        except ValueError:
+            continue
+        if not isinstance(quality, dict):
+            continue
+        total += 1
+        if quality.get("passed") is not False:
+            continue
+        rejected += 1
+        codes = quality.get("issue_codes")
+        hits = [
+            code
+            for code in FIRST_FRAME_STRUCTURAL_ISSUES
+            if isinstance(codes, list) and code in codes
+        ]
+        if hits:
+            structural += 1
+            for code in hits:
+                by_issue[code] = by_issue.get(code, 0) + 1
+    return total, rejected, structural, by_issue
+
+
+def _first_frame_choice_pending(conn: BusinessConnection) -> tuple[int, int]:
+    """等客户选首帧超过 FIRST_FRAME_CHOICE_PENDING_MINUTES 的一键复刻任务数。
+
+    返回 (总数, 其中卡片上有可选候选的数)；两者之差是此前的候选已随输入变化
+    失效、需要客户去原项目重新生成的任务——值守提醒的话术不一样（评审 F13）。
+    首帧任务还在「结果待核对」的不算：那是平台要核对回执，客户此刻无从选图，
+    和客户摘要、消息中心是同一口径。观察超时留下的临时等待（reviewReason）整个
+    存续期间都不算：管理员恢复核对只改子任务，流水线下一轮才重新裁决，旧的等待
+    起点若继续计入，客户刚能操作就会被报成已等待数小时（评审 R3-02 / R2-04）。
+    """
+    row = conn.execute(
+        """
+        WITH waiting AS (
+            SELECT t.stage_detail -> 'firstFrame' -> 'review' -> 'assetIds' AS asset_ids
+            FROM replica_pipeline_tasks t
+            LEFT JOIN first_frame_tasks ft ON ft.id = t.first_frame_task_id
+            WHERE t.status = 'FIRST_FRAMING'
+              AND ft.status IS DISTINCT FROM 'SUBMISSION_UNCERTAIN'
+              AND COALESCE(t.stage_detail -> 'firstFrame' ->> 'reviewReason', '') <> %s
+              AND jsonb_typeof(t.stage_detail -> 'firstFrame' -> 'review') = 'object'
+              AND CASE
+                    WHEN pg_input_is_valid(
+                        t.stage_detail #>> '{firstFrame,reviewSince}', 'timestamptz'
+                    )
+                    THEN (t.stage_detail #>> '{firstFrame,reviewSince}')::timestamptz
+                  END <= clock_timestamp() - (%s * interval '1 minute')
+        )
+        SELECT count(*) AS total,
+               count(*) FILTER (
+                   WHERE jsonb_typeof(asset_ids) = 'array' AND jsonb_array_length(asset_ids) > 0
+               ) AS with_candidates
+        FROM waiting
+        """,
+        (FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT, FIRST_FRAME_CHOICE_PENDING_MINUTES),
     ).fetchone()
-    assert row is not None
-    return int(row[0])
+    if row is None:
+        return 0, 0
+    return int(row["total"] or 0), int(row["with_candidates"] or 0)
 
 
 def _stale_uncertain_generation_reviews(conn: BusinessConnection) -> int:
@@ -519,7 +698,8 @@ def build_alerts_overview(
     buckets: dict[str, int] | None = None,
     unconfigured: int | None = None,
 ) -> AlertsOverview:
-    """六类告警聚合：失败率 / 余额不足 / 成本未配置 / 对账异常 / 高敏审计 / 待核对超时。"""
+    """八类告警聚合：失败率 / 余额不足 / 成本未配置 / 对账异常 / 高敏审计 / 待核对超时 /
+    首帧结构性否决 / 等客户选首帧超时。"""
     from app.billing_catalog import unconfigured_cost_services
 
     settings = load_failure_rate_settings(conn)
@@ -572,21 +752,89 @@ def build_alerts_overview(
             )
         )
     balance_policy = policy_for("provider_balance_error", policies)
-    balance_errors = _provider_balance_error_count(
-        conn, window_minutes=balance_policy.window_minutes
-    )
-    if balance_errors:
+    balance_errors = _provider_balance_errors(conn, window_minutes=balance_policy.window_minutes)
+    balance_total = sum(balance_errors.values())
+    if balance_total:
+        # 一处余额不足就直说是哪项服务；多项同时报说明是同一账户池，别让值守逐个排查。
+        by_service = _balance_errors_by_service(balance_errors)
+        affected = sorted(by_service, key=lambda label: -by_service[label])
+        subject = (
+            affected[0]
+            if len(affected) == 1
+            else f"{len(affected)} 项服务（{'、'.join(affected)}）"
+        )
+        breakdown = (
+            ""
+            if len(affected) == 1
+            else "（" + "、".join(f"{label} {by_service[label]} 次" for label in affected) + "）"
+        )
         items.append(
             AlertOverviewItem(
                 key="provider_balance_error",
                 severity="danger",
-                headline="视频生成服务余额不足，已出现付费调用被拒",
+                headline=f"{subject}余额不足，已出现付费调用被拒",
                 detail=(
-                    f"近 {balance_policy.window_minutes} 分钟 {balance_errors} 次调用"
-                    "返回余额不足错误；受影响的任务会按失败结算并释放预占。"
-                    "请尽快为视频生成服务账户充值。"
+                    f"近 {balance_policy.window_minutes} 分钟 {balance_total} 次调用"
+                    f"返回余额不足错误{breakdown}；"
+                    "受影响的任务会按失败结算并释放预占。请尽快为对应服务账户充值。"
                 ),
-                count=balance_errors,
+                count=balance_total,
+            )
+        )
+    quality_policy = policy_for("first_frame_quality_rejection", policies)
+    generated, rejected, structural, by_issue = _first_frame_quality_rejections(
+        conn, window_minutes=quality_policy.window_minutes
+    )
+    if structural:
+        from app.replica_pipeline_routes import _FIRST_FRAME_ISSUE_MESSAGES  # noqa: PLC0415
+
+        top = max(by_issue, key=lambda code: by_issue[code])
+        top_label = _FIRST_FRAME_ISSUE_MESSAGES.get(top, top)
+        items.append(
+            AlertOverviewItem(
+                key="first_frame_quality_rejection",
+                severity="warn",
+                headline=(
+                    f"近 {quality_policy.window_minutes} 分钟 {structural} 张复刻首帧"
+                    "因画面结构问题被质检否决"
+                ),
+                detail=(
+                    f"一键复刻出图成功的首帧共 {generated} 张，{rejected} 张未通过自动质检，"
+                    f"其中 {structural} 张没按目标人物与服装重建画面（最常见：{top_label}）。"
+                    "这类候选重试大概率仍不过，流水线会叫停自动重试并转客户选图；"
+                    "集中出现请核对人物参考图与首帧提示词。"
+                ),
+                count=structural,
+            )
+        )
+    choice_pending, with_candidates = _first_frame_choice_pending(conn)
+    if choice_pending:
+        needs_regeneration = choice_pending - with_candidates
+        guidance: list[str] = []
+        if with_candidates:
+            guidance.append(
+                f"{with_candidates} 条卡片上已有候选，提醒客户在任务卡片或原项目选定一张即可继续"
+            )
+        if needs_regeneration:
+            # 候选随输入变化（重选源画面或人物）整体失效：没有可选的图，只能重新生成。
+            guidance.append(
+                f"{needs_regeneration} 条此前的候选已失效，需要客户到原项目重新生成首帧"
+            )
+        items.append(
+            AlertOverviewItem(
+                key="first_frame_choice_pending",
+                severity="danger",
+                headline=(
+                    f"{choice_pending} 条一键复刻等待客户选择首帧超过 "
+                    f"{FIRST_FRAME_CHOICE_PENDING_MINUTES // 60} 小时"
+                ),
+                detail=(
+                    "任务停在首帧阶段等客户处理，期间不生成也不扣费；"
+                    + "；".join(guidance)
+                    + "。任务自发起起按有效运行时长累计 24 小时仍未推进到确认费用会自动过期，"
+                    "已扣的拆解与首帧费用不退。"
+                ),
+                count=choice_pending,
             )
         )
     if unconfigured is None:
@@ -858,9 +1106,18 @@ def update_alert_settings(
             ),
         )
         if body.notification_policies is not None:
+            # 策略数组整体覆盖：库里更新的版本写入、本版本不认识的条目原样带回，
+            # 否则这次保存会把它们删掉（评审 R2-07）。反方向的版本组合在这里补救不了：
+            # 旧管理页不认识新服务端的类别、提交时整个漏掉，服务端分不清「漏掉」是
+            # 页面太旧还是调用方有意重置成默认，不能一律合并——只能靠发布后刷新
+            # 管理端，写进了部署要求（评审 R3-04）。
+            stored_raw = conn.execute(
+                "SELECT notification_policies_json FROM alert_settings WHERE id=1"
+            ).fetchone()
+            preserved = preserved_policy_entries(stored_raw[0]) if stored_raw else []
             conn.execute(
                 "UPDATE alert_settings SET notification_policies_json=%s::jsonb WHERE id=1",
-                (json.dumps([v.model_dump() for v in body.notification_policies]),),
+                (json.dumps([v.model_dump() for v in body.notification_policies] + preserved),),
             )
         if body.failure_rules is not None:
             conn.execute(

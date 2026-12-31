@@ -6961,6 +6961,78 @@ describe("全自动复刻入口（M8 v1）", () => {
     ).toBeInTheDocument();
   });
 
+  it("候选全被自动质检否决时，卡片说明原因并在每张图下标注问题", async () => {
+    // 2026-12-30 生产：四张候选全因「只换头、未换装」被否，客户只看到四张图，
+    // 不知道为什么停下来等他选。
+    const base = studio();
+    useStudio.mockReturnValue(
+      studio({
+        review: false,
+        user: { ...base.user, id: "replica-frame-rejected" },
+        state: { ...base.state, selectedVideoId: "dy-1" },
+      }),
+    );
+    openViralVideoDetail.mockResolvedValue(
+      viralDetailView(viralItem(1, { durationMs: 19_000 })),
+    );
+    findActiveReplicaPipeline.mockResolvedValueOnce({
+      pipelineId: "rejected-frame",
+    });
+    fetchReplicaPipeline.mockResolvedValueOnce({
+      id: "rejected-frame",
+      projectId: "original-project",
+      status: "FIRST_FRAMING",
+      firstFrame: {
+        substage: "candidates",
+        generatedCount: 2,
+        checkedCount: 2,
+        passedCount: 0,
+        candidatesVersionId: "frame-pool",
+        autoRetryStopped: "STRUCTURAL_QUALITY_FAILURE",
+        candidates: [
+          {
+            assetId: "candidate-image",
+            state: "rejected",
+            issueCodes: ["HEAD_ONLY_REPLACEMENT", "OUTFIT_MISMATCH"],
+            issues: ["只替换了局部头脸", "目标人物服装不符"],
+          },
+          {
+            assetId: "candidate-image-2",
+            state: "rejected",
+            issueCodes: ["IDENTITY_REVIEW"],
+            issues: ["目标人物相似度中等，需人工确认"],
+          },
+        ],
+      },
+      stageDetail: {
+        sourceAssetId: "imported-video",
+        firstFrame: {
+          review: {
+            candidatesVersionId: "frame-pool",
+            assetIds: ["candidate-image", "candidate-image-2"],
+          },
+        },
+      },
+    });
+    getAssetDownloadUrl.mockImplementation(async (id: string) => ({
+      url: `https://signed/${id}`,
+    }));
+    render(<ViralDetailPage />);
+    expect(
+      await screen.findByText(/已质检 2 张候选，均未通过自动质检/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/自动重试已暂停/)).toBeInTheDocument();
+    expect(
+      await screen.findByText("只替换了局部头脸；目标人物服装不符"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("目标人物相似度中等，需人工确认"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "使用候选 1" }),
+    ).toBeInTheDocument();
+  });
+
   function setupFrameReview() {
     const base = studio();
     const value = studio({
@@ -6975,7 +7047,10 @@ describe("全自动复刻入口（M8 v1）", () => {
     findActiveReplicaPipeline.mockResolvedValueOnce({
       pipelineId: "pending-frame",
     });
-    fetchReplicaPipeline.mockResolvedValueOnce({
+    // 每一轮轮询都读回同一条：提交确认会停一轮轮询再恢复，之后的读取若换成别的
+    // 编号（此前只有首读有数据、后续都是空），卡片会按「读回的不是这条流水线」
+    // 收起处理入口（评审 R3-03）。
+    fetchReplicaPipeline.mockResolvedValue({
       id: "pending-frame",
       projectId: "original-project",
       status: "FIRST_FRAMING",

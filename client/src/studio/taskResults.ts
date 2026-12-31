@@ -40,13 +40,25 @@ export function taskBackendId(task: StudioTask) {
   );
 }
 
-export function taskIsActive(task: StudioTask) {
+/** 轮到客户操作的一键复刻：机器已停，客户不动就一直等。展示与筛选按「待处理」
+ * 归口，不计入「进行中」或「待核对」（评审 F07）。 */
+export function taskNeedsCustomer(task: StudioTask) {
+  return task.pendingAction !== undefined;
+}
+
+function taskInFlight(task: StudioTask) {
   return task.status === "running" || task.status === "queued";
 }
 
-// 待核对仍需刷新，但任务中心把它放在待处理页签。
+export function taskIsActive(task: StudioTask) {
+  return !taskNeedsCustomer(task) && taskInFlight(task);
+}
+
+// 待核对仍需刷新，但任务中心把它放在待处理页签。轮到客户操作的复刻轮询状态
+// 仍是进行中：客户可能在原项目处理，任务中心要跟着刷新，不能因为不占「进行中」
+// 就停止轮询。
 export function taskNeedsRefresh(task: StudioTask) {
-  return taskIsActive(task) || task.status === "uncertain";
+  return taskInFlight(task) || task.status === "uncertain";
 }
 
 // 关联批次也使用复刻 ID，只有主任务携带阶段进度。

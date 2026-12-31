@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 os.environ.setdefault(
@@ -101,7 +102,9 @@ def api(
     close_pg_pool()
 
 
-def _seed_uncertain(dsn: str, task_id: str, *, with_receipt: bool) -> None:
+def _seed_uncertain(
+    dsn: str, task_id: str, *, with_receipt: bool, owner: str = "u1", project: str = "proj-1"
+) -> None:
     import psycopg
 
     result_json = "NULL"
@@ -125,8 +128,8 @@ def _seed_uncertain(dsn: str, task_id: str, *, with_receipt: bool) -> None:
             "INSERT INTO first_frame_tasks ("
             " id, created_by_user_id, project_id, idempotency_key, request_hash,"
             " request_json, result_json, status"
-            ") VALUES (%s, 'u1', 'proj-1', %s, %s, '{}', %s, 'SUBMISSION_UNCERTAIN')",
-            (task_id, f"ik-{task_id}", _SHA_A, result_json),
+            ") VALUES (%s, %s, %s, %s, %s, '{}', %s, 'SUBMISSION_UNCERTAIN')",
+            (task_id, owner, project, f"ik-{task_id}", _SHA_A, result_json),
         )
 
 
@@ -200,6 +203,92 @@ def test_reconcile_released_or_missing_replica_bill_cannot_start_paid_work(
     assert response.json()["result"] == "FAILED"
     assert response.json()["detail_code"] == "FIRST_FRAME_BILLING_CLOSED"
     assert _task_row(reconcile_dsn, task_id)["status"] == "FAILED"
+
+
+@pytest.mark.parametrize("pipeline_state", ["unseen", "already-tracked", "legacy"])
+def test_reconcile_records_the_uncertain_start_for_the_pipeline(
+    api, reconcile_dsn: str, pipeline_state: str
+) -> None:
+    """流水线在轮询时才登记「这张任务待核对过」的起点；管理员在流水线第一次看到之前
+    就核对完，流水线不知道它待核对过，恢复出来的终态被当成普通失败——付费额度已用满
+    时直接判整条复刻失败（评审 R6-01）。核对收口的同一事务里替流水线记下起点（任务
+    进入待核对的时刻）与任务号：流水线自己已登记的不覆盖，非授权链路的旧流水线不写。"""
+    import psycopg
+
+    client, stub = api
+    task_id = f"ff-unseen-{pipeline_state}"
+    pipeline_id = f"rplc-unseen-{pipeline_state}"
+    # 每个用户同一时间只能有一条在途流水线：用独立用户与项目，不碰别的用例留下的行。
+    owner, project = f"u-{pipeline_state}", f"proj-{pipeline_state}"
+    with psycopg.connect(reconcile_dsn, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, role) VALUES (%s, %s, %s, 'user')",
+            (owner, owner, owner),
+        )
+        conn.execute(
+            "INSERT INTO projects (id, name, owner_user_id) VALUES (%s, %s, %s)",
+            (project, project, owner),
+        )
+    parked = (datetime.now(UTC) - timedelta(minutes=3)).isoformat()
+    _seed_uncertain(reconcile_dsn, task_id, with_receipt=True, owner=owner, project=project)
+    first_frame: dict[str, Any] = {"substage": "candidates"}
+    if pipeline_state == "already-tracked":
+        first_frame.update(
+            {
+                "uncertainSince": "2026-12-30T00:00:00+00:00",
+                "uncertainTaskId": task_id,
+            }
+        )
+    detail: dict[str, Any] = {"firstFrame": first_frame}
+    if pipeline_state != "legacy":
+        detail["totalAuthorization"] = {}
+    with psycopg.connect(reconcile_dsn) as conn:
+        # 任务 3 分钟前进入待核对：两处写入待核对状态的地方都会写 completed_at。
+        conn.execute(
+            "UPDATE first_frame_tasks SET completed_at = %s WHERE id = %s",
+            (parked, task_id),
+        )
+        conn.execute(
+            "INSERT INTO replica_pipeline_tasks "
+            "(id,owner_user_id,project_id,platform,video_id,request_hash,status,stage,"
+            "idempotency_key,next_poll_at,first_frame_task_id,stage_detail) "
+            "VALUES (%s,%s,%s,'upload','asset','hash','FIRST_FRAMING',"
+            "'first_frame',%s,now(),%s,%s)",
+            (pipeline_id, owner, project, f"ik-{pipeline_id}", task_id, json.dumps(detail)),
+        )
+        before = conn.execute(
+            "SELECT updated_at FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+        ).fetchone()[0]
+    stub["provider"] = _StubProvider("failure")
+
+    response = client.post(f"/api/control/first-frame-tasks/{task_id}/reconcile")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["result"] == "FAILED"
+    with psycopg.connect(reconcile_dsn) as conn:
+        row = conn.execute(
+            "SELECT stage_detail, updated_at FROM replica_pipeline_tasks WHERE id = %s",
+            (pipeline_id,),
+        ).fetchone()
+        conn.execute("DELETE FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,))
+    # 替流水线记的是内部标记，不算流水线自己走了一步：updated_at 不动（流水线消费
+    # 标记时才刷新），免得牵动按 updated_at 比较的标题优先级之类的口径。
+    assert row[1] == before
+    stored = row[0]["firstFrame"]
+    if pipeline_state == "unseen":
+        assert stored == {
+            "substage": "candidates",
+            "uncertainSince": parked,
+            "uncertainTaskId": task_id,
+        }
+    elif pipeline_state == "already-tracked":
+        assert stored == {
+            "substage": "candidates",
+            "uncertainSince": "2026-12-30T00:00:00+00:00",
+            "uncertainTaskId": task_id,
+        }
+    else:
+        assert stored == {"substage": "candidates"}
 
 
 def test_reconcile_route_fails_dead_provider_task(api, reconcile_dsn: str) -> None:

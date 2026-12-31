@@ -69,6 +69,7 @@ import {
   taskBackendId,
   taskHasDeliverable,
   taskIsActive,
+  taskNeedsCustomer,
   taskNeedsRefresh,
 } from "./taskResults";
 import type {
@@ -144,11 +145,80 @@ const statusIcons: Record<StudioTask["status"], string> = {
   cancelled: "close",
 };
 
+/** 一键复刻里轮到客户操作的三种等待：机器已停，客户不动就一直等。
+ * 状态标签与任务详情的说明共用这一份。 */
+const pendingActionCopy: Record<
+  NonNullable<StudioTask["pendingAction"]>,
+  { label: string; button: string; hint: string }
+> = {
+  first_frame_choice: {
+    label: "待你选择首帧",
+    button: "去选择首帧",
+    hint: "候选首帧已生成，在下方选定一张后自动继续；处理前任务不会继续，也不会新增扣费。",
+  },
+  storyboard_review: {
+    label: "待你确认分镜",
+    button: "去确认分镜",
+    hint: "分镜一致性校验未通过，去原项目修正并保存后自动继续。",
+  },
+  confirm_quote: {
+    label: "待你确认费用",
+    button: "去确认费用",
+    hint: "核对本次生成费用并确认后才会开始生成。",
+  },
+};
+
+function taskHasFirstFrameCandidates(task: StudioTask) {
+  return Boolean(task.firstFrame?.candidateAssetIds?.length);
+}
+
+/** 等选首帧分两种：候选还在，请客户选定；候选已随人物或源画面变化整体失效，
+ * 没有图可选，只能去原项目重新生成。把后者也说成「选定一张」会把客户引向死路
+ * （评审 F13）；消息中心与超时告警用的是同一口径。 */
+function pendingActionHint(task: StudioTask) {
+  const pending = task.pendingAction;
+  if (!pending) return undefined;
+  if (pending === "first_frame_choice" && !taskHasFirstFrameCandidates(task))
+    return "人物或源画面已更新，之前的候选不再可用。请打开原项目重新生成首帧并选定，选定后自动继续；处理前任务不会继续，也不会新增扣费。";
+  return pendingActionCopy[pending].hint;
+}
+
+function pendingActionButton(task: StudioTask) {
+  if (
+    task.pendingAction === "first_frame_choice" &&
+    !taskHasFirstFrameCandidates(task)
+  )
+    return "去重新生成首帧";
+  return task.pendingAction ? pendingActionCopy[task.pendingAction].button : "";
+}
+
+/** 任务详情内嵌的处理卡片（选首帧 / 确认分镜 / 确认费用都在它上面操作）直接按这条
+ * 流水线编号读取，不按来源找回：同一来源先后有两条流水线时，按来源找回可能拿到
+ * 另一条，客户会在 A 的详情里操作 B（评审 R2-03）。 */
+function embeddedReplicaTarget(task: StudioTask) {
+  if (task.backendKind !== "replica_pipeline" || !task.pendingAction)
+    return undefined;
+  const pipelineId = task.backendId ?? task.id;
+  return {
+    pipelineId,
+    // 卡片只需要视频的标识做 key；项目与已导入素材供「打开原项目」拼草稿。
+    video: { id: pipelineId, title: task.title },
+    uploadedSource:
+      task.projectId && task.sourceAssetId
+        ? { projectId: task.projectId, assetId: task.sourceAssetId }
+        : undefined,
+  };
+}
+
 function Status({ task, withIcon }: { task: StudioTask; withIcon?: boolean }) {
+  const pending = task.pendingAction;
   return (
     <span className={`studio-status studio-status--${task.status}`}>
-      {withIcon && <Icon name={statusIcons[task.status]} size={16} />}
-      {replicaDeliverySyncLabel(task) ?? statusNames[task.status]}
+      {withIcon && (
+        <Icon name={pending ? "warning" : statusIcons[task.status]} size={16} />
+      )}
+      {replicaDeliverySyncLabel(task) ??
+        (pending ? pendingActionCopy[pending].label : statusNames[task.status])}
       {task.progress !== undefined && task.status === "running"
         ? ` ${task.progress}%`
         : ""}
@@ -263,6 +333,10 @@ function WorkbenchWorks() {
     )
     .slice(0, 3);
   const active = data.tasks.filter(taskNeedsRefresh);
+  // 「N 个任务进行中」只数机器真的在跑的：轮到客户操作的复刻仍要轮询刷新（在 active
+  // 里），但机器已停，不算进行中——否则同一首页一边说「1 个任务进行中」、一边说
+  // 「生成中 0 · 排队 0 · 有任务待你处理」（评审 R6-05，F07 的另一半）。
+  const inFlight = data.tasks.filter(taskIsActive).length;
   const thumbnailIds = work
     .flatMap((task) => (task.resultId && !task.poster ? [task.resultId] : []))
     .sort()
@@ -340,7 +414,7 @@ function WorkbenchWorks() {
         <>
           <p className="studio-works-summary">
             最近 {work.length} 条成片记录
-            {active.length ? ` · ${active.length} 个任务进行中` : ""}
+            {inFlight ? ` · ${inFlight} 个任务进行中` : ""}
           </p>
           <div className="studio-works-grid">
             {work.map((task) => {
@@ -438,18 +512,33 @@ function WorkbenchWorks() {
           onClick={() => navigate("tasks")}
         >
           <span>
-            生成中 {active.filter((task) => task.status === "running").length}
+            生成中{" "}
+            {
+              active.filter(
+                (task) => task.status === "running" && !task.pendingAction,
+              ).length
+            }
             {" · "}
             排队 {active.filter((task) => task.status === "queued").length}
-            {active.some((task) => task.status === "uncertain") &&
-              " · 有任务待核对"}
+            {active.some(
+              (task) => task.status === "uncertain" && !task.pendingAction,
+            ) && " · 有任务待核对"}
+            {active.some((task) => task.pendingAction) && " · 有任务待你处理"}
           </span>
-          {active.slice(0, 2).map((task) => (
-            <span key={task.id} className="studio-home-progress-item">
-              <span title={task.title}>{task.title}</span>
-              <Status task={task} />
-            </span>
-          ))}
+          {/* 轮到客户操作的排在前面：横幅只放两条，被挤出去就等于没提醒。 */}
+          {[...active]
+            .sort(
+              (left, right) =>
+                Number(Boolean(right.pendingAction)) -
+                Number(Boolean(left.pendingAction)),
+            )
+            .slice(0, 2)
+            .map((task) => (
+              <span key={task.id} className="studio-home-progress-item">
+                <span title={task.title}>{task.title}</span>
+                <Status task={task} />
+              </span>
+            ))}
           <Icon name="chevron" />
         </button>
       ) : null}
@@ -1366,7 +1455,12 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
     for (const task of data.tasks) {
       const state = task.status;
       if (taskIsActive(task)) byStatus.active.push(task);
-      else if (state === "failed" || state === "uncertain")
+      // 轮到客户操作的复刻机器已停：归「待处理」，不占「进行中」。
+      else if (
+        state === "failed" ||
+        state === "uncertain" ||
+        taskNeedsCustomer(task)
+      )
         byStatus.attention.push(task);
       else if (state === "completed" || state === "partial")
         byStatus.completed.push(task);
@@ -2159,10 +2253,23 @@ export function TaskDetailPage() {
   // 不能只认「已完成」，否则已付费的成片在详情页不可见。
   const taskDeliverable = task ? taskHasDeliverable(task) : false;
   const oralLink = !review && (task?.directOralResult || task?.retryAction);
-  const showFirstFrameComparisonFirst =
+  // 轮到客户操作时把处理卡片直接嵌进详情：选首帧、确认分镜、确认费用都在这张
+  // 卡片上完成。此前详情按钮跳到的是手动的复刻页，那里没有在途任务的处理入口
+  // （评审 F06）。卡片按这条任务的流水线编号读取；审核模式与已有成片时不嵌，
+  // 退回到只带跳转按钮的入口。
+  const replicaSource =
     task?.backendKind === "replica_pipeline" &&
-    task.status === "failed" &&
+    task.pendingAction &&
+    !review &&
+    !taskDeliverable
+      ? embeddedReplicaTarget(task)
+      : undefined;
+  const showFirstFrameComparisonFirst =
+    !replicaSource &&
+    task?.backendKind === "replica_pipeline" &&
     !taskDeliverable &&
+    // 等客户选首帧时也把候选摆出来：详情页是消息中心与首页横幅的落点。
+    (task.status === "failed" || task.pendingAction === "first_frame_choice") &&
     Boolean(
       task.sourceFrameAssetId || task.firstFrame?.candidateAssetIds?.length,
     );
@@ -2224,6 +2331,26 @@ export function TaskDetailPage() {
       deliverySyncLabel ||
       (task.backendStatus === "NEEDS_REVIEW_SETTLED" &&
         task.canRegenerate === false));
+  const openReplicaProject = (target: StudioTask) => {
+    if (!target.projectId || !target.sourceAssetId) return;
+    // 与爆款详情的同名入口同一写法：当前草稿已是这个项目就沿用，否则新建草稿。
+    // 就地改当前草稿会把别的项目已改写的文案和首帧字段带进原项目。复刻页是手动
+    // 工作台，没有在途任务的处理卡片——轮到客户操作的任务在详情里内嵌处理卡片，
+    // 这里只在缺来源信息、卡片嵌不进来时作为兜底入口。
+    const projectId = target.projectId;
+    const sourceAssetId = target.sourceAssetId;
+    navigate("replica", {
+      draft:
+        state.draft.projectId === projectId
+          ? state.draft
+          : {
+              ...createDraft(),
+              projectId,
+              sourceId: sourceAssetId,
+              sourceAssetId,
+            },
+    });
+  };
   const info = [
     ["任务类型", task.type],
     [
@@ -2395,21 +2522,31 @@ export function TaskDetailPage() {
       <p>
         {task.submissionUncertain
           ? `${task.progressLabel}。已保留原任务，核对期间无需重复提交。`
-          : task.status === "partial"
-            ? `本批已有 ${task.deliverableCount ?? 0} 条成片可查看，其余未生成成功，失败部分暂扣的积分会自动退回。`
-            : task.status === "uncertain" &&
-                taskDeliverable &&
-                !deliverySyncLabel
-              ? "已生成的成片可正常查看；其余任务的提交结果待核对，暂扣的积分会在核对后结算或退回。"
-              : taskDeliverable
-                ? "作品已生成完成，可查看与管理生成结果"
-                : "任务状态实时以服务端记录为准"}
+          : task.pendingAction
+            ? pendingActionHint(task)
+            : task.status === "partial"
+              ? `本批已有 ${task.deliverableCount ?? 0} 条成片可查看，其余未生成成功，失败部分暂扣的积分会自动退回。`
+              : task.status === "uncertain" &&
+                  taskDeliverable &&
+                  !deliverySyncLabel
+                ? "已生成的成片可正常查看；其余任务的提交结果待核对，暂扣的积分会在核对后结算或退回。"
+                : taskDeliverable
+                  ? "作品已生成完成，可查看与管理生成结果"
+                  : "任务状态实时以服务端记录为准"}
       </p>
       <div className="studio-result-grid">
         {oralLink ? (
           <OralResultLink key={previewContextKey} task={task} />
         ) : showFirstFrameComparisonFirst ? (
           <ReplicaCandidateGallery task={task} />
+        ) : replicaSource ? (
+          <AdaptiveReplicaControl
+            key={`${user.id}:${replicaSource.pipelineId}`}
+            video={replicaSource.video}
+            uploadedSource={replicaSource.uploadedSource}
+            presentation="detail"
+            targetPipelineId={replicaSource.pipelineId}
+          />
         ) : (
           <Media
             asset={
@@ -2495,7 +2632,7 @@ export function TaskDetailPage() {
             </Hint>
           </Panel>
         )}
-        {!showFirstFrameComparisonFirst && (
+        {!showFirstFrameComparisonFirst && !replicaSource && (
           <ReplicaCandidateGallery task={task} />
         )}
         {!oralLink && (
@@ -2572,6 +2709,7 @@ export function TaskDetailPage() {
             )}
             <Hint>进入发布管理仅创建发布草稿，不会自动发布。</Hint>
             {task.status === "uncertain" &&
+              !task.pendingAction &&
               !task.retryAction &&
               !deliverySyncLabel && (
                 <Button
@@ -2589,30 +2727,24 @@ export function TaskDetailPage() {
                   核对任务状态
                 </Button>
               )}
-            {task.status === "failed" &&
+            {/* 处理卡片已经嵌在详情里时不再给跳转按钮：同一件事只留一个入口。 */}
+            {!replicaSource &&
+              task.pendingAction &&
               task.backendKind === "replica_pipeline" &&
               task.projectId &&
               task.sourceAssetId && (
                 <Button
-                  onClick={() => {
-                    // 与爆款详情的同名入口同一写法：当前草稿已是这个项目就沿用，
-                    // 否则新建草稿。就地改当前草稿会把别的项目已改写的文案和
-                    // 首帧字段带进原项目。
-                    const projectId = task.projectId as string;
-                    const sourceAssetId = task.sourceAssetId;
-                    navigate("replica", {
-                      draft:
-                        state.draft.projectId === projectId
-                          ? state.draft
-                          : {
-                              ...createDraft(),
-                              projectId,
-                              sourceId: sourceAssetId,
-                              sourceAssetId,
-                            },
-                    });
-                  }}
+                  variant="primary"
+                  onClick={() => openReplicaProject(task)}
                 >
+                  {pendingActionButton(task)}
+                </Button>
+              )}
+            {task.status === "failed" &&
+              task.backendKind === "replica_pipeline" &&
+              task.projectId &&
+              task.sourceAssetId && (
+                <Button onClick={() => openReplicaProject(task)}>
                   打开原项目继续
                 </Button>
               )}

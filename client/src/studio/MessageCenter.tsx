@@ -111,6 +111,7 @@ function iconFor(item: StudioMessage): string {
   if (item.kind === "analysis") return "folder";
   if (item.kind === "collection") return "download";
   if (item.kind === "publish") return "upload";
+  if (item.kind === "replica_first_frame_choice") return "image";
   return "video";
 }
 
@@ -338,15 +339,20 @@ export function MessageCenter() {
     if (!item.action) return;
     setOpen(false);
     if (item.action.kind === "task") {
+      // 任务详情按「类型 + 后端编号」路由：一键复刻的编号就是流水线编号，
+      // 归到视频批次会找不到任务。
+      const taskKind =
+        item.action.task_kind === "oral_task"
+          ? "oral_task"
+          : item.action.task_kind === "replica_pipeline"
+            ? "replica_pipeline"
+            : "generation_batch";
       navigate("task-detail", {
         selectedTaskId:
-          item.action.task_kind === "oral_task"
+          taskKind === "oral_task"
             ? `oral-${item.action.task_id ?? ""}`
             : (item.action.task_id ?? ""),
-        selectedTaskKind:
-          item.action.task_kind === "oral_task"
-            ? "oral_task"
-            : "generation_batch",
+        selectedTaskKind: taskKind,
         selectedTaskBackendId: item.action.task_id ?? "",
         returnTo: "tasks",
       });
