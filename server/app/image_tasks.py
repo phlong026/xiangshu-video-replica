@@ -353,6 +353,13 @@ def _load_first_frame_checkpoint_candidates(
     return loaded
 
 
+def _normalize_retry_guidance(value: object) -> str | None:
+    """质检修正要求只认非空白：空串、纯空白与缺省都是「没有要求」。"""
+    if isinstance(value, str):
+        return value.strip() or None
+    return None
+
+
 def _frame_parameters(payload: dict[str, Any]) -> dict[str, Any]:
     # 升级前未启用的参数没有入指纹。受理、续跑与重试均按原规则重建。
     params = {
@@ -420,8 +427,7 @@ def enqueue_first_frame_task(
     # 质检修正要求只认非空白：生成计划把空串归一成「没有要求」，请求参数若原样带上
     # 空串，同一份提示词会算出两个请求哈希，失败前驱与幂等重放都对不上（评审 R3-05）。
     # 在入口归一，请求参数、生成计划与落库的 request_json 拿到的都是同一个值。
-    if isinstance(retry_guidance, str):
-        retry_guidance = retry_guidance.strip() or None
+    retry_guidance = _normalize_retry_guidance(retry_guidance)
     # Authorization must precede the idempotent replay lookup. Otherwise an
     # unrelated user who guesses a project/key pair can observe another
     # account's durable task without entering the normal preparation path.
@@ -476,6 +482,14 @@ def enqueue_first_frame_task(
         if stored_payload.get("shot_card_version_id") != shot_card_version_id:
             raise _task_error(
                 409, "FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT", "分镜版本已变化，请重新提交。"
+            )
+        # 修正要求单独比：没有要求的请求不写这个键，下面按「本次请求的键」逐个比对会
+        # 漏掉「原先有要求、这次取消」的方向（评审 R4-06）。空白视同没有要求。
+        if _normalize_retry_guidance(stored_payload.get("retry_guidance")) != retry_guidance:
+            raise _task_error(
+                409,
+                "FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT",
+                "生成参数已经变化，请重新提交。",
             )
         if canonical_request_hash(stored_parameters) != canonical_request_hash(request_parameters):
             raise _task_error(

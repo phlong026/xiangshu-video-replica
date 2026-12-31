@@ -1111,6 +1111,16 @@ def _first_frame_candidates(
     authorized = has_total_authorization(detail)
     if status == "SUBMISSION_UNCERTAIN" and authorized:
         # 只观察原任务；核对已有回执后仍沿用这一次总价授权，不新建候选。
+        if isinstance(first_frame.get("review"), dict) and not rp.first_frame_wait_is_temporary(
+            first_frame
+        ):
+            # 升级前（观察期满直接转人工、不带来源的版本）留下的等待：任务还在待核对的
+            # 等待只可能是观察超时写下的——真正的转人工，任务早已终态。首轮轮询补上临时
+            # 来源与起点，之后按临时等待处理；否则管理员恢复核对后会被下面的短路当成
+            # 「已转人工」，新终态永远不裁决（评审 R4-05）。
+            first_frame["reviewReason"] = rp.FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT
+            _mark_first_frame_review_since(first_frame)
+            _save_stage_detail(conn, lease.id, detail)
         return _observe_uncertain_first_frame(
             conn, lease, detail, first_frame, task_id=str(task_id)
         )
@@ -1125,6 +1135,21 @@ def _first_frame_candidates(
         first_frame.pop("review", None)
         first_frame.pop("reviewReason", None)
         first_frame["uncertainWaitResolvedSince"] = first_frame.pop("reviewSince", None)
+        # 临时等待期间任务若再次进入待核对，第二轮观察的起点随本轮一起结束。
+        first_frame.pop("uncertainSince", None)
+        first_frame.pop("uncertainTaskId", None)
+        _save_stage_detail(conn, lease.id, detail)
+    elif (
+        authorized
+        and not isinstance(first_frame.get("review"), dict)
+        and first_frame.get("uncertainTaskId") == task_id
+        and isinstance(first_frame.get("uncertainSince"), str)
+    ):
+        # 观察窗口内就被管理员核对恢复（没等到观察期满，所以没有临时等待）：这一轮裁决
+        # 同样接在待核对之后，起点取进入待核对的时刻——客户在这期间做过的人工确认要
+        # 先采纳，付费任务没有重试机会时带着已有候选转人工（评审 R3-01 / R3-02）。
+        first_frame["uncertainWaitResolvedSince"] = first_frame.pop("uncertainSince")
+        first_frame.pop("uncertainTaskId", None)
         _save_stage_detail(conn, lease.id, detail)
     if status in {"PENDING", "RUNNING"}:
         return WAITING
@@ -1217,6 +1242,10 @@ def _observe_uncertain_first_frame(
     first_frame.pop("uncertainTaskId", None)
     _save_stage_detail(conn, lease.id, detail)
     # 等待期满：之前已有候选就让客户从现有候选里选，一张都没有只能明确失败。
+    # 客户在观察期间已经做过有效的人工确认时，这一步会直接采纳并推进（既有行为）：
+    # 客户明明选了图，不该再等管理员核对。没有确认才登记临时等待；临时等待期间再做
+    # 的确认，下一次观察期满同样在这里采纳——临时等待只是不提醒客户去选，不是不认
+    # 客户的选择（评审 R4-02，按决策保留）。
     if isinstance(first_frame.get("candidatesVersionId"), str):
         return _ask_human_to_choose_first_frame(
             conn, lease, detail, first_frame, uncertain_timeout=True
@@ -1620,31 +1649,42 @@ def _first_frame_wait_is_expired(first_frame: dict[str, object]) -> bool:
     )
 
 
+def _utc_moment(value: object) -> datetime | None:
+    """库里的时刻 → 带时区的 datetime：``versions.created_at`` 这类列是文本型的 UTC 字面量，
+    读出来是字符串；拿不到或解析不了返回 None。"""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
 def _human_first_frame_selection_since(
     conn: BusinessConnection, lease: rp.ReplicaPipelineLease, detail: dict[str, object], since: str
 ) -> BusinessRow | None:
     """客户在 ``since`` 之后做出的、对当前输入仍然有效的人工确认；没有则返回 None。
 
     只认等待开始之后的确认：更早的人工确认（比如上一段等待里选的、后来输入变了）
-    按既有裁决处理，不借这次恢复翻出来。
+    按既有裁决处理，不借这次恢复翻出来。确认时间是数据库写的文本（评审 R4-01：
+    只认 datetime 会让真实库里的确认永远不被采纳）。
     """
-    try:
-        started = datetime.fromisoformat(since)
-    except ValueError:
+    started = _utc_moment(since)
+    if started is None:
         return None
     selection = _current_human_first_frame_selection(conn, lease, detail)
     if selection is None:
         return None
     try:
-        created = selection["created_at"]
+        created = _utc_moment(selection["created_at"])
     except (IndexError, KeyError):
         return None
-    if not isinstance(created, datetime):
+    if created is None:
         return None
-    if started.tzinfo is None:
-        started = started.replace(tzinfo=UTC)
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=UTC)
     return selection if created >= started else None
 
 

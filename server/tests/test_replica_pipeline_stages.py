@@ -30,7 +30,7 @@ from pg_test_kit import (
 
 from app import replica_pipeline as rp
 from app import replica_pipeline_stages as stages
-from app.db_portable import BusinessConnection
+from app.db_portable import BusinessConnection, BusinessRow
 from app.replica_pipeline_confirm import freeze_confirm_quote as real_freeze_confirm_quote
 from app.replica_pipeline_stages import _version_payload as real_version_payload
 from app.replica_pipeline_stages import _video_duration_ms as real_video_duration_ms
@@ -3608,24 +3608,64 @@ def test_authorized_first_frame_resumed_paid_failure_without_candidates_still_fa
     assert result.kind == "failed"
 
 
+def _record_human_pick_in_database(
+    biz: BusinessConnection, *, slot: str, asset_id: str, minutes_ago: int
+) -> BusinessRow:
+    """客户在原项目确认首帧：写一条真实的确认版本，不桩版本读取。
+
+    确认时间由数据库生成——``versions.created_at`` 是 text 列，读出来是文本型的 UTC
+    字面量（评审 R4-01：只认 datetime 的实现会让真实库里的确认永远不被采纳）。
+    ``minutes_ago`` 把它拨到几分钟前。
+    """
+    from app.analysis import insert_version
+
+    project_id, user_id = f"p-{slot}", f"u-{slot}"
+    biz.execute(
+        "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
+        "content_type, created_by_user_id) VALUES (%s, %s, 'first_frame', %s, 'test-hash', "
+        "10, 'image/png', %s) ON CONFLICT (id) DO NOTHING",
+        (asset_id, project_id, f"local://test/{asset_id}", user_id),
+    )
+    selection = insert_version(
+        biz,
+        project_id=project_id,
+        asset_id=asset_id,
+        kind="first_frame_selection",
+        created_by_user_id=user_id,
+        payload={
+            "review_mode": "HUMAN_CONFIRMATION",
+            "first_frame_candidates_version_id": "ffc-1",
+            "first_frame_asset_id": asset_id,
+            "reviewed_by_user_id": user_id,
+        },
+    )
+    biz.execute(
+        "UPDATE versions SET created_at = "
+        "(clock_timestamp() - (%s * interval '1 minute'))::text WHERE id = %s",
+        (minutes_ago, selection["id"]),
+    )
+    return selection
+
+
 @pytest.mark.parametrize("picked_during_wait", [True, False])
 def test_authorized_first_frame_resumed_after_watch_timeout_adopts_choice_made_while_waiting(
     biz: BusinessConnection,
     _stub_domains: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
     picked_during_wait: bool,
 ) -> None:
     """客户在临时等待期间选了图：管理员恢复核对后，哪怕这张其实出图成功且能通过质检，
     也先采纳客户的选择，不再自动改选或追加生成（评审 R3-02）。等待开始之前的旧确认
-    不借这次恢复翻出来，照常裁决。"""
+    不借这次恢复翻出来，照常裁决。确认时间按真实库读出来的文本解析（评审 R4-01）。"""
     slot = f"ff-resumed-picked-{picked_during_wait}"
     pipeline_id = _park_paid_candidate_until_watch_expires(biz, _stub_domains, slot=slot, number=2)
-    wait_since = datetime.fromisoformat(_first_frame_detail(biz, pipeline_id)["reviewSince"])
-    selection = _human_first_frame_selection(slot, asset_id="paid-1", version_id="ffc-1")
-    selection["created_at"] = wait_since + (
-        timedelta(minutes=30) if picked_during_wait else -timedelta(minutes=30)
+    pick_id = f"pick-{slot}"
+    selection = _record_human_pick_in_database(
+        biz, slot=slot, asset_id=pick_id, minutes_ago=0 if picked_during_wait else 30
     )
-    monkeypatch.setattr(stages, "latest_version", lambda *_args: selection)
+    stored = biz.execute(
+        "SELECT created_at FROM versions WHERE id = %s", (selection["id"],)
+    ).fetchone()
+    assert isinstance(stored["created_at"], str)
     _candidate_succeeded(_stub_domains, 2, [{"asset_id": "paid-2", "quality": {"passed": True}}])
     _stub_domains["sub_status"][("first_frame_tasks", "ff-2")] = (
         "SUCCEEDED",
@@ -3644,12 +3684,197 @@ def test_authorized_first_frame_resumed_after_watch_timeout_adopts_choice_made_w
     assert "uncertainWaitResolvedSince" not in first_frame
     assert _stub_domains["first_frame_enqueue_count"] == 2
     if picked_during_wait:
-        assert first_frame["firstFrameAssetId"] == "paid-1"
-        assert first_frame["firstFrameSelectionVersionId"] == "sel-paid-1"
+        assert first_frame["firstFrameAssetId"] == pick_id
+        assert first_frame["firstFrameSelectionVersionId"] == selection["id"]
         assert "first_frame_confirm_kwargs" not in _stub_domains
     else:
         assert first_frame["firstFrameAssetId"] == "paid-2"
         assert _stub_domains["first_frame_confirm_kwargs"]["first_frame_asset_id"] == "paid-2"
+
+
+@pytest.mark.parametrize("picked_before_expiry", [True, False], ids=["picked-in-watch", "none"])
+def test_authorized_first_frame_watch_expiry_adopts_a_choice_made_while_uncertain(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], picked_before_expiry: bool
+) -> None:
+    """观察期满那一刻，客户在观察期间已经选了图就直接采纳并推进——客户明明选了图，不该
+    再等管理员核对（既有行为，评审 R4-02 按决策保留）；没选才登记临时等待，临时等待
+    期间再选的，下一次观察期满同样采纳，始终没选就一直是临时等待、不入队也不采纳。"""
+    slot = f"ff-expiry-pick-{picked_before_expiry}"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    pick_id = f"pick-{slot}"
+    _stub_domains["current_first_frame_candidates"] = {
+        "id": "ffc-1",
+        "payload_json": json.dumps({"candidates": _rejected_pool(1)}),
+    }
+    _candidate_succeeded(_stub_domains, 1, _rejected_pool(1))
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    _park_first_frame_task_as_uncertain(_stub_domains, number=2)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    if picked_before_expiry:
+        _record_human_pick_in_database(biz, slot=slot, asset_id=pick_id, minutes_ago=0)
+    _rewind_uncertain_since(biz, pipeline_id, hours=3)
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    if picked_before_expiry:
+        assert result.kind == "advanced"
+        first_frame = _first_frame_detail(biz, pipeline_id)
+        assert first_frame["firstFrameAssetId"] == pick_id
+        assert "review" not in first_frame
+        assert _stub_domains["first_frame_enqueue_count"] == 2
+        return
+    # 没选：登记临时等待；再过一轮观察期还是没选，仍是临时等待，不入队、不推进。
+    assert result.kind == "waiting"
+    assert rp.first_frame_wait_is_temporary(_first_frame_detail(biz, pipeline_id))
+    _release_for_next_round(biz, pipeline_id)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    _rewind_uncertain_since(biz, pipeline_id, hours=3)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    row = biz.execute(
+        "SELECT status FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row["status"] == rp.STATUS_FIRST_FRAMING
+    assert _stub_domains["first_frame_enqueue_count"] == 2
+    # 临时等待期间客户在原项目选了图：下一次观察期满就采纳，不用等管理员。
+    _release_for_next_round(biz, pipeline_id)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    _record_human_pick_in_database(biz, slot=slot, asset_id=pick_id, minutes_ago=0)
+    _rewind_uncertain_since(biz, pipeline_id, hours=3)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "advanced"
+    first_frame = _first_frame_detail(biz, pipeline_id)
+    assert first_frame["firstFrameAssetId"] == pick_id
+    assert "reviewReason" not in first_frame
+    assert _stub_domains["first_frame_enqueue_count"] == 2
+
+
+@pytest.mark.parametrize("outcome", ["picked", "passed", "paid_final_failure", "running"])
+def test_authorized_first_frame_reconciled_within_the_watch_window_resumes_the_same_way(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], outcome: str
+) -> None:
+    """观察窗口内就被管理员核对恢复（没等到观察期满，没有临时等待）：这一轮裁决同样按
+    「接在待核对之后」处理——客户在待核对期间选了图先采纳；没选就照常裁决，付费候选
+    恢复成没有重试机会的失败时带着已有候选转人工（评审 R3-01 / R3-02 的另一半）。"""
+    slot = f"ff-in-window-{outcome}"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    pick_id = f"pick-{slot}"
+    _stub_domains["current_first_frame_candidates"] = {
+        "id": "ffc-1",
+        "payload_json": json.dumps({"candidates": _rejected_pool(1)}),
+    }
+    _candidate_succeeded(_stub_domains, 1, _rejected_pool(1))
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    _park_first_frame_task_as_uncertain(_stub_domains, number=2)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    if outcome == "picked":
+        _record_human_pick_in_database(biz, slot=slot, asset_id=pick_id, minutes_ago=0)
+        _candidate_succeeded(
+            _stub_domains, 2, [{"asset_id": "paid-2", "quality": {"passed": True}}]
+        )
+        _stub_domains["sub_status"][("first_frame_tasks", "ff-2")] = (
+            "SUCCEEDED",
+            {"result_version_id": "ffc-2", "error_code": None, "retryable": 0},
+        )
+    elif outcome == "passed":
+        _candidate_succeeded(
+            _stub_domains, 2, [{"asset_id": "paid-2", "quality": {"passed": True}}]
+        )
+        _stub_domains["sub_status"][("first_frame_tasks", "ff-2")] = (
+            "SUCCEEDED",
+            {"result_version_id": "ffc-2", "error_code": None, "retryable": 0},
+        )
+    elif outcome == "paid_final_failure":
+        _stub_domains["sub_status"][("first_frame_tasks", "ff-2")] = (
+            "FAILED",
+            dict(_FINAL_FAILURE),
+        )
+    else:
+        _stub_domains["sub_status"][("first_frame_tasks", "ff-2")] = ("RUNNING", {})
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    first_frame = _first_frame_detail(biz, pipeline_id)
+    assert "uncertainSince" not in first_frame
+    assert "uncertainTaskId" not in first_frame
+    assert _stub_domains["first_frame_enqueue_count"] == 2
+    if outcome == "running":
+        # 重新在途：标记留到这一轮裁决真正发生，期间不投影待办。
+        assert result.kind == "waiting"
+        assert isinstance(first_frame["uncertainWaitResolvedSince"], str)
+        assert "review" not in first_frame
+        return
+    assert "uncertainWaitResolvedSince" not in first_frame
+    if outcome == "picked":
+        assert result.kind == "advanced"
+        assert first_frame["firstFrameAssetId"] == pick_id
+        assert "first_frame_confirm_kwargs" not in _stub_domains
+    elif outcome == "passed":
+        assert result.kind == "advanced"
+        assert first_frame["firstFrameAssetId"] == "paid-2"
+    else:
+        assert result.kind == "waiting"
+        assert first_frame["review"]["assetIds"] == ["paid-1"]
+        assert "reviewReason" not in first_frame
+
+
+def test_authorized_first_frame_legacy_watch_wait_without_reason_becomes_temporary(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """升级前（观察期满直接转人工、不带来源的版本）留下的等待：任务还在待核对的等待
+    只可能是观察超时写下的，首轮轮询补上临时来源，之后按临时等待处理——否则管理员
+    恢复核对后会被「已转人工」的短路拦住，新终态永远不裁决（评审 R4-05）。"""
+    slot = "ff-legacy-watch-wait"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    _stub_domains["current_first_frame_candidates"] = {
+        "id": "ffc-1",
+        "payload_json": json.dumps({"candidates": _rejected_pool(1)}),
+    }
+    _candidate_succeeded(_stub_domains, 1, _rejected_pool(1))
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    _park_first_frame_task_as_uncertain(_stub_domains, number=2)
+    row = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    legacy = row["stage_detail"]["firstFrame"]
+    # 旧版本观察期满后写下的等待：有 review，没有来源、没有起点，观察标记也已清掉。
+    legacy["review"] = {"candidatesVersionId": "ffc-1", "assetIds": ["paid-1"]}
+    legacy.pop("uncertainSince", None)
+    legacy.pop("uncertainTaskId", None)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(row["stage_detail"]), pipeline_id),
+    )
+
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+
+    first_frame = _first_frame_detail(biz, pipeline_id)
+    assert rp.first_frame_wait_is_temporary(first_frame)
+    assert isinstance(first_frame["reviewSince"], str)
+    assert _stub_domains["first_frame_enqueue_count"] == 2
+    # 真正的转人工（任务早已终态）不受影响：不会被补成临时等待。
+    _release_for_next_round(biz, pipeline_id)
+    _stub_domains["sub_status"][("first_frame_tasks", "ff-2")] = (
+        "FAILED",
+        dict(_FINAL_FAILURE),
+    )
+    row = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    row["stage_detail"]["firstFrame"]["reviewReason"] = None
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(row["stage_detail"]), pipeline_id),
+    )
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    observed = _first_frame_detail(biz, pipeline_id)
+    assert not rp.first_frame_wait_is_temporary(observed)
+    assert observed["reviewReason"] is None
 
 
 def test_authorized_first_frame_pass_resets_structural_streak(

@@ -641,11 +641,37 @@ def test_pipeline_temporary_wait_after_watch_timeout_is_never_a_customer_todo(
         # 摘要也不按临时等待摆候选。
         assert not gap.get("firstFrame", {}).get("candidates"), status
 
+    # 流水线跑过恢复那一轮、任务重新在途：临时等待已清，裁决标记只留在库里，详情对外
+    # 一概不给（评审 R4-03）。
+    row = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    resumed = row["stage_detail"]["firstFrame"]
+    resumed["uncertainWaitResolvedSince"] = resumed.pop("reviewSince")
+    resumed.pop("review", None)
+    resumed.pop("reviewReason", None)
+    resumed["candidateGuidance"] = "修正要求原文"
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(row["stage_detail"]), pipeline_id),
+    )
+    set_task_status("PENDING")
+    after_resume = payload()
+    assert "needsAction" not in after_resume
+    exposed = after_resume["stageDetail"]["firstFrame"]
+    assert not (
+        {"review", "reviewSince", "reviewReason", "uncertainWaitResolvedSince", "candidateGuidance"}
+        & set(exposed)
+    )
+
     # 真正的裁决转人工：不带来源，这时才轮到客户。
     row = biz.execute(
         "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
     ).fetchone()
-    row["stage_detail"]["firstFrame"].pop("reviewReason")
+    row["stage_detail"]["firstFrame"] = {
+        "substage": "candidates",
+        "review": {"candidatesVersionId": "cands-1", "assetIds": ["a-1"]},
+    }
     biz.execute(
         "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
         (json.dumps(row["stage_detail"]), pipeline_id),

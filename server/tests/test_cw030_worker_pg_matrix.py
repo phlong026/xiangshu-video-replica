@@ -3537,6 +3537,76 @@ def test_first_frame_correction_changes_the_request_hash_only_when_present(pg_st
     assert hashes["plain"] == canonical_request_hash(pre_upgrade_request)
 
 
+def test_first_frame_replay_compares_the_correction_in_both_directions(pg_state, monkeypatch):
+    """同一个幂等键重放时，修正要求的有无与内容都算参数变化。「原先没有、这次有」本来
+    就查得出；「原先有、这次取消」此前漏掉——没有要求的请求不写这个键，按本次请求的
+    键逐个比对时根本没比到它，会把带要求的旧任务当成重放返回（评审 R4-06）。空白与
+    没有要求等价。"""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.image_tasks import enqueue_first_frame_task, load_image_task_actor
+
+    _seed_base(pg_state)
+
+    def plan(*args, **kwargs):
+        return SimpleNamespace(
+            source_frame_selection_version_id="source-selection",
+            source_frame_asset_id="source-asset",
+            character_inputs=SimpleNamespace(reference_asset_ids=["scene"]),
+            project_appearance=SimpleNamespace(
+                fingerprint="contract-fingerprint", source_analysis_version_id="analysis"
+            ),
+        )
+
+    monkeypatch.setattr("app.image_tasks.prepare_first_frame_generation", plan)
+    common = dict(
+        project_id="proj-1",
+        model="gpt-image-2",
+        prompt=None,
+        quantity=1,
+        character_version_id=None,
+        character_reference_selection_id=None,
+    )
+
+    def submit(key: str, guidance: str | None):
+        with pg_transaction() as raw:
+            conn = BusinessConnection.postgres(raw)
+            actor = load_image_task_actor(conn, "u1")
+            return enqueue_first_frame_task(
+                conn, actor=actor, idempotency_key=key, retry_guidance=guidance, **common
+            )
+
+    def assert_conflict(key: str, guidance: str | None) -> None:
+        with pytest.raises(HTTPException) as conflict:
+            submit(key, guidance)
+        assert conflict.value.status_code == 409
+        assert conflict.value.detail["code"] == "FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT"
+
+    with_guidance = submit("replay-with-guidance", "修正要求")
+    # 同一条要求（首尾空白不算差别）：幂等重放，返回原任务。
+    assert submit("replay-with-guidance", " 修正要求 ")["id"] == with_guidance["id"]
+    # 取消要求：参数变了，不能当成重放。
+    for guidance in (None, "", "   "):
+        assert_conflict("replay-with-guidance", guidance)
+    # 换一条要求：同样拦下。
+    assert_conflict("replay-with-guidance", "另一条修正要求")
+
+    # 反方向：原先没有要求，这次加上。
+    plain = submit("replay-plain", None)
+    assert_conflict("replay-plain", "修正要求")
+    # 升级前落库的空串（当时没有归一）：重放时视同没有要求。
+    with pg_transaction() as raw:
+        raw.execute(
+            "UPDATE first_frame_tasks SET request_json = "
+            '(request_json::jsonb || \'{"retry_guidance": ""}\'::jsonb)::text WHERE id = %s',
+            (plain["id"],),
+        )
+    assert submit("replay-plain", None)["id"] == plain["id"]
+    assert submit("replay-plain", "   ")["id"] == plain["id"]
+
+
 def test_first_frame_retry_without_correction_reuses_failed_predecessor_checkpoint(
     pg_state, monkeypatch
 ):

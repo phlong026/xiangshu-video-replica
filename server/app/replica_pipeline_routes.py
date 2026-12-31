@@ -519,16 +519,29 @@ def _pipeline_duration_seconds(row: BusinessRow, detail: dict[str, object]) -> i
     return None
 
 
+# 首帧阶段详情里只供流水线自己用的字段：裁决标记、等待来源、修正要求原文。客户详情
+# 不需要，也不该拿到（评审 R4-03）。
+_FIRST_FRAME_INTERNAL_KEYS = frozenset(
+    {"uncertainWaitResolvedSince", "reviewReason", "candidateGuidance"}
+)
+
+
 def _public_stage_detail(row: BusinessRow, detail: dict[str, object]) -> dict[str, object]:
     public = dict(detail)
     first_frame = public.get("firstFrame")
-    if isinstance(first_frame, dict) and rp.first_frame_wait_is_temporary(first_frame):
-        # 观察超时的临时等待：管理员恢复核对前选了不会被采纳，恢复后到流水线重新
-        # 裁决前也不算数——详情里不暴露 review，卡片就不摆候选；真正的裁决转人工时
-        # 会重新写回（评审 R3-02）。
-        public["firstFrame"] = {
-            key: value for key, value in first_frame.items() if key not in ("review", "reviewSince")
+    if isinstance(first_frame, dict):
+        exposed = {
+            key: value
+            for key, value in first_frame.items()
+            if key not in _FIRST_FRAME_INTERNAL_KEYS
         }
+        if rp.first_frame_wait_is_temporary(first_frame):
+            # 观察超时的临时等待：管理员恢复核对前选了不会被采纳，恢复后到流水线重新
+            # 裁决前也不算数——详情里不暴露 review，卡片就不摆候选；真正的裁决转人工时
+            # 会重新写回（评审 R3-02）。
+            exposed.pop("review", None)
+            exposed.pop("reviewSince", None)
+        public["firstFrame"] = exposed
     if row["authorized_project_id"] is None:
         for key in ("sourceAssetId", "promptVersionId", "scriptVersionId", "history"):
             public.pop(key, None)
