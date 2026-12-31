@@ -1168,10 +1168,16 @@ def list_replica_pipelines(
         scope_clauses.append("p.project_id = %s")
         scope_parameters.append(project_id)
     else:
-        hidden_ids = _hidden_replica_pipeline_ids(conn, actor.id)
-        if hidden_ids:
-            scope_clauses.append("NOT (p.id = ANY(%s))")
-            scope_parameters.append(hidden_ids)
+        # Fold preference lookup into the query to avoid an extra round-trip on polling.
+        scope_clauses.append(
+            "NOT EXISTS ("
+            "SELECT 1 FROM studio_notification_preferences pref "
+            "WHERE pref.user_id = p.owner_user_id "
+            "AND pref.prefs_json IS JSON OBJECT "
+            "AND jsonb_typeof(pref.prefs_json::jsonb -> 'hidden_replica_pipelines') = 'array' "
+            "AND (pref.prefs_json::jsonb -> 'hidden_replica_pipelines') ? p.id"
+            ")"
+        )
     clauses = list(scope_clauses)
     parameters = list(scope_parameters)
     if cursor:

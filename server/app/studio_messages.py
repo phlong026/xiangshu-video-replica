@@ -594,6 +594,9 @@ def _billing_rows(
             WHERE wt.user_id = %s
               AND wt.type IN ('CHARGE', 'SETTLE', 'RELEASE', 'REFUND', 'CONVERSION')
               AND wt.created_at >= %s
+              AND EXISTS (
+                  SELECT 1 FROM users u WHERE u.id = wt.user_id AND u.parent_user_id IS NULL
+              )
             ORDER BY {order_by}
             FETCH FIRST %s ROWS {limit_mode}
         )
@@ -945,14 +948,6 @@ def _security_messages(conn: BusinessConnection, user_id: str) -> list[_Message]
 # ---------------------------------------------------------------------------
 
 
-def _account_scope(conn: BusinessConnection, user_id: str) -> str | None:
-    """返回母账号 id：子账号（parent_user_id 非空）看到的是母账号钱包。"""
-    row = conn.execute("SELECT parent_user_id FROM users WHERE id = %s", (user_id,)).fetchone()
-    if row is None or row["parent_user_id"] is None:
-        return None
-    return str(row["parent_user_id"])
-
-
 def collect_messages(
     conn: BusinessConnection,
     *,
@@ -970,9 +965,9 @@ def collect_messages(
     messages.extend(_announcement_messages(conn, actor.id))
     if not auditor:
         messages.extend(_security_messages(conn, actor.id))
-        wallet_owner = _account_scope(conn, actor.id)
-        # 子账号共用母钱包但无权充值：账务消息只发给母账号。
-        if wallet_owner is None and preferences.billing_style != "off":
+        # 子账号共用母钱包但无权充值：账务消息只发给母账号
+        # （_billing_rows 已按 parent_user_id IS NULL 过滤）。
+        if preferences.billing_style != "off":
             billing = _billing_rows(
                 conn, actor.id, complete_days=preferences.billing_style == "daily"
             )
