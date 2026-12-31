@@ -1742,3 +1742,48 @@ def test_business_card_trend_and_csv_keep_legacy_evidence_unknown(
     )
     assert exported.status_code == 200, exported.text
     assert "毛利（分）,待核对" in exported.text and "毛利率（%）,待核对" in exported.text
+
+
+def test_financial_review_refuses_conflicting_wallets(
+    client: TestClient, admin_headers: dict[str, str], overview_pg_dsn: str
+) -> None:
+    """历史原始预占与批次所有者冲突。即使金额有快照也不能签字确认。"""
+    with psycopg.connect(overview_pg_dsn, autocommit=True) as conn:
+        oid = _billing_fact(
+            conn,
+            when_expr="now()",
+            service="oral",
+            module="oral",
+            unit="second",
+            revenue=None,
+            costs=("20",),
+            funding=[
+                {"lot_id": "tx_today_2", "credits": 10, "lot_credits": 50, "amount_fen": 50000}
+            ],
+        )
+        conn.execute(
+            "INSERT INTO wallet_transactions (id,user_id,type,available_delta,reserved_delta,"
+            "billing_operation_id,billing_round,idempotency_key) "
+            "VALUES ('review-ambiguous','cust_1','RESERVE',-10,10,%s,1,'review-ambiguous')",
+            (oid,),
+        )
+    decision = client.post(
+        f"/api/control/billing/reviews/revenue/{oid}",
+        headers={**admin_headers, "Idempotency-Key": "review-inconsistent"},
+        json={
+            "state": "verified",
+            "owner": "admin_u",
+            "next_step": "核对原订单",
+            "evidence_ref": "TEST-REVIEW-AMBIGUOUS",
+            "expected_version": 0,
+            "confirm": True,
+            "reason": "复核历史凭证",
+        },
+    )
+    assert decision.status_code == 409, decision.text
+    assert decision.json()["detail"]["code"] == "REVENUE_PROOF_REQUIRED"
+    with psycopg.connect(overview_pg_dsn) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM billing_revenue_confirmations WHERE operation_id=%s",
+            (oid,),
+        ).fetchone() == (0,)

@@ -8,8 +8,20 @@ branch_labels = None
 depends_on = None
 
 
-def _video_settlement(owner: str) -> None:
+def _video_settlement(*, frozen: bool) -> None:
     # 兼容旧版本回退，函数体与原修订保持一致。持钥人和实际出资人可能不同。
+    owner = "w.user_id"
+    correction = "coalesce(w.user_id,u.parent_user_id,o.user_id)"
+    key_column = ",api_key_id" if frozen else ""
+    if frozen:
+        # 普通流水按账本归属，API Key 流水的 user_id 是持钥人，只认同一把钥匙的冻结钱包。
+        owner = (
+            "CASE WHEN w.api_key_id IS NULL THEN w.user_id "
+            "WHEN w.api_key_id=o.api_key_id THEN o.payer_user_id END"
+        )
+        correction = (
+            f"CASE WHEN w.id IS NULL THEN coalesce(u.parent_user_id,o.user_id) ELSE {owner} END"
+        )
     op.execute(f"""
         CREATE OR REPLACE FUNCTION insert_admin_video_settlements()
         RETURNS trigger LANGUAGE plpgsql AS $$
@@ -23,10 +35,38 @@ def _video_settlement(owner: str) -> None:
               AND o.user_id IS NOT NULL AND o.service IN ('viral_detail','viral_copy');
             RETURN NULL;
         END $$;
+
+        -- 单笔流水更正经此视图重建授权键，必须和批量新增遵守同一归属规则。
+        CREATE OR REPLACE VIEW admin_video_keys AS
+        WITH resolved AS (
+            SELECT w.id AS settlement_id,o.id AS operation_id,o.service,o.source_id,
+                   {correction} AS wallet_owner_id
+            FROM billing_operations o
+            LEFT JOIN wallet_transactions w ON w.billing_operation_id=o.id AND w.type='SETTLE'
+            LEFT JOIN users u ON u.id=o.user_id
+            WHERE o.service IN ('viral_detail','viral_copy') AND o.user_id IS NOT NULL
+        ), prefixed AS (
+            SELECT *,CASE service WHEN 'viral_detail' THEN 'viral-detail:' ELSE 'viral-copy:' END
+                     || wallet_owner_id || ':' AS prefix FROM resolved
+        ), keys AS (
+            SELECT *,substr(source_id,length(prefix)+1) AS video_key FROM prefixed
+            WHERE starts_with(source_id,prefix)
+        )
+        -- 钱包与视频 ID 都可含冒号，去掉完整主体前缀后只分割一次。
+        SELECT settlement_id,operation_id,wallet_owner_id,
+               split_part(video_key,':',1) AS platform,
+               substr(video_key,strpos(video_key,':')+1) AS video_id
+        FROM keys WHERE strpos(video_key,':') > 0;
+
+        CREATE OR REPLACE TRIGGER correct_admin_video_settlement
+        AFTER UPDATE OF type,user_id,billing_operation_id{key_column} ON wallet_transactions
+        FOR EACH ROW EXECUTE FUNCTION capture_admin_video_settlement();
     """)
 
 
 def upgrade() -> None:
+    if op.get_bind().dialect.name != "postgresql":
+        return
     op.execute("""
 CREATE TABLE tenants (
     id text PRIMARY KEY REFERENCES users(id),
@@ -142,7 +182,7 @@ CREATE TRIGGER tenant_user_guard BEFORE UPDATE OF password_hash,role,account_typ
 ALTER TABLE billing_operations ADD COLUMN payer_user_id text REFERENCES users(id);
 CREATE INDEX ix_billing_payer_created ON billing_operations(payer_user_id,created_at DESC)
     WHERE payer_user_id IS NOT NULL;
--- 非持钥的预占行直接记录钱包。持钥流水属于持钥人，只认资金批次或受理时的报价。
+-- 非持钥预占和原报价可直接证明归属。异方批次仅用于核对，不能单独证明代付。
 -- ADD COLUMN 已在同一事务获得排他锁。回填期间由更窄的守卫禁止改写任何旧列。
 CREATE FUNCTION tenant_payer_backfill_only() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -156,26 +196,27 @@ CREATE TRIGGER tenant_backfill_guard BEFORE UPDATE OR DELETE ON billing_operatio
     FOR EACH ROW EXECUTE FUNCTION tenant_payer_backfill_only();
 ALTER TABLE billing_operations DISABLE TRIGGER trg_billing_operations_immutable;
 WITH historical AS (
-    SELECT id,api_key_id,
+    SELECT id,user_id,
       CASE WHEN pg_input_is_valid(funding_json,'jsonb') THEN funding_json::jsonb END AS funding,
       CASE WHEN pg_input_is_valid(pricing_snapshot_json,'jsonb')
            THEN pricing_snapshot_json::jsonb END AS snapshot
     FROM billing_operations WHERE user_id IS NOT NULL
 ), evidence AS (
-    SELECT b.id, w.user_id AS payer FROM billing_operations b
+    SELECT b.id, w.user_id AS payer, true AS proven FROM billing_operations b
       JOIN wallet_transactions w ON w.billing_operation_id=b.id
       WHERE w.type='RESERVE' AND b.api_key_id IS NULL AND w.api_key_id IS NULL
     UNION ALL
-    SELECT b.id, l.user_id FROM historical b
+    SELECT b.id, l.user_id, l.user_id=b.user_id FROM historical b
       CROSS JOIN LATERAL jsonb_array_elements(
           CASE WHEN jsonb_typeof(b.funding)='array' THEN b.funding END
       ) f
       JOIN billing_credit_lots l ON l.id=f->>'lot_id'
     UNION ALL
-    SELECT b.id, u.id FROM historical b
+    SELECT b.id, u.id, true FROM historical b
       JOIN users u ON u.id=b.snapshot->>'quote_wallet_owner_id'
 ), verified AS (
-    SELECT id,min(payer) AS payer FROM evidence GROUP BY id HAVING count(DISTINCT payer)=1
+    SELECT id,min(payer) AS payer FROM evidence GROUP BY id
+    HAVING count(DISTINCT payer)=1 AND bool_or(proven)
 )
 UPDATE billing_operations b SET payer_user_id=v.payer FROM verified v
 WHERE b.id=v.id AND b.user_id IS NOT NULL AND (b.state<>'PENDING' OR EXISTS (
@@ -192,7 +233,9 @@ BEGIN
         AND (OLD.payer_user_id,OLD.user_id) IS DISTINCT FROM (NEW.payer_user_id,NEW.user_id) THEN
         RAISE EXCEPTION '不得更改原账单归属' USING ERRCODE='23514';
     END IF;
-    IF TG_OP='INSERT' AND NEW.user_id IS NOT NULL THEN
+    -- 历史终态导入缺少付款凭据时保留未知，不能以今天的上级推断历史付款方。
+    IF TG_OP='INSERT' AND NEW.user_id IS NOT NULL
+        AND (NEW.state='PENDING' OR NEW.payer_user_id IS NOT NULL) THEN
         SELECT coalesce(parent_user_id,id) INTO NEW.payer_user_id FROM users
             WHERE id=NEW.user_id AND (NEW.payer_user_id IS NULL OR
                 NEW.payer_user_id=coalesce(parent_user_id,id)) FOR SHARE;
@@ -206,11 +249,13 @@ CREATE TRIGGER tenant_payer_guard BEFORE INSERT OR UPDATE OF payer_user_id,user_
     ON billing_operations FOR EACH ROW EXECUTE FUNCTION tenant_guard_payer();
 """)
 
-    _video_settlement("o.payer_user_id")
+    _video_settlement(frozen=True)
 
 
 def downgrade() -> None:
-    _video_settlement("w.user_id")
+    if op.get_bind().dialect.name != "postgresql":
+        return
+    _video_settlement(frozen=False)
     op.execute("""
 DO $$ BEGIN
     IF EXISTS (SELECT FROM tenants) OR EXISTS (

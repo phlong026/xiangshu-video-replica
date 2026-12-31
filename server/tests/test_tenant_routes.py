@@ -404,12 +404,12 @@ def test_cost_includes_manual_evidence_and_flags_missing_call(client, dsn):
             conn.execute(
                 """
                 INSERT INTO billing_operations
-                (id,user_id,service,module,source_id,pricing_snapshot_json,unit,budget_units,
-                 actual_units,reserved_credits,charged_credits,state,completed_at)
-                SELECT %s,id,'analysis','analysis',%s,'{}','call',1,1,1,1,'SUCCEEDED',now()
+                (id,user_id,payer_user_id,service,module,source_id,pricing_snapshot_json,unit,
+                 budget_units,actual_units,reserved_credits,charged_credits,state,completed_at)
+                SELECT %s,id,%s,'analysis','analysis',%s,'{}','call',1,1,1,1,'SUCCEEDED',now()
                 FROM users WHERE username='alphaboss'
             """,
-                (oid, oid),
+                (oid, aid, oid),
             )
         conn.execute("""
             INSERT INTO billing_attempts (id,operation_id,attempt_key,service,provider,unit,state)
@@ -433,6 +433,7 @@ def test_cost_includes_manual_evidence_and_flags_missing_call(client, dsn):
 
 def test_disable_and_reenable_employee_never_revives_credentials(client, dsn, monkeypatch):
     from app.api_key_service import API_KEY_HMAC_KEY_ENV, authenticate_api_key, create_api_key
+    from app.customer_auth import SessionFencingError, verify_session_context
     from app.customer_auth_routes import CustomerPasswordLoginRequest, _password_device
     from app.customer_session_service import login_session
 
@@ -457,7 +458,7 @@ def test_disable_and_reenable_employee_never_revives_credentials(client, dsn, mo
                 username="alice", password=PASS, device_fingerprint=uuid4().hex
             ),
         )
-        login_session(
+        login = login_session(
             conn,
             user_id=uid,
             activation_code_id=None,
@@ -466,6 +467,18 @@ def test_disable_and_reenable_employee_never_revives_credentials(client, dsn, mo
             request_id=uuid4().hex,
             now=conn.execute("SELECT clock_timestamp()").fetchone()[0],
         )
+    # 另起事务，避免误测到登录自己留下的锁。业务提交前公司、成员和会话均不可被改写。
+    assert login.session_token is not None
+    with psycopg.connect(dsn) as conn, psycopg.connect(dsn) as other:
+        context = verify_session_context(conn, presentation_session_token=login.session_token)
+        assert context.user_id == uid
+        for sql, key in (
+            ("SELECT id FROM tenants WHERE id=%s FOR NO KEY UPDATE NOWAIT", tenant),
+            ("SELECT id FROM users WHERE id=%s FOR NO KEY UPDATE NOWAIT", uid),
+            ("SELECT user_id FROM customer_session_state WHERE user_id=%s FOR SHARE NOWAIT", uid),
+        ):
+            with pytest.raises(psycopg.errors.LockNotAvailable), other.transaction():
+                other.execute(sql, (key,))
     for enabled in (False, True):
         updated = client.post(
             f"{MEMBERS}/{uid}",
@@ -482,6 +495,8 @@ def test_disable_and_reenable_employee_never_revives_credentials(client, dsn, mo
         assert updated.is_success, updated.text
     with psycopg.connect(dsn) as conn:
         assert authenticate_api_key(conn, plaintext) is None
+        with pytest.raises(SessionFencingError):
+            verify_session_context(conn, presentation_session_token=login.session_token)
         assert conn.execute(
             "SELECT d.status,s.lease_until::timestamptz<=clock_timestamp() "
             "FROM customer_devices d JOIN customer_session_state s ON s.device_id=d.id "
@@ -707,3 +722,54 @@ def test_company_charge_pages_export_and_switch_are_scoped(client, dsn, monkeypa
         conn.execute("UPDATE tenants SET valid_until=now()-interval '1 second' WHERE id=%s", (aid,))
     for url in (path, export):
         assert client.get(url, headers=auth).status_code == 403
+
+
+def test_keyed_video_settlement_preserves_employee_and_frozen_wallet(client, dsn, monkeypatch):
+    """旧视频授权按冻结钱包解析。流水归持钥人，更正钥匙时必须重新核验。"""
+    from app.api_key_service import API_KEY_HMAC_KEY_ENV, create_api_key
+
+    monkeypatch.setenv(API_KEY_HMAC_KEY_ENV, secrets.token_urlsafe(48))
+    company = _open(client, _platform(client), "alpha")
+    employee = client.post(
+        MEMBERS,
+        headers=_headers(_login(client, "alphaboss")),
+        json={
+            **REASON,
+            "username": "alice",
+            "display_name": "甲员工",
+            "password": PASS,
+            "allow_api_keys": True,
+            "businesses": ["analysis"],
+        },
+    ).json()["user_id"]
+    with psycopg.connect(dsn) as conn:
+        _, key = create_api_key(conn, user_id=employee)
+        _, other = create_api_key(conn, user_id=employee)
+        conn.execute(
+            """INSERT INTO billing_operations
+               (id,user_id,payer_user_id,api_key_id,auth_source,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,reserved_credits,charged_credits,
+                state,completed_at)
+               VALUES ('video',%s,%s,%s,'api_key','viral_detail','viral',%s,
+                       '{}','call',1,3,3,'SUCCEEDED',now())""",
+            (employee, company, key.id, f"viral-detail:{company}:douyin:a:b"),
+        )
+        conn.execute(
+            """INSERT INTO wallet_transactions
+               (id,user_id,type,available_delta,reserved_delta,billing_operation_id,
+                billing_round,idempotency_key,auth_source,api_key_id)
+               VALUES ('tx',%s,'SETTLE',0,-3,'video',1,'tx','api_key',%s)""",
+            (employee, key.id),
+        )
+        grants = """
+            SELECT w.user_id,a.actor_user_id,a.wallet_owner_id,a.video_id
+            FROM wallet_transactions w JOIN admin_video_authorizations a
+              ON w.billing_operation_id=a.operation_id WHERE w.id='tx'
+        """
+        expected = [(employee, employee, company, "a:b")]
+        assert conn.execute(grants).fetchall() == expected
+        change = "UPDATE wallet_transactions SET api_key_id=%s WHERE id='tx'"
+        conn.execute(change, (other.id,))
+        assert conn.execute(grants).fetchall() == []
+        conn.execute(change, (key.id,))
+        assert conn.execute(grants).fetchall() == expected

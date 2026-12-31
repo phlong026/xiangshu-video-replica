@@ -7,7 +7,7 @@ from fastapi import HTTPException
 
 from app.db_portable import BusinessConnection
 from app.sub_account_permissions import enforce_sub_account_feature
-from app.sub_account_quota import read_monthly_quota, read_quota_used
+from app.sub_account_quota import read_quota_used
 
 
 def company_scope(conn: psycopg.Connection, tenant_id: str) -> None:
@@ -81,14 +81,18 @@ def ledger_actor(
 def spendable(
     conn: psycopg.Connection, owner: str, user_id: str, available: int, reserved: int
 ) -> tuple[int, int]:
-    if ledger_actor(conn, owner, user_id, None) is None:
+    # 公司、额度与个人预占共用一个快照。传统钱包没有公司行，不执行预占汇总。
+    row = conn.execute(
+        """SELECT q.monthly_credits,
+                  (SELECT coalesce(sum(o.reserved_credits),0) FROM billing_operations o
+                   WHERE o.payer_user_id=t.id AND o.user_id=%s AND o.state='PENDING')
+           FROM tenants t LEFT JOIN sub_account_quotas q ON q.user_id=%s
+           WHERE t.id=%s""",
+        (user_id, user_id, owner),
+    ).fetchone()
+    if row is None:
         return available, reserved
-    quota = read_monthly_quota(conn, user_id)
+    quota = row[0]
     if quota is not None:
         available = min(available, max(0, quota - read_quota_used(conn, user_id)))
-    pending = conn.execute(
-        """SELECT coalesce(sum(reserved_credits),0) FROM billing_operations
-           WHERE payer_user_id=%s AND user_id=%s AND state='PENDING'""",
-        (owner, user_id),
-    ).fetchone()
-    return available, int(pending[0]) if pending else 0
+    return available, int(row[1])

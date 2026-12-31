@@ -598,10 +598,21 @@ def execution_trace(monkeypatch):
     active = []
     commit_errors = {}
 
+    def read_grant(sql, params):
+        assert active and params == ("owner",)
+        if "JOIN tenant_memberships" in sql:
+            events.append("company")
+            return SimpleNamespace(fetchone=lambda: (True, False))
+        assert "JOIN sub_account_permissions" in sql
+        events.append("feature")
+        return SimpleNamespace(
+            fetchone=lambda: ("company", ["voice_clone", "avatar_clone", "oral"], False, False)
+        )
+
     @contextmanager
     def transaction():
         assert not active
-        conn = SimpleNamespace(rollback=lambda: events.append("rollback"))
+        conn = SimpleNamespace(rollback=lambda: events.append("rollback"), execute=read_grant)
         active.append(conn)
         try:
             yield conn
@@ -670,7 +681,17 @@ def test_oral_billing_precedes_delivery(execution_trace, monkeypatch, kind, outc
     monkeypatch.setattr(usage_billing, "complete_attempt", complete)
     monkeypatch.setattr(worker, "finalize_oral_work", finalize)
     assert worker._run_oral(lease, object(), None)
-    expected = ["prepare", "commit", "resolve", "commit", "begin", "commit", "provider"]
+    expected = [
+        "prepare",
+        "commit",
+        "resolve",
+        "commit",
+        "company",
+        "feature",
+        "begin",
+        "commit",
+        "provider",
+    ]
     if usage != "deferred":
         expected.extend(["charge", "commit"])
     assert events == [*expected, "publish", "commit"]

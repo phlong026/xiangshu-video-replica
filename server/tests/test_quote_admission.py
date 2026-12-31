@@ -576,6 +576,8 @@ class BillingConnection:
             self.operation = {
                 "id": params[0],
                 "user_id": params[1],
+                "service": params[2],
+                "payer_user_id": params[17],
                 "budget_units": params[11],
                 "reserved_credits": params[12],
                 "request_fingerprint": params[14],
@@ -649,6 +651,8 @@ def test_admitted_snapshot_survives_price_change_and_repeated_operation(
     assert billing.inserts == 1
     assert billing.wallet_updates == [(8, 8, "owner", 8)]
     assert billing.operation is not None
+    assert billing.operation["service"] == "video_768p"
+    assert billing.operation["payer_user_id"] == "owner"
     frozen = json.loads(billing.operation["pricing_snapshot_json"])
     assert frozen["version"] == 3
     assert frozen["discount_basis_points"] == 5000

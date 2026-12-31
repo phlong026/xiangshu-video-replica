@@ -174,8 +174,16 @@ def test_confirmation_requires_a_json_boolean(value: Any) -> None:
 def test_invalid_kuaishou_request_stops_before_creating_work(
     monkeypatch: pytest.MonkeyPatch, source: str, overrides: dict[str, Any], expected_code: str
 ) -> None:
-    def account_lookup(sql: str, _params: tuple[str, ...]) -> SimpleNamespace:
+    checks = []
+
+    def account_lookup(sql: str, params: tuple[str, ...]) -> SimpleNamespace:
+        if "JOIN tenant_memberships" in sql:
+            assert params == ("employee_1",)
+            checks.append("company")
+            return SimpleNamespace(fetchone=lambda: (True, True))
         assert "FROM publish_browser_accounts" in sql
+        assert params == ("account", "employee_1")
+        checks.append("account")
         return SimpleNamespace(
             fetchone=lambda: {"platform": "kuaishou", "status": "connected", "source": source}
         )
@@ -189,6 +197,7 @@ def test_invalid_kuaishou_request_stops_before_creating_work(
             SimpleNamespace(execute=account_lookup), actor=actor("employee_1"), request=request
         )
     assert rejected.value.status_code == 422 and rejected.value.detail["code"] == expected_code
+    assert checks == ["company", "account"]
 
 
 @pytest.mark.pg

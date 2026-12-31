@@ -85,6 +85,10 @@ describe("企业品牌和身份隔离", () => {
     const fetchMock = installApi(() => response(first));
     render(<RootApp />);
     await screen.findByRole("heading", { name: "登录账号" });
+    // 标题先于品牌请求的 effect 显示。待公司标志出现后，再核对完整请求集。
+    expect(
+      await screen.findByRole("img", { name: first.name }),
+    ).toHaveAttribute("src", `http://127.0.0.1:8000${first.logo_url}`);
     expect(
       fetchMock.mock.calls.map(([url]) => new URL(url).pathname).sort(),
     ).toEqual(["/api/branding/first", "/api/customer/browser-session"]);
@@ -93,9 +97,6 @@ describe("企业品牌和身份隔离", () => {
     )?.[1];
     expect(request).toMatchObject({ credentials: "omit", cache: "no-store" });
     expect(new Headers(request?.headers).has("Authorization")).toBe(false);
-    expect(
-      await screen.findByRole("img", { name: first.name }),
-    ).toHaveAttribute("src", `http://127.0.0.1:8000${first.logo_url}`);
     expect(screen.getByText(first.login_title)).toBeVisible();
     expect(screen.getByText(first.login_description)).toBeVisible();
     expect(document.title).toContain(first.name);

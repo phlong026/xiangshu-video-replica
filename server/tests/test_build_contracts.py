@@ -80,7 +80,14 @@ def test_pull_requests_run_linux_quality_and_windows_nsis_gates() -> None:
     workflow = workflow_path.read_text(encoding="utf-8")
     assert "pull_request:" in workflow
     assert "push:" in workflow
-    assert workflow.count("branches: [main]") == 2
+    # 白标集成分支与 main 共用原 PR 门禁。推送触发仍限于 main。
+    triggers = workflow.split("on:\n", 1)[1].split("\n\n", 1)[0]
+    assert triggers.splitlines() == [
+        "  pull_request:",
+        "    branches: [main, docs/white-label-saas-v1-20261204]",
+        "  push:",
+        "    branches: [main]",
+    ]
     assert "pull_request_target:" not in workflow
     assert "permissions:\n  contents: read" in workflow
     # 5 checkouts (changes, secret-scan, quality-linux, ffmpeg-windows-binaries,
