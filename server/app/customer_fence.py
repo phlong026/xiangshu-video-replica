@@ -74,6 +74,7 @@ from app.security_rate_limit import (
     rate_limit_window_seconds,
     record_auth_failure,
 )
+from app.software_licenses import software_license_expired
 
 FENCING_FAILURE_DIMENSION = "session:fencing"
 # CW-078: the API-Key lane is detected by this fixed plaintext scheme prefix, so
@@ -591,6 +592,11 @@ def _verify_api_key_in_transaction(conn: psycopg.Connection, principal: ApiKeyUs
     predicate — a stale BOUND row from a revoked code would otherwise lock
     a legitimate account out of every API key.
     """
+    conn.execute(
+        "SELECT t.id FROM tenants t JOIN tenant_memberships m ON m.tenant_id=t.id "
+        "WHERE m.user_id=%s FOR SHARE OF t",
+        (principal.user_id,),
+    )
     owner = conn.execute(
         "SELECT u.is_active, u.role, "
         "(u.parent_user_id IS NULL OR p.is_active = 1) AS parent_ok, "
@@ -616,6 +622,7 @@ def _verify_api_key_in_transaction(conn: psycopg.Connection, principal: ApiKeyUs
         or not owner[3]
         or key is None
         or key[0]
+        or software_license_expired(conn, principal.user_id)
     ):
         # 授权链被拒（母账号封禁 / 激活码吊销）时留一条可诊断的 warn：
         # 对外仍是单一失败答案 API_KEY_INVALID，但「API 客户端批量 401」

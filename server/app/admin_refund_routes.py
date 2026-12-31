@@ -27,6 +27,7 @@ from app.admin_customer_routes import (
     DEFAULT_LIST_LIMIT,
     MAX_LIST_LIMIT,
 )
+from app.admin_refund_funding import TENANT_RECEIPT_EVIDENCE
 from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
@@ -59,7 +60,7 @@ JOIN wallet_transactions tx
 
 
 # 只认新退款同事务追加的来源证据；历史记录保持可见，但不能自动获得可退付资格。
-REFUND_SOURCE_EVIDENCE = """EXISTS (
+REFUND_SOURCE_EVIDENCE = f"""EXISTS (
  SELECT 1 FROM admin_refund_allocations proof
  JOIN billing_credit_lots source_lot ON source_lot.id=proof.credit_lot_id
  JOIN wallet_transactions source_charge ON source_charge.id=source_lot.id
@@ -73,7 +74,8 @@ REFUND_SOURCE_EVIDENCE = """EXISTS (
    AND source_order.package_id IS NULL AND source_order.package_snapshot_json IS NULL
    AND source_order.amount_fen>0 AND source_order.paid_at IS NOT NULL
    AND ((source_order.provider='zpay' AND length(trim(source_order.provider_trade_no))>0)
-     OR (source_order.provider='wechat_native' AND length(trim(source_order.transaction_id))>0))
+     OR (source_order.provider='wechat_native' AND length(trim(source_order.transaction_id))>0)
+     OR {TENANT_RECEIPT_EVIDENCE})
    AND proof.source_credits=source_order.credits
    AND proof.source_credits=source_charge.available_delta
    AND proof.source_credits=source_lot.credits

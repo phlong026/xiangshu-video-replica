@@ -1292,6 +1292,12 @@ def suspend_customer(
         if not reason:
             raise _http(400, "REASON_REQUIRED", "请填写暂停原因。")
         current_active = require_customer_target(conn, user_id)
+        if conn.execute(
+            "SELECT 1 FROM users u JOIN tenants t ON coalesce(u.parent_user_id,u.id)=t.id "
+            "WHERE u.id=%s",
+            (user_id,),
+        ).fetchone():
+            raise _http(409, "COMPANY_MANAGED", "请在公司管理中变更状态，以同步处理凭证与排期。")
         if current_active == 0:
             # 幂等语义：重复暂停不算冲突，返回当前状态（写契约层已去重重放）。
             return {
@@ -1374,6 +1380,12 @@ def resume_customer(
         if not reason:
             raise _http(400, "REASON_REQUIRED", "请填写恢复原因。")
         current_active = require_customer_target(conn, user_id)
+        if conn.execute(
+            "SELECT 1 FROM users u JOIN tenants t ON coalesce(u.parent_user_id,u.id)=t.id "
+            "WHERE u.id=%s",
+            (user_id,),
+        ).fetchone():
+            raise _http(409, "COMPANY_MANAGED", "请在公司管理中变更状态，以同步处理凭证与排期。")
         if current_active == 1:
             return {
                 "user_id": user_id,

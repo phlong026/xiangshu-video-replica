@@ -277,6 +277,7 @@ def effective_elapsed_seconds(row: BusinessRow, *, now: datetime) -> float:
         detail = json.loads(detail)
     if isinstance(detail, dict):
         elapsed -= float(detail.get("storyboardReviewWaitSeconds", 0))
+        elapsed -= float(detail.get("balanceWaitSeconds", 0))
     return float(elapsed)
 
 

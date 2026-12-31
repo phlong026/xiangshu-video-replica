@@ -258,6 +258,9 @@ def change_password(
             )
             # 先数在线会话再撤销：revoke_session 只回答「有没有撤到」，「下线了几台」
             # 是给用户的反馈，读一次比改一个被六处调用的共享函数的返回值更稳。
+            from app.tenant_guard import revoke_managed_credentials
+
+            revoke_managed_credentials(conn, ctx.user_id)
             sessions_revoked = _live_session_count(conn, ctx.user_id)
             revoke_session(
                 conn,

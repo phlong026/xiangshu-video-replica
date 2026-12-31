@@ -31,6 +31,7 @@ from fastapi import APIRouter, Request, Response
 from pydantic import ConfigDict, Field, StrictInt
 
 from app.admin_auth_routes import AdminReader, FundsWriter
+from app.admin_cash_evidence import require_offline_receipt
 from app.admin_customer_routes import (
     _current_billing_snapshot,
     _deny_admin_self_service,
@@ -149,6 +150,13 @@ def grant_customer_package(
         if not source_document_ref:
             raise _http(400, "PACKAGE_GRANT_VALIDATION_FAILED", "请填写线下收款凭证号。")
         _require_user(conn, user_id)
+        if conn.execute(
+            "SELECT 1 FROM users u JOIN tenants t ON t.id=coalesce(u.parent_user_id,u.id) "
+            "WHERE u.id=%s",
+            (user_id,),
+        ).fetchone():
+            raise _http(409, "TENANT_RECHARGE_REQUIRED", "请在公司管理中核实普通充值凭据。")
+        require_offline_receipt(conn, source_document_ref, package=True)
         if conn.execute("SELECT 1 FROM wallets WHERE user_id = %s", (user_id,)).fetchone() is None:
             raise _http(404, "WALLET_NOT_FOUND", "客户钱包不存在。")
 

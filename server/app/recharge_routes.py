@@ -97,6 +97,7 @@ from app.settings import (
 from app.sql_pagination import PAGE_CLAUSE
 from app.sub_account_permissions import SERVICE_FEATURE
 from app.sub_account_quota import read_quota_used
+from app.tenant_guard import ledger_actor, spendable
 from app.usage_billing import resolve_wallet_owner
 from app.wallet_routes import (
     ConsumptionByBusinessItem,
@@ -1283,9 +1284,10 @@ def read_customer_wallet(request: Request) -> WalletResponse:
                     "message": "The controlled payment rehearsal is not configured safely.",
                 },
             ) from exc
+        available, reserved = spendable(conn, wallet_owner_id, user_id, int(row[0]), int(row[1]))
         return WalletResponse(
-            available_credits=int(row[0]),
-            reserved_credits=int(row[1]),
+            available_credits=available,
+            reserved_credits=reserved,
             # Keep the legacy response field for desktop compatibility; on
             # the customer lane it represents the effective sale price.
             internal_unit_price_fen=billing["charged_unit_price_fen"],
@@ -1339,6 +1341,7 @@ def list_customer_wallet_transactions(
         # the organisation sits on the master's wallet (T2.10), including a
         # sub-account's consumption (attributed through actor_user_id).
         wallet_owner_id = resolve_wallet_owner(BusinessConnection.postgres(conn), user_id)
+        sub_account_id = ledger_actor(conn, wallet_owner_id, user_id, sub_account_id)
         clauses, params = ledger_filter_clauses(
             wallet_owner_id=wallet_owner_id,
             sub_account_id=sub_account_id,
@@ -1439,6 +1442,7 @@ def list_customer_wallet_ledger(
     with customer_read_transaction(request) as (conn, user_id):
         # 与余额、逐笔流水同一套钱包归属：子账号的消费记在母账号钱包上。
         wallet_owner_id = resolve_wallet_owner(BusinessConnection.postgres(conn), user_id)
+        sub_account_id = ledger_actor(conn, wallet_owner_id, user_id, sub_account_id)
         return read_ledger_page(
             conn,
             wallet_owner_id=wallet_owner_id,
@@ -1537,6 +1541,7 @@ def export_customer_wallet_transactions_csv(
         raise HTTPException(422, detail="结束时间必须晚于开始时间。")
     with customer_read_transaction(request) as (conn, user_id):
         wallet_owner_id = resolve_wallet_owner(BusinessConnection.postgres(conn), user_id)
+        sub_account_id = ledger_actor(conn, wallet_owner_id, user_id, sub_account_id)
         clauses, params = ledger_filter_clauses(
             wallet_owner_id=wallet_owner_id,
             sub_account_id=sub_account_id,
@@ -1565,6 +1570,9 @@ def export_customer_wallet_transactions_csv(
             )
             entry_params = [*params, wallet_owner_id, wallet_owner_id, *outcome_args]
             params = []
+            if sub_account_id:
+                where_sql += " AND wt.actor_user_id=%s"
+                params.append(sub_account_id)
         sql = entry_prefix + (
             # 「金额」不再是单列：SETTLE 行的金额记在 reserved_delta 上（available_delta
             # 恒为 0），只导一列会让每一笔真实消费都显示成 0。导两列与界面一致。
@@ -1642,6 +1650,7 @@ def customer_consumption_by_business(
     """
     with customer_read_transaction(request) as (conn, user_id):
         wallet_owner_id = resolve_wallet_owner(BusinessConnection.postgres(conn), user_id)
+        personal = ledger_actor(conn, wallet_owner_id, user_id, None)
         rows = conn.execute(
             "SELECT COALESCE(op.service, 'other') AS business, "
             "COALESCE(SUM(-wt.reserved_delta), 0) AS credits "
@@ -1650,11 +1659,11 @@ def customer_consumption_by_business(
             # T29 组织范围：子 key 归属行落在子账号名下，不并入会漏计。
             "WHERE (wt.user_id = %s OR wt.user_id IN "
             "(SELECT id FROM users WHERE parent_user_id = %s)) "
-            "AND wt.type = 'SETTLE' "
+            "AND (%s::text IS NULL OR wt.actor_user_id=%s) AND wt.type = 'SETTLE' "
             "AND wt.created_at::timestamptz >= now() - make_interval(days => %s) "
             "GROUP BY 1 HAVING COALESCE(SUM(-wt.reserved_delta), 0) > 0 "
             "ORDER BY 2 DESC",
-            (wallet_owner_id, wallet_owner_id, days),
+            (wallet_owner_id, wallet_owner_id, personal, personal, days),
         ).fetchall()
     # 合并在 Python 侧做：SERVICE_FEATURE 是既有唯一权威的科目→业务映射，在 SQL 里
     # 再写一份 CASE 就等于又开了一处会漂移的口径。科目数是个位数量级，代价可忽略。
@@ -1814,7 +1823,11 @@ def read_customer_center_summary(
         # wallet (T2.10). The response keeps naming the caller.
         wallet_owner_id = resolve_wallet_owner(BusinessConnection.postgres(conn), ctx.user_id)
         # T29 组织范围：子 key 归属行落在子账号名下，累计按「本人 ∪ 直接子账号」。
-        org_scope = "(user_id = %s OR user_id IN (SELECT id FROM users WHERE parent_user_id = %s))"
+        personal = ledger_actor(conn, wallet_owner_id, ctx.user_id, None)
+        org_scope = (
+            "(user_id = %s OR user_id IN (SELECT id FROM users WHERE parent_user_id = %s))"
+            " AND (%s::text IS NULL OR wt.actor_user_id=%s)"
+        )
         row = conn.execute(
             "SELECT available_credits, reserved_credits, "
             "(SELECT COALESCE(SUM(-wt.reserved_delta), 0) FROM wallet_transactions wt "
@@ -1826,9 +1839,13 @@ def read_customer_center_summary(
             (
                 wallet_owner_id,
                 wallet_owner_id,
+                personal,
+                personal,
+                personal or wallet_owner_id,
                 wallet_owner_id,
                 wallet_owner_id,
-                wallet_owner_id,
+                personal,
+                personal,
                 wallet_owner_id,
             ),
         ).fetchone()
@@ -1836,10 +1853,13 @@ def read_customer_center_summary(
             raise HTTPException(
                 404, detail={"code": "WALLET_NOT_FOUND", "message": "账号钱包不存在。"}
             )
+        available, reserved = spendable(
+            conn, wallet_owner_id, ctx.user_id, int(row[0]), int(row[1])
+        )
         return CustomerCenterSummaryResponse(
             user_id=ctx.user_id,
-            available_credits=int(row[0]),
-            reserved_credits=int(row[1]),
+            available_credits=available,
+            reserved_credits=reserved,
             total_consumed_credits=int(row[2]),
             total_returned_credits=int(row[4]),
             active_tokens=int(row[3]),

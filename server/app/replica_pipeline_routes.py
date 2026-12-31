@@ -41,6 +41,7 @@ from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessConnection, BusinessRow
 from app.generation import BatchDelivery, get_batch_delivery
 from app.permissions import require_not_auditor
+from app.replica_pipeline_authorization import StageUsage, pipeline_usage
 from app.replica_pipeline_total_quote import (
     ReplicaConsent,
     ReplicaTotalQuoteRequest,
@@ -345,10 +346,18 @@ class ReplicaAttempt(TypedDict):
     characterVersionId: str
 
 
+class ReplicaAuthorizationFees(TypedDict):
+    maxCredits: int
+    settledCredits: int
+    reservedCredits: int
+    newCredits: int
+
+
 class ReplicaFees(TypedDict):
     settledCredits: int
     reservedCredits: int
     newCredits: int
+    totalAuthorization: NotRequired[ReplicaAuthorizationFees]
 
 
 class ReplicaDetail(ReplicaSummary):
@@ -510,6 +519,9 @@ def _pipeline_duration_seconds(row: BusinessRow, detail: dict[str, object]) -> i
 
 def _public_stage_detail(row: BusinessRow, detail: dict[str, object]) -> dict[str, object]:
     public = dict(detail)
+    public.pop("balanceWaitSeconds", None)
+    if "balanceWait" in public:
+        public["balanceWait"] = True
     if row["authorized_project_id"] is None:
         for key in ("sourceAssetId", "promptVersionId", "scriptVersionId", "history"):
             public.pop(key, None)
@@ -595,6 +607,8 @@ def _pipeline_summary(
     generation_uncertain = (
         status in {rp.STATUS_GENERATING, rp.STATUS_NEEDS_REVIEW} and detail.get("uncertain") is True
     )
+    if "balanceWait" in detail and status in rp.PROGRESS_STATUSES:
+        label = "积分不足，充值后自动继续"
     if generation_uncertain:
         step, label = 4, "成片结果待核对"
     if review and review.deliverable >= review.quantity:
@@ -1333,62 +1347,50 @@ def _attach_review_material(
             text = body.get("full_text") or body.get("text")
             if isinstance(text, str):
                 payload["scriptText"] = text
-    # 重试替换掉的旧尝试也计入（评审 M8-r2#4）：费用汇总必须覆盖全部已收费
-    # 尝试，否则「旧尝试已结算、新尝试成功」时确认卡会丢失已结算金额。
-    history = detail.get("history")
-    history_ids = [str(value) for value in history if value] if isinstance(history, list) else []
-    analysis_id = row["authorized_analysis_task_id"]
-    first_frame_id = row["authorized_first_frame_task_id"]
-    settled = 0
-    reserved = 0
-    if authorized_project_id is not None and (history_ids or analysis_id or first_frame_id):
-        sums = conn.execute(
-            """
-            WITH tasks AS (
-                SELECT id, created_by_user_id, 'analysis' AS service, id = %s AS linked
-                FROM analysis_tasks
-                WHERE project_id = %s AND (id = %s OR id = ANY(%s))
-                UNION ALL
-                SELECT id, created_by_user_id, 'first_frame', id = %s FROM first_frame_tasks
-                WHERE project_id = %s AND (id = %s OR id = ANY(%s))
-            ), candidates AS (
-                SELECT *, COUNT(*) OVER (PARTITION BY id, created_by_user_id) AS matches
-                FROM tasks
-            )
-            SELECT COALESCE(SUM(CASE WHEN state = 'SUCCEEDED' THEN charged_credits END), 0)
-                       AS settled,
-                   COALESCE(SUM(CASE WHEN state NOT IN ('SUCCEEDED','CANCELLED','FAILED')
-                       THEN reserved_credits END), 0) AS reserved
-            FROM candidates tasks JOIN billing_task_facts op ON op.source_id = tasks.id
-                AND op.service = tasks.service AND op.user_id = tasks.created_by_user_id
-            WHERE tasks.created_by_user_id = %s AND (tasks.linked OR tasks.matches = 1)
-              AND op.task_kind = CASE tasks.service
-                    WHEN 'analysis' THEN 'analysis_task' ELSE tasks.service END
-            """,
-            (
-                analysis_id,
-                authorized_project_id,
-                analysis_id,
-                history_ids,
-                first_frame_id,
-                authorized_project_id,
-                first_frame_id,
-                history_ids,
-                row["owner_user_id"],
-            ),
-        ).fetchone()
-        if sums is not None:
-            settled = int(sums["settled"] or 0)
-            reserved = int(sums["reserved"] or 0)
-    payload["feeSummary"] = {
-        "settledCredits": settled,
-        "reservedCredits": reserved,
+    # 旧三栏只统计拆解和首帧，授权汇总还包含首个成片批次。两者必须读同一份账单。
+    auth = (row["stage_detail"] or {}).get("totalAuthorization")
+    usage: dict[str, StageUsage] = {}
+    if authorized_project_id and (
+        auth
+        or detail.get("history")
+        or row["authorized_analysis_task_id"]
+        or row["authorized_first_frame_task_id"]
+    ):
+        usage = pipeline_usage(conn, pipeline_id=row["id"], actor_id=row["owner_user_id"])
+    preprocessing = [item for key, item in usage.items() if key in ("analysis", "first_frame")]
+    fees: ReplicaFees = {
+        "settledCredits": sum(item.settled for item in preprocessing),
+        "reservedCredits": sum(item.reserved for item in preprocessing),
         "newCredits": int(
             (row["quote_snapshot"] or {}).get("estimatedCredits", 0)
             if isinstance(row["quote_snapshot"], dict)
             else 0
         ),
     }
+    if (
+        authorized_project_id
+        and isinstance(auth, dict)
+        and isinstance(auth.get("totalCredits"), int)
+    ):
+        maximum = auth["totalCredits"]
+        settled = sum(item.settled for item in usage.values())
+        reserved = sum(item.reserved for item in usage.values())
+        remaining = 0
+        if row["status"] in rp.PROGRESS_STATUSES and not detail.get("authorizedGenerationBatchId"):
+            remaining = max(0, maximum - settled - reserved)
+            # 首帧提前通过或已转人工时，未使用的张数不能算成未来的付费可能。
+            frame = detail.get("firstFrame")
+            if row["status"] == rp.STATUS_COMPOSING or (
+                isinstance(frame, dict) and frame.get("review")
+            ):
+                remaining = min(remaining, int(auth["generationSnapshot"]["credits"]))
+        fees["totalAuthorization"] = {
+            "maxCredits": maximum,
+            "settledCredits": settled,
+            "reservedCredits": reserved,
+            "newCredits": remaining,
+        }
+    payload["feeSummary"] = fees
 
 
 @router.post("/replica-pipelines/{pipeline_id}/confirm")

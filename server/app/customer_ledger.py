@@ -496,11 +496,12 @@ def read_ledger_page(
             + "(wt.user_id = %s OR wt.user_id IN "
             + "(SELECT id FROM users WHERE parent_user_id = %s)) AND ("
             + " OR ".join(branches)
-            + ") ORDER BY (wt.ledger_sequence IS NULL), wt.ledger_sequence ASC, "
+            + ") AND (%s::text IS NULL OR wt.actor_user_id=%s) "
+            + "ORDER BY (wt.ledger_sequence IS NULL), wt.ledger_sequence ASC, "
             "wt.created_at ASC, wt.id ASC",
             # row_params 的首位本就是旧「单 owner」占位的参数，恰好复用为
             # 组织范围的第一个 owner 参数。
-            [wallet_owner_id, *row_params],
+            [wallet_owner_id, *row_params, sub_account_id, sub_account_id],
         ).fetchall()
         items = assemble_entries(page, [ledger_row_response(row) for row in rows])
 

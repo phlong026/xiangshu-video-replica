@@ -130,6 +130,14 @@ def verify_session_context(
     续命点；校验失败的请求不留下任何续期写。
     """
     digests = _token_digests(presentation_session_token)
+    # 与换管及撤销同序，先锁公司再锁成员及会话。凭证仍须在加锁后重新核验。
+    conn.execute(
+        """SELECT t.id FROM customer_session_state s
+           JOIN tenant_memberships m ON m.user_id=s.user_id
+           JOIN tenants t ON t.id=m.tenant_id JOIN users u ON u.id=m.user_id
+           WHERE s.token_digest=ANY(%s) FOR SHARE OF t FOR NO KEY UPDATE OF u""",
+        (digests,),
+    )
     row = conn.execute(
         f"{_ROW_SQL} WHERE token_digest = ANY(%s) LIMIT 1 FOR UPDATE",  # noqa: S608
         (digests,),

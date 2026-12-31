@@ -12,6 +12,30 @@ import psycopg
 
 from app.admin_write_contract import http_error
 
+# 仅白标公司通过独立核单入口入账的普通线下订单具有完整的现金来源。
+# 冲减和登记实际退付共用同一证据，不能拿人工调账、赠送或混合套餐替代。
+TENANT_RECEIPT_EVIDENCE = """(
+    source_order.provider='admin_adjustment' AND source_order.payment_method='offline'
+    AND source_order.pricing_scope='CUSTOMER_STANDARD' AND EXISTS (
+        SELECT 1 FROM admin_adjustments receipt
+        JOIN users owner ON owner.id=receipt.target_user_id
+        JOIN admin_adjustment_operations op ON op.adjustment_id=receipt.id
+        JOIN admin_adjustment_operation_keys k ON k.business_identity=op.business_identity
+        WHERE receipt.recharge_order_id=source_order.id
+          AND receipt.target_user_id=source_order.user_id
+          AND owner.role='customer' AND owner.account_type='MASTER'
+          AND owner.password_hash IS NULL
+          AND op.response_body::jsonb->>'id'=source_order.user_id
+          AND receipt.source_document_type='OFFLINE_PAYMENT'
+          AND length(trim(receipt.source_document_ref))>0
+          AND receipt.balance_after-receipt.balance_before=source_order.credits
+          AND starts_with(k.operation_id,'tenant-receipt:')
+          AND op.response_body::jsonb->>'order_no'=source_order.merchant_order_no
+          AND op.response_body::jsonb->>'credits'=source_order.credits::text
+          AND op.response_body::jsonb->>'amount_fen'=source_order.amount_fen::text
+    )
+)"""
+
 
 class RefundSource(NamedTuple):
     order_id: str
@@ -187,6 +211,27 @@ def deduct_refund_source(
     if len(rows) != 1:
         _unverified()
     source = RefundSource(*rows[0])
+    verified = source.provider in {"zpay", "wechat_native"} and bool(
+        str(
+            (source.provider_trade_no if source.provider == "zpay" else source.transaction_id) or ""
+        ).strip()
+    )
+    if (
+        source.provider == "admin_adjustment"
+        and source.provider_trade_no is None
+        and source.transaction_id is None
+        and source.package_id is None
+        and source.package_snapshot is None
+    ):
+        verified = (
+            conn.execute(
+                "SELECT 1 FROM recharge_orders source_order JOIN tenants t "
+                "ON t.id=source_order.user_id WHERE source_order.id=%s AND "
+                + TENANT_RECEIPT_EVIDENCE,
+                (source.order_id,),
+            ).fetchone()
+            is not None
+        )
     # 套餐仅有合并积分，没有付费/赠送的不可变拆分；不能把有金额误当纯现金。
     if (
         source.user_id != user_id
@@ -194,10 +239,7 @@ def deduct_refund_source(
         or source.lot_user_id != user_id
         or source.status != "PAID"
         or not str(source.paid_at or "").strip()
-        or source.provider not in {"zpay", "wechat_native"}
-        or not str(
-            (source.provider_trade_no if source.provider == "zpay" else source.transaction_id) or ""
-        ).strip()
+        or not verified
         or source.package_id is not None
         or source.package_snapshot is not None
         or source.amount_fen <= 0

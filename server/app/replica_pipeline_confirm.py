@@ -445,10 +445,10 @@ def cancel_pipeline(
         """
         UPDATE replica_pipeline_tasks SET status = %s, finished_at = now(),
             updated_at = now(), next_poll_at = now(),
-            stage_detail = COALESCE(stage_detail, '{}'::jsonb)
+            stage_detail = (COALESCE(stage_detail, '{}'::jsonb) - 'balanceWait')
                 || jsonb_build_object('revokedReason', 'user_cancelled')
         WHERE id = %s AND owner_user_id = %s AND project_id = %s AND (
-            status = %s OR (
+            (status = ANY(%s) AND stage_detail ? 'balanceWait') OR status = %s OR (
                 status = %s AND jsonb_typeof(stage_detail #> '{firstFrame,review}') = 'object'
             ) OR (
                 status = %s AND jsonb_typeof(stage_detail->'storyboardReview') = 'object'
@@ -460,6 +460,7 @@ def cancel_pipeline(
             pipeline_id,
             owner_user_id,
             project_id,
+            sorted(rp.PROGRESS_STATUSES - {rp.STATUS_GENERATING}),
             rp.STATUS_AWAIT_CONFIRM,
             rp.STATUS_FIRST_FRAMING,
             rp.STATUS_ANALYZING,

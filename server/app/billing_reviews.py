@@ -13,7 +13,6 @@ from app.admin_write_contract import http_error
 from app.billing_reports import UNMETERED_DELIVERED_CHARGE, date_bounds
 from app.db_portable import BusinessConnection, BusinessRow
 from app.oral_delivery import has_direct_result
-from app.usage_billing import resolve_wallet_owner
 
 ReviewKind = Literal["cost", "revenue", "legacy_settlement"]
 ReviewState = Literal["evidence", "review", "verified", "unverifiable"]
@@ -180,21 +179,15 @@ def _verified_revenue(
         raise http_error(
             409, "REVENUE_PROOF_REQUIRED", "找不到这笔业务对应的扣分记录，请保留待核对。"
         )
-    # 子账号可能换过主账号，优先使用业务冻结时的实际付款钱包。
-    reserved_wallets = conn.execute(
-        "SELECT DISTINCT user_id FROM wallet_transactions "
-        "WHERE billing_operation_id=%s AND type='RESERVE' LIMIT 2",
-        (operation["id"],),
-    ).fetchall()
-    if operation["user_id"] is None or len(reserved_wallets) > 1:
+    # 持钥人不一定是付款人，复核与结算使用同一个不可变来源。
+    payer = conn.execute(
+        "SELECT payer_user_id FROM billing_operations WHERE id=%s", (operation["id"],)
+    ).fetchone()
+    if not payer or not payer[0]:
         raise http_error(
             409, "REVENUE_PROOF_REQUIRED", "这笔扣分的付款钱包无法确认，请保留待核对。"
         )
-    wallet_owner = (
-        str(reserved_wallets[0]["user_id"])
-        if reserved_wallets
-        else resolve_wallet_owner(conn, str(operation["user_id"]))
-    )
+    wallet_owner = str(payer[0])
     lots = [part.lot_id for part in funding if part.lot_id is not None]
     rows = conn.execute(
         f"""

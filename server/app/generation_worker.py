@@ -657,16 +657,27 @@ def _deliver_pg_generation_result(
 
 
 def _submit_video(lease: dict[str, Any], work: GenerationSubmissionWork) -> _Publish | None:
-    if subject := lease.get("cost_rate_subject_snapshot"):
-        with _worker_transaction() as conn:
-            begin_operation_cost(
-                conn,
-                source_type="generation_task",
-                source_id=f"{lease['id']}:{lease['attempt']}",
-                subject=str(subject),
-                user_id=str(lease["created_by_user_id"]),
-                generation_task_id=str(lease["id"]),
-            )
+    try:
+        if not lease.get("cost_rate_subject_snapshot") and lease.get("created_by_user_id"):
+            from app.tenant_guard import require_company_access
+
+            with _worker_transaction() as conn:
+                require_company_access(conn, str(lease["created_by_user_id"]), service="video_768p")
+        if subject := lease.get("cost_rate_subject_snapshot"):
+            with _worker_transaction() as conn:
+                begin_operation_cost(
+                    conn,
+                    source_type="generation_task",
+                    source_id=f"{lease['id']}:{lease['attempt']}",
+                    subject=str(subject),
+                    user_id=str(lease["created_by_user_id"]),
+                    generation_task_id=str(lease["id"]),
+                )
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
+        # 仅处理确认未外发的撤权，平台受理后必须继续走原回执流程。
+        return partial(cancel_generation_task_on_drain, lease=lease, access_revoked=True)
     created_id: str | None = None
     provider = work.provider
 
@@ -1165,13 +1176,22 @@ def _perform_oral(
     if resolved_oral_vendor is not None and prepared_oral.kind.endswith("submit"):
         from app.usage_billing import begin_source_attempt
 
-        with _worker_transaction() as conn:
-            oral_attempt_id = begin_source_attempt(
-                conn,
-                prepared_oral.record_id,
-                source_kind=prepared_oral.billing_service,
-                user_id=str(prepared_oral.row["owner_user_id"]),
-            )
+        try:
+            with _worker_transaction() as conn:
+                from app.tenant_guard import require_company_access
+
+                owner = str(prepared_oral.row["owner_user_id"])
+                require_company_access(conn, owner, service=prepared_oral.billing_service)
+                oral_attempt_id = begin_source_attempt(
+                    conn,
+                    prepared_oral.record_id,
+                    source_kind=prepared_oral.billing_service,
+                    user_id=owner,
+                )
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            return OralWorkResult("failed", message="授权已变更，任务未提交")
     if resolved_oral_vendor is None:
         oral_result = _oral_settings_failure(prepared_oral.kind)
     else:

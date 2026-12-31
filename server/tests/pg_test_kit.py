@@ -82,6 +82,8 @@ DEFAULT_TEST_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_te
 # names outside this list so cleanup can never touch a non-test database.
 RECORDED_TEST_DATABASES: frozenset[str] = frozenset(
     {
+        "tenant_management_test",
+        "tenant_history_test",
         # 管理端「放弃并释放」入口（test_admin_generation_abandon.py）：
         # UNCERTAIN 无回执任务的取消、预占释放、批次收口与审计。
         "admin_generation_abandon_test",

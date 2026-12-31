@@ -812,6 +812,7 @@ class _GroupImageProvider(ApilioImageProvider):
         ("catalog", 24, 4, "normal"),
         ("catalog", 15, 3, "normal"),
         ("catalog", 15, 4, "insufficient-total"),
+        ("catalog", 15, 4, "insufficient-generation"),
         ("catalog", 15, 4, "insufficient-legacy"),
         ("catalog", 15, 4, "rate-limit"),
         ("catalog", 15, 4, "changed"),
@@ -937,12 +938,14 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
     assert initial["status"] == "ENQUEUED" and not initial.get("batchId")
     replay = client.post(start_path, json=start_payload)
     assert replay.status_code == 202 and replay.json()["id"] == pipeline_id
+    wait_after = {"insufficient-total": 3, "insufficient-generation": 5}.get(frame_case)
+    resumed = False
     if insufficient_balance:
-        # 受理后另一笔消费用掉余额，剩余积分仅够拆解。旧客户端和总价授权均应安全停止。
+        # 另一笔消费用掉余额，授权任务只能暂停未开工阶段，旧客户端保留原失败出口。
         with psycopg.connect(dsn) as raw:
             raw.execute(
                 "UPDATE wallets SET available_credits = %s WHERE user_id = %s",
-                (quote.json()["analysisCredits"], ACTOR_ID),
+                (wait_after or quote.json()["analysisCredits"], ACTOR_ID),
             )
 
     monkeypatch.setenv(DATABASE_URL_ENV, dsn)
@@ -1052,7 +1055,23 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
                 if frame_case == "changed" and status == "FAILED":
                     assert row[1]["failureCode"] == "IMAGE_TASK_PROVIDER_CHANGED"
                     break
-                if insufficient_balance and status == "FAILED":
+                if wait_after and row[1].get("balanceWait"):
+                    assert not resumed and status == (
+                        "FIRST_FRAMING" if wait_after == 3 else "COMPOSING"
+                    )
+                    assert image_provider.calls == (0 if wait_after == 3 else 1)
+                    assert _wallet(dsn) == (0, 0)
+                    assert "充值" in listed_task()["progress"]["label"]
+                    assert raw.execute(
+                        "SELECT count(*) FROM generation_batches WHERE project_id=%s",
+                        (initial["projectId"],),
+                    ).fetchone() == (0,)
+                    raw.execute(
+                        "UPDATE wallets SET available_credits=%s WHERE user_id=%s",
+                        (10000 - wait_after, ACTOR_ID),
+                    )
+                    resumed = True
+                if frame_case == "insufficient-legacy" and status == "FAILED":
                     assert row[1]["failureCode"] == "INSUFFICIENT_CREDITS"
                     break
                 if status == "DELIVERED":
@@ -1076,7 +1095,8 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
     assert recovered == exercise_recovery
     final_item = listed_task()
     assert final_item["title"] == initial["title"]
-    if insufficient_balance:
+    assert resumed == bool(wait_after)
+    if frame_case == "insufficient-legacy":
         assert "积分不足" in final_item["failure"]["message"]
         assert final_item["status"] == "FAILED" and not final_item.get("batchId")
         assert _wallet(dsn) == (0, 0)
@@ -1112,6 +1132,12 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
     detail = response.json()
     assert detail["title"] == final_item["title"]
     assert detail["status"] == final_item["status"]
+    assert detail["feeSummary"]["totalAuthorization"] == {
+        "maxCredits": total,
+        "settledCredits": total if all_rejected else total - 4,
+        "reservedCredits": 0,
+        "newCredits": 0,
+    }
     if all_rejected:
         assert human_choice is not None
         assert detail["feeSummary"]["settledCredits"] == 3 + 6

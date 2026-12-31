@@ -66,7 +66,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261227T1300_merge_admin_billing"
+HEAD_REVISION = "20261231T1000_tenants"
 
 
 def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:

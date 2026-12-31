@@ -476,6 +476,11 @@ def password_login(
 
     user_id = str(row[0])
     with pg_transaction() as conn:
+        conn.execute(
+            "SELECT t.id FROM tenants t JOIN tenant_memberships m ON m.tenant_id=t.id "
+            "WHERE m.user_id=%s FOR SHARE OF t",
+            (user_id,),
+        )
         # Serializes first-device creation and rechecks account revocation/password changes.
         current = conn.execute(
             "SELECT password_hash, is_active, role, registration_source, "

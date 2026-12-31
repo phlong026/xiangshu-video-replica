@@ -246,6 +246,7 @@ class ViralMediaResponse(BaseModel):
     url: str
     contentType: str
     cacheHit: bool
+    publicCache: bool = False
     video: ViralVideoItem | None = None
 
 
@@ -609,8 +610,17 @@ def fetch_viral_video_media(payload: ViralMediaRequest, db: BusinessDbDep) -> Vi
         video = require_customer_viral_access(
             conn, actor=actor, platform=payload.platform, video_id=payload.videoId
         )
+        # 本人导入回执只允许当前账号使用，旧推送标记也不能授权写入共享缓存。
+        public_cache = is_customer_visible_viral_video(
+            conn,
+            platform=payload.platform,
+            video_id=payload.videoId,
+            user_id=actor.id,
+            public_only=True,
+        )
     return ViralMediaResponse(
         video=_item(video),
+        publicCache=public_cache,
         kind=result.kind,
         url=_browser_playable_url(result.url, actor.id),
         contentType=result.content_type,

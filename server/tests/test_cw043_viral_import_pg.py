@@ -808,6 +808,7 @@ def test_private_link_receipt_preserves_owner_import_without_public_listing(
         CustomerDb(),
     )
     assert media.kind == "video" and media.cacheHit
+    assert media.publicCache is False
     request = ViralImportRequest(platform=platform, videoId="private-link", purpose="replica")
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)

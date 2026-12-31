@@ -1128,6 +1128,8 @@ EXEMPT_PUBLIC_SIGNED = {
     # Public price/capability cards with no user scoping.
     "/api/oral/price": "public price card",
     "/api/independent/capabilities": "public capability card",
+    "/api/branding/{slug}": "公开公司品牌",
+    "/api/branding/{slug}/logo": "按版本返回公开品牌图标",
 }
 
 
@@ -1183,6 +1185,18 @@ def classify(method: str, path: str, deps: tuple[str, ...]) -> str:
         return "READ_OWNER"
     if ADMIN_DEPS & set(deps) or path.startswith("/api/control/"):
         return "ADMIN_SESSION"
+    if (
+        path
+        in {
+            "/api/company/session",
+            "/api/company/members",
+            "/api/company/members/{user_id}",
+            "/api/company/brand",
+            "/api/company/renewal-request",
+        }
+        and "require_company_web" in deps
+    ):
+        return "COMPANY_SESSION"
     if path.startswith("/api/customer/"):
         # Session/device lifecycle endpoints authenticate their own device
         # credential or session token inside the handler (CW-016/017 lanes).

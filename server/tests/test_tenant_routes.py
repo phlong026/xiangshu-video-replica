@@ -1,0 +1,516 @@
+"""白标管理双会话、权限与账务边界。只使用测试夹具创建的独立 PostgreSQL 库。"""
+
+import base64
+import secrets
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+
+import psycopg
+import pytest
+from cryptography.fernet import Fernet
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pg_test_kit import (
+    create_test_database,
+    drop_test_database,
+    password_admin_session,
+    require_pg_or_explicit_skip,
+    upgrade_test_database_to_head,
+)
+
+from app.admin_auth_routes import ADMIN_SESSION_HMAC_KEY_ENV
+from app.admin_customer_benefit_routes import router as benefits_router
+from app.admin_customer_routes import router as customer_router
+from app.admin_refund_routes import router as refund_router
+from app.db_pg import DATABASE_URL_ENV, close_pg_pool
+from app.settings import SETTINGS_KEY_ENV
+from app.tenant_guard import company_scope
+from app.tenant_routes import router
+
+DB = "tenant_management_test"
+PLATFORM = "/api/control/platform/tenants"
+SESSION = "/api/company/session"
+MEMBERS = "/api/company/members"
+BRAND = "/api/company/brand"
+WEB = {"X-Company-Web": "1"}
+PASS = secrets.token_urlsafe(20)
+REASON = {"confirm": True, "reason": "隔离测试"}
+TERM = "2099-01-01T00:00:00Z"
+
+
+@pytest.fixture(scope="module")
+def dsn() -> Iterator[str]:
+    require_pg_or_explicit_skip()
+    url = create_test_database(DB)
+    try:
+        upgrade_test_database_to_head(url)
+        yield url
+    finally:
+        close_pg_pool()
+        drop_test_database(DB)
+
+
+@pytest.fixture()
+def client(monkeypatch: pytest.MonkeyPatch, dsn: str) -> Iterator[TestClient]:
+    close_pg_pool()
+    monkeypatch.setenv(DATABASE_URL_ENV, dsn)
+    monkeypatch.setenv(SETTINGS_KEY_ENV, Fernet.generate_key().decode())
+    monkeypatch.setenv(ADMIN_SESSION_HMAC_KEY_ENV, secrets.token_urlsafe(48))
+    monkeypatch.setenv("VIDEO_REPLICA_DEVICE_FINGERPRINT_HMAC_KEY", secrets.token_urlsafe(48))
+    with psycopg.connect(dsn) as conn:
+        conn.execute("SET LOCAL session_replication_role = replica")
+        conn.execute("TRUNCATE users, security_rate_limit_counters, security_auth_failures CASCADE")
+        conn.execute("SET LOCAL session_replication_role = DEFAULT")
+        conn.execute(
+            "INSERT INTO users (id,username,display_name,role,is_super_admin) VALUES "
+            "('platform','platform','平台','admin',1), ('operator','operator','普通','admin',0)"
+        )
+    app = FastAPI()
+    app.include_router(router)
+    app.include_router(benefits_router)
+    app.include_router(customer_router)
+    app.include_router(refund_router)
+    with TestClient(app) as http:
+        yield http
+    close_pg_pool()
+
+
+def _platform(client, actor="platform"):
+    response = password_admin_session(client, actor)
+    return {"X-Admin-CSRF": response.json()["csrf_token"], "Idempotency-Key": uuid4().hex}
+
+
+def _opening(slug):
+    return {
+        **REASON,
+        "slug": slug,
+        "name": slug,
+        "username": slug + "boss",
+        "password": PASS,
+        "valid_until": TERM,
+        "reference": slug + "-01",
+    }
+
+
+def _open(client, headers, slug):
+    result = client.post(
+        PLATFORM, headers={**headers, "Idempotency-Key": uuid4().hex}, json=_opening(slug)
+    )
+    assert result.status_code == 201, result.text
+    return result.json()["id"]
+
+
+def _login(client, username):
+    return client.post(SESSION, headers=WEB, json={"username": username, "password": PASS})
+
+
+def _headers(result):
+    assert result.is_success, result.text
+    return {**WEB, "X-Company-CSRF": result.json()["csrf_token"], "Idempotency-Key": uuid4().hex}
+
+
+def test_atomic_opening_two_writers_no_ghost_and_no_password(client, dsn):
+    assert client.get(PLATFORM, headers=_platform(client, "operator")).status_code == 403
+    headers = _platform(client)
+    body = _opening("alpha")
+    assert (
+        client.post(PLATFORM, headers=headers, json={**body, "confirm": False}).status_code == 400
+    )
+
+    def open_company(_):
+        return client.post(PLATFORM, headers=headers, json=body)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left, right = pool.map(open_company, [0, 1])
+    assert left.status_code == right.status_code == 201
+    assert left.json() == right.json()
+    assert PASS not in left.text
+    assert (
+        client.post(
+            PLATFORM, headers=headers, json={**body, "password": secrets.token_urlsafe(22)}
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            PLATFORM,
+            headers={**headers, "Idempotency-Key": uuid4().hex},
+            json={**_opening("bravo"), "reference": body["reference"]},
+        ).status_code
+        == 409
+    )
+    with psycopg.connect(dsn) as conn:
+        company_scope(conn, left.json()["id"])
+        assert conn.execute(
+            "SELECT (SELECT COUNT(*) FROM tenants),(SELECT COUNT(*) FROM tenant_memberships),"
+            "(SELECT COUNT(*) FROM wallets),(SELECT COUNT(*) FROM users WHERE role='customer'),"
+            "(SELECT COUNT(*) FROM tenant_renewals),(SELECT COUNT(*) FROM recharge_orders)"
+        ).fetchone() == (1, 1, 1, 2, 1, 0)
+        assert PASS not in str(
+            conn.execute(
+                "SELECT response_body FROM admin_write_idempotency UNION ALL "
+                "SELECT metadata_json FROM audit_logs"
+            ).fetchall()
+        )
+
+
+def test_company_isolation_csrf_and_explicit_grants(client, dsn):
+    headers = _platform(client)
+    aid = _open(client, headers, "alpha")
+    _open(client, headers, "bravo")
+    assert client.get(SESSION, headers=WEB).status_code == 401
+    session = _login(client, "alphaboss")
+    auth = _headers(session)
+    assert "Path=/api/company" in session.headers["set-cookie"]
+    assert "HttpOnly" in session.headers["set-cookie"]
+    assert session.json()["tenant"]["id"] == aid
+    assert session.json()["members"][0]["businesses"] == []
+    payload = {**REASON, "username": "alice", "display_name": "甲员工", "password": PASS}
+    assert (
+        client.post(MEMBERS, headers={**auth, "X-Company-CSRF": "wrong"}, json=payload).status_code
+        == 403
+    )
+    member = client.post(MEMBERS, headers=auth, json=payload)
+    assert member.status_code == 201, member.text
+    uid = member.json()["user_id"]
+    assert client.post(MEMBERS, headers=auth, json=payload).json() == member.json()
+    assert _login(client, "alice").status_code == 401
+    change = {
+        **REASON,
+        "is_active": True,
+        "businesses": ["video"],
+        "allow_api_keys": False,
+        "allow_publish_accounts": False,
+        "monthly_quota_credits": 50,
+    }
+    assert client.post(f"{MEMBERS}/{uid}", headers=auth, json=change).is_success
+    bravo = _login(client, "bravoboss")
+    assert "alice" not in bravo.text
+    assert client.post(f"{MEMBERS}/{uid}", headers=_headers(bravo), json=change).status_code == 404
+    assert client.post(MEMBERS, headers=auth, json=payload).status_code == 403
+    client.cookies.delete("admin_session")
+    assert client.get(PLATFORM).status_code == 401
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute(
+            "SELECT allowed_businesses, allow_api_keys FROM "
+            "sub_account_permissions WHERE user_id = %s",
+            (uid,),
+        ).fetchone() == ('["video"]', False)
+
+
+def test_renew_revoke_handoff_and_suspension(client, dsn):
+    headers = _platform(client)
+    aid = _open(client, headers, "alpha")
+    path = f"{PLATFORM}/{aid}"
+    session = _login(client, "alphaboss")
+    auth = _headers(session)
+    assert client.post(
+        path + "/status", headers=headers, json={**REASON, "status": "SUSPENDED"}
+    ).is_success
+    assert client.get(SESSION, headers=WEB).status_code == 401
+    assert _login(client, "alphaboss").status_code == 401
+    assert client.post(
+        path + "/status",
+        headers={**headers, "Idempotency-Key": uuid4().hex},
+        json={**REASON, "status": "ACTIVE"},
+    ).is_success
+    assert client.get(SESSION, headers=WEB).status_code == 401
+    auth = _headers(_login(client, "alphaboss"))
+    with psycopg.connect(dsn) as conn:
+        conn.execute("UPDATE tenants SET valid_until=now()-interval '1 day' WHERE id=%s", (aid,))
+    expired = client.get(SESSION, headers=WEB).json()
+    assert client.post("/api/company/renewal-request", headers=auth, json=REASON).is_success
+    assert client.get(SESSION, headers=WEB).json()["tenant"]["renewal_requested_at"]
+    assert expired["members"] == [] and expired["tenant"]["status"] == "EXPIRED"
+    assert (
+        client.post(
+            MEMBERS,
+            headers=auth,
+            json={**REASON, "username": "alice", "display_name": "甲", "password": PASS},
+        ).status_code
+        == 403
+    )
+    assert client.post(
+        path + "/renew",
+        headers=headers,
+        json={**REASON, "valid_until": "2100-01-01T00:00:00Z", "reference": "alpha-02"},
+    ).is_success
+    assert client.get(SESSION, headers=WEB).status_code == 401
+    _headers(_login(client, "alphaboss"))
+    assert client.post(
+        path + "/admin", headers=headers, json={**REASON, "username": "nextboss", "password": PASS}
+    ).is_success
+    assert client.get(SESSION, headers=WEB).status_code == 401
+    assert _login(client, "alphaboss").status_code == 401
+    successor = _login(client, "nextboss")
+    assert successor.json()["tenant"]["id"] == aid
+    assert successor.json()["tenant"]["renewal_requested_at"] is None
+    assert len(successor.json()["members"]) == 1
+    assert client.delete(SESSION, headers=_headers(successor)).is_success
+    assert client.get(SESSION, headers=WEB).status_code == 401
+
+
+def test_company_brand_login_and_credential_rotation(client, dsn):
+    import cv2
+    import numpy as np
+
+    _open(client, _platform(client), "alpha")
+    assert client.post(SESSION, json={"username": "alphaboss", "password": PASS}).status_code == 403
+    session = _login(client, "alphaboss")
+    auth = _headers(session)
+    photo = cv2.imencode(".png", np.zeros((12, 16, 3), dtype=np.uint8))[1].tobytes()
+    body = {
+        **REASON,
+        "name": "甲",
+        "primary_color": "#010203",
+        "login_title": "甲入口",
+        "login_description": None,
+        "logo_png": base64.b64encode(photo).decode(),
+    }
+    assert (
+        client.post(
+            BRAND, headers=auth, json={**body, "logo_png": base64.b64encode(b"<svg/>").decode()}
+        ).status_code
+        == 422
+    )
+    assert client.post(BRAND, headers=auth, json=body).is_success
+    tenant = client.get(SESSION, headers=WEB).json()["tenant"]
+    assert tenant["logo_url"] == "/api/branding/alpha/logo?v=2"
+    body.pop("logo_png")
+    auth["Idempotency-Key"] = uuid4().hex
+    assert client.post(BRAND, headers=auth, json=body).is_success
+    assert client.post(BRAND, headers=auth, json={**body, "logo_png": None}).status_code == 409
+    assert client.get(SESSION, headers=WEB).json()["tenant"]["logo_url"]
+    with psycopg.connect(dsn) as conn:
+        from app.password_hashing import hash_password
+
+        conn.execute(
+            "UPDATE users SET password_hash=%s WHERE username='alphaboss'",
+            (hash_password(secrets.token_urlsafe(20)),),
+        )
+    assert client.get(SESSION, headers=WEB).status_code == 401
+
+
+def test_offline_cash_receipt_and_source_refund(client, dsn):
+    headers = _platform(client)
+    aid = _open(client, headers, "alpha")
+    bid = _open(client, headers, "bravo")
+    path = f"{PLATFORM}/{aid}/recharge"
+    with psycopg.connect(dsn) as conn:
+        conn.execute(
+            "INSERT INTO runtime_settings (id,max_generation_count_per_batch,"
+            "max_concurrent_h3_tasks,"
+            "internal_base_unit_price_fen,min_recharge_fen,recharge_step_fen) "
+            "VALUES (1,4,2,1000,50000,10000) ON CONFLICT (id) DO NOTHING"
+        )
+    body = {**REASON, "amount_fen": 100000, "reference": "bank-01"}
+    receipt = client.post(path, headers=headers, json=body)
+    assert receipt.status_code == 201, receipt.text
+    data = receipt.json()
+    assert data["credits"] > 0
+    headers["Idempotency-Key"] = uuid4().hex
+    assert client.post(path, headers=headers, json=body).json() == data
+    headers["Idempotency-Key"] = uuid4().hex
+    assert (
+        client.post(path, headers=headers, json={**body, "amount_fen": 200000}).status_code == 409
+    )
+    assert client.post(f"{PLATFORM}/{bid}/recharge", headers=headers, json=body).status_code == 409
+    results = client.get(PLATFORM, headers=headers).json()["tenants"]
+    company = next(r for r in results if r["id"] == aid)
+    assert company["paid_fen"] == 100000
+    assert company["balance_credits"] == data["credits"]
+    assert company["reconciliation_count"] == 0
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute(
+            "SELECT l.amount_fen,l.remaining_credits FROM billing_credit_lots l WHERE l.user_id=%s",
+            (aid,),
+        ).fetchall() == [(100000, data["credits"])]
+    refund = {
+        **REASON,
+        "source_document_type": "REFUND_APPROVAL",
+        "source_document_ref": "refund-1",
+        "credits": -1,
+        "original_recharge_order_no": data["order_no"],
+    }
+    wrong = client.post(
+        f"/api/control/customers/{bid}/source-refunds", headers=headers, json=refund
+    )
+    assert wrong.status_code == 422
+    answer = client.post(
+        f"/api/control/customers/{aid}/source-refunds", headers=headers, json=refund
+    )
+    assert answer.status_code == 201, answer.text
+    logged_in = _login(client, "alphaboss")
+    assert logged_in.is_success, logged_in.text
+    pending = logged_in.json()["tenant"]
+    assert pending["pending_refund_count"] == 1 and pending["refunded_credits"] == 1
+    assert pending["paid_fen"] == 100000 and pending["balance_credits"] == data["credits"] - 1
+    assert "known_cost_fen" not in pending
+    adjustment = answer.json()["adjustment_id"]
+    execution = client.post(
+        f"/api/control/refunds/{adjustment}/execution",
+        headers=headers,
+        json={**REASON, "channel": "offline_transfer", "provider_ref": "bank-02"},
+    )
+    assert execution.is_success, execution.text
+    assert client.get(SESSION, headers=WEB).json()["tenant"]["pending_refund_count"] == 0
+
+
+def test_legacy_package_grant_and_company_receipt_race(client, dsn):
+    headers = _platform(client)
+    aid = _open(client, headers, "alpha")
+    with psycopg.connect(dsn) as conn:
+        conn.execute(
+            "INSERT INTO users(id,username,display_name,role) VALUES "
+            "('legacy','legacy','老客户','customer')"
+        )
+        conn.execute("INSERT INTO wallets(user_id) VALUES ('legacy')")
+        conn.execute(
+            "INSERT INTO recharge_packages(id,name,amount_fen,credits,version,is_active) "
+            "VALUES ('p','测试',100000,120,0,true)"
+        )
+        conn.execute(
+            "INSERT INTO runtime_settings (id,max_generation_count_per_batch,"
+            "max_concurrent_h3_tasks,internal_base_unit_price_fen,min_recharge_fen,"
+            "recharge_step_fen) VALUES (1,4,2,1000,50000,10000) ON CONFLICT (id) DO NOTHING"
+        )
+    path = f"{PLATFORM}/{aid}/recharge"
+    old = "/api/control/customers/legacy/package-grants"
+    grant = {**REASON, "package_id": "p", "package_version": 0, "source_document_ref": "bank-03"}
+    receipt = {**REASON, "amount_fen": 100000, "reference": "bank-03"}
+    denied = client.post(
+        f"/api/control/customers/{aid}/package-grants", headers=headers, json=grant
+    )
+    assert (
+        denied.status_code == 409 and denied.json()["detail"]["code"] == "TENANT_RECHARGE_REQUIRED"
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(client.post, path, headers=headers, json=receipt)
+        second = pool.submit(client.post, old, headers=headers, json=grant)
+        answers = [first.result(), second.result()]
+    assert sorted(item.status_code for item in answers) == [201, 409], [a.text for a in answers]
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute("SELECT count(*) FROM recharge_orders").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM billing_credit_lots").fetchone() == (1,)
+
+
+def test_cost_includes_manual_evidence_and_flags_missing_call(client, dsn):
+    headers = _platform(client)
+    aid = _open(client, headers, "alpha")
+    _open(client, headers, "bravo")
+    with psycopg.connect(dsn) as conn:
+        for oid in ("unmetered", "counted", "unknown"):
+            conn.execute(
+                """
+                INSERT INTO billing_operations
+                (id,user_id,service,module,source_id,pricing_snapshot_json,unit,budget_units,
+                 actual_units,reserved_credits,charged_credits,state,completed_at)
+                SELECT %s,id,'analysis','analysis',%s,'{}','call',1,1,1,1,'SUCCEEDED',now()
+                FROM users WHERE username='alphaboss'
+            """,
+                (oid, oid),
+            )
+        conn.execute("""
+            INSERT INTO billing_attempts (id,operation_id,attempt_key,service,provider,unit,state)
+            VALUES ('first','counted','a','analysis','test','call','UNKNOWN'),
+                   ('second','unknown','b','analysis','test','call','UNKNOWN')
+        """)
+        conn.execute("""
+            INSERT INTO billing_evidence
+            (id,operation_id,attempt_id,cost_fen,reference,reason,actor_user_id)
+            VALUES ('e','counted','first',623,'ref','核实成本','platform')
+        """)
+    all_rows = client.get(PLATFORM, headers=headers).json()["tenants"]
+    a = next(r for r in all_rows if r["id"] == aid)
+    b = next(r for r in all_rows if r["id"] != aid)
+    assert int(float(a["known_cost_fen"])) == 623
+    assert int(a["unresolved_cost_count"]) == 2
+    assert int(b["unresolved_cost_count"]) == 0 and int(float(b["known_cost_fen"])) == 0
+    assert a["charged_credits"] == 3 and b["charged_credits"] == 0
+    assert "known_cost_fen" not in _login(client, "alphaboss").text
+
+
+def test_disable_and_reenable_employee_never_revives_credentials(client, dsn, monkeypatch):
+    from app.api_key_service import API_KEY_HMAC_KEY_ENV, authenticate_api_key, create_api_key
+    from app.customer_auth_routes import CustomerPasswordLoginRequest, _password_device
+    from app.customer_session_service import login_session
+
+    monkeypatch.setenv(API_KEY_HMAC_KEY_ENV, secrets.token_urlsafe(48))
+    tenant = _open(client, _platform(client), "alpha")
+    auth = _headers(_login(client, "alphaboss"))
+    body = {
+        **REASON,
+        "username": "alice",
+        "display_name": "甲",
+        "password": PASS,
+        "allow_api_keys": True,
+    }
+    uid = client.post(MEMBERS, headers=auth, json=body).json()["user_id"]
+    with psycopg.connect(dsn) as conn:
+        plaintext, _ = create_api_key(conn, user_id=uid)
+        device, _ = _password_device(
+            conn,
+            user_id=uid,
+            parent_user_id=tenant,
+            body=CustomerPasswordLoginRequest(
+                username="alice", password=PASS, device_fingerprint=uuid4().hex
+            ),
+        )
+        login_session(
+            conn,
+            user_id=uid,
+            activation_code_id=None,
+            device_id=device,
+            presentation_session_token=None,
+            request_id=uuid4().hex,
+            now=conn.execute("SELECT clock_timestamp()").fetchone()[0],
+        )
+    for enabled in (False, True):
+        updated = client.post(
+            f"{MEMBERS}/{uid}",
+            headers={**auth, "Idempotency-Key": uuid4().hex},
+            json={
+                **REASON,
+                "businesses": ["analysis"],
+                "allow_api_keys": True,
+                "allow_publish_accounts": False,
+                "monthly_quota_credits": 100,
+                "is_active": enabled,
+            },
+        )
+        assert updated.is_success, updated.text
+    with psycopg.connect(dsn) as conn:
+        assert authenticate_api_key(conn, plaintext) is None
+        assert conn.execute(
+            "SELECT d.status,s.lease_until::timestamptz<=clock_timestamp() "
+            "FROM customer_devices d JOIN customer_session_state s ON s.device_id=d.id "
+            "WHERE d.user_id=%s",
+            (uid,),
+        ).fetchone() == ("REVOKED", True)
+
+
+def test_ten_companies_and_transaction_scoped_renewals(client, dsn):
+    """十家并发开通演练，仅验证隔离及基数，不作为容量承诺。"""
+    headers = _platform(client)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ids = list(pool.map(lambda i: _open(client, headers, f"org{i}"), range(10)))
+    assert len(set(ids)) == 10
+    data = client.get(PLATFORM, headers=headers).json()
+    assert {row["id"] for row in data["tenants"]} == set(ids)
+    assert not any(row["reconciliation_count"] for row in data["tenants"])
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        if conn.execute(
+            "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname=current_user"
+        ).fetchone()[0]:
+            conn.execute("SET ROLE pg_read_all_data")
+        for scope in [ids[0], ids[-1], None, ids[0]]:
+            with conn.transaction():
+                if scope:
+                    company_scope(conn, scope)
+                rows = conn.execute("SELECT tenant_id FROM tenant_renewals").fetchall()
+                assert rows == ([(scope,)] if scope else [])
+        with pytest.raises(RuntimeError), conn.transaction():
+            company_scope(conn, ids[1])
+            raise RuntimeError("回滚公司上下文")
+        assert conn.execute("SELECT count(*) FROM tenant_renewals").fetchone()[0] == 0

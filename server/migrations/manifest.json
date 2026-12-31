@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261227T1300_merge_admin_billing"
+      "20261231T1000_tenants"
     ],
     "parents": {
       "001_core": null,
@@ -243,9 +243,10 @@
       "20261227T1300_merge_admin_billing": [
         "20261227T1200_admin_read",
         "20261226T1000_billing_task_facts"
-      ]
+      ],
+      "20261231T1000_tenants": "20261227T1300_merge_admin_billing"
     },
-    "revision_count": 218
+    "revision_count": 219
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1131,6 +1132,10 @@
     "20261227T1300_merge_admin_billing": {
       "file": "versions/20261227T1300_merge_admin_billing.py",
       "sha256": "bef02ed5f10f68a39342d43543d117426e4cc3535d33afc429d50ad86bf52db4"
+    },
+    "20261231T1000_tenants": {
+      "file": "versions/20261231T1000_tenants.py",
+      "sha256": "8ecb8a1da11ce3787fb646b37f67ce6cab03d5d8084940674ec3f45490cc8c90"
     }
   },
   "task": "MIGRATION-GUARD-20260912"

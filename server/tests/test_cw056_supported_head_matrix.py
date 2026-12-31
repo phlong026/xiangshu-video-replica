@@ -132,7 +132,7 @@ REPO_ROOT = SERVER_DIR.parent
 # （63→64），表名集与其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
 # 日活动与视频结算键两张表、两个触发器及旧时间部分索引，列计数含三个视图。
 # 十类来源各自处理新增、更正和清空，共用活动窗口表与带归属的活动视图。
-HEAD_REVISION = "20261227T1300_merge_admin_billing"
+HEAD_REVISION = "20261231T1000_tenants"
 
 
 @pytest.mark.pg
@@ -487,18 +487,18 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # 账务来源与人工重试各增加一列，视图再增加 14 列（其中两个时间戳）。
 # 两个核对队列部分索引改按账单和历史无账单条目分别去重。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
-    "check_constraints": 423,
-    "columns": 1740,
-    "foreign_keys": 237,
+    "check_constraints": 435,
+    "columns": 1769,
+    "foreign_keys": 244,
     "identity_columns": 0,
     "jsonb_columns": 18,
-    "partial_indexes": 81,
-    "primary_keys": 150,
+    "partial_indexes": 84,
+    "primary_keys": 154,
     "sequences": 8,
-    "tables": 150,
-    "timestamptz_columns": 156,
-    "triggers": 97,
-    "unique_constraints": 47,
+    "tables": 154,
+    "timestamptz_columns": 166,
+    "triggers": 106,
+    "unique_constraints": 49,
 }
 
 # head 的表名全集。counts 只能证明「数量没漂」，证明不了「同一批表」：
@@ -520,6 +520,10 @@ HEAD_SCHEMA_COUNTS: dict[str, int] = {
 # （blank/known/self_register-has-password），090 之上重挂 20260912T1400 后探针再重算
 # （columns +2=938、check_constraints +3=236，digest b678939f…，表名集不变）。
 HEAD_TABLE_NAMES: tuple[str, ...] = (
+    "tenants",
+    "tenant_admin_sessions",
+    "tenant_memberships",
+    "tenant_renewals",
     "account_diagnosis_free_grants",
     "account_diagnosis_reports",
     "activation_code_activations",
@@ -795,7 +799,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 生命周期成功时间键新增九个部分索引，PG16 升降级往返核验。
 # PG16 往返验证：视频结算索引改用表达式 B 树，成功视频计费新增一个部分索引。
 # 2026-12-26: 账务来源字段、改写任务关联、两个队列索引与只读事实视图（PG 16）。
-HEAD_SCHEMA_DIGEST = "70e9d5e602e437df6519b6e5fb1144354128eee6f9d44a4ff92b1bc3fbc7fd70"
+HEAD_SCHEMA_DIGEST = "ab4c7c78af5ca62abbd21f7e88799ac241ea95bb93c700c38ea70d3cbf614630"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (

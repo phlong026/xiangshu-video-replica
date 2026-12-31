@@ -105,6 +105,8 @@ from app.studio_draft_routes import router as studio_draft_router
 from app.studio_messages import router as studio_messages_router
 from app.studio_routes import router as studio_router
 from app.task_diagnostic_routes import router as task_diagnostic_router
+from app.tenant_brand import router as tenant_brand_router
+from app.tenant_routes import router as tenant_router
 from app.training_material_routes import router as training_material_router
 from app.viral_import_routes import router as viral_import_router
 from app.viral_routes import router as viral_router
@@ -447,6 +449,8 @@ app.include_router(credit_conversion_router)
 app.include_router(admin_runtime_router)
 app.include_router(admin_audit_router)
 app.include_router(customer_auth_router)
+app.include_router(tenant_brand_router)
+app.include_router(tenant_router)
 app.include_router(customer_activation_router)
 app.include_router(customer_device_router)
 app.include_router(customer_session_router)

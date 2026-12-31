@@ -86,9 +86,14 @@ def bind_legacy_device_license(
 def software_license_expired(conn: psycopg.Connection, user_id: str) -> bool:
     # 子账号使用所属主账号的授权，管理员和内部账号仍走各自的准入规则。
     row = conn.execute(
-        "SELECT l.authorized_until <= clock_timestamp() "
-        "FROM users u JOIN software_licenses l ON l.user_id = COALESCE(u.parent_user_id, u.id) "
-        "WHERE u.id = %s",
+        """SELECT CASE WHEN t.id IS NULL THEN l.authorized_until <= clock_timestamp()
+                  ELSE t.status <> 'ACTIVE' OR t.valid_until <= clock_timestamp()
+                    OR m.user_id IS NULL OR m.revoked_at IS NOT NULL END
+           FROM users u
+           LEFT JOIN tenants t ON t.id=coalesce(u.parent_user_id,u.id)
+           LEFT JOIN tenant_memberships m ON m.user_id=u.id AND m.tenant_id=t.id
+           LEFT JOIN software_licenses l ON l.user_id=coalesce(u.parent_user_id,u.id)
+           WHERE u.id=%s""",
         (user_id,),
     ).fetchone()
     return bool(row and row[0])

@@ -2267,3 +2267,131 @@ def test_single_total_upload_contract(
             ).fetchone()[0]
             == 1000
         )
+
+
+def test_two_authorizations_share_balance_without_overspending(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """先后确认两笔 80 分不冻结，随后并发申请各 60 分。余额 100 只能受理一笔。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from cryptography.fernet import Fernet
+
+    from app.replica_pipeline_confirm import cancel_pipeline
+    from app.replica_pipeline_stages import drive_pipeline_once
+    from app.replica_pipeline_total_quote import (
+        ReplicaConsent,
+        ReplicaTotalQuoteRequest,
+        accept_total,
+        issue_total,
+    )
+    from app.sub_account_quota import read_quota_used
+
+    monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", Fernet.generate_key().decode())
+    payer = "race-payer"
+    actors = ["race-1", "race-2"]
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        _seed_user(conn, payer)
+        conn.execute("INSERT INTO wallets(user_id,available_credits) VALUES (%s,100)", (payer,))
+        conn.execute(
+            "INSERT INTO runtime_settings(id,replica_pipeline_enabled) VALUES(1,true) "
+            "ON CONFLICT (id) DO UPDATE SET replica_pipeline_enabled=true"
+        )
+        for service, cost in (("analysis", 60), ("first_frame", 4), ("video_768p", 1)):
+            conn.execute(
+                "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES(%s,true,%s) "
+                "ON CONFLICT (service) DO UPDATE SET enabled=true,"
+                "unit_credits=EXCLUDED.unit_credits",
+                (service, cost),
+            )
+        for actor in actors:
+            pipeline_id = _seed_pipeline_list_item(
+                conn,
+                owner=actor,
+                suffix=actor,
+                source_filename="source.mp4",
+                status=rp.STATUS_IMPORTING,
+            )
+            conn.execute(
+                "UPDATE users SET parent_user_id=%s,account_type='SUB' WHERE id=%s",
+                (payer, actor),
+            )
+            conn.execute(
+                "INSERT INTO sub_account_quotas(user_id,monthly_credits) VALUES (%s,80)",
+                (actor,),
+            )
+            conn.execute(
+                "UPDATE assets SET kind='reference_video',metadata_json=%s WHERE id=%s",
+                (
+                    json.dumps({"duration_seconds": 8, "upload_status": "COMPLETE"}),
+                    f"list-asset-{actor}",
+                ),
+            )
+            source = ReplicaTotalQuoteRequest(
+                platform="upload",
+                project_id=f"list-project-{actor}",
+                video_id=f"list-asset-{actor}",
+                character_version_id="character",
+                idempotency_key=f"request-{actor}",
+            )
+            quote = issue_total(conn, actor, source, 8)
+            assert quote["totalCredits"] == 80
+            accept_total(
+                conn,
+                actor,
+                source,
+                8,
+                ReplicaConsent(
+                    preprocess_acknowledged=True,
+                    total_quote_token=quote["quoteToken"],
+                    max_total_credits=80,
+                ),
+                pipeline_id,
+            )
+            conn.execute(
+                "UPDATE replica_pipeline_tasks SET next_poll_at='2000-01-01' WHERE id=%s",
+                (pipeline_id,),
+            )
+        assert tuple(
+            raw.execute(
+                "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s", (payer,)
+            ).fetchone()
+        ) == (100, 0)
+
+    barrier = Barrier(2)
+
+    def drive(worker: str) -> tuple[str, str]:
+        with psycopg.connect(dsn) as raw:
+            conn = BusinessConnection.postgres(raw)
+            lease = rp.acquire_replica_pipeline(conn, worker_id=worker)
+            assert lease and lease.owner_user_id in actors
+            barrier.wait(timeout=10)
+            return drive_pipeline_once(conn, lease), lease.owner_user_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = dict(pool.map(drive, actors))
+    assert sorted(results) == ["advanced", "waiting"]
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        assert tuple(
+            raw.execute(
+                "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s", (payer,)
+            ).fetchone()
+        ) == (40, 60)
+        assert read_quota_used(conn, results["advanced"]) == 60
+        waiting = results["waiting"]
+        assert read_quota_used(conn, waiting) == 0
+        assert tuple(
+            raw.execute(
+                "SELECT count(*) FROM analysis_tasks WHERE created_by_user_id=ANY(%s)",
+                (actors,),
+            ).fetchone()
+        ) == (1,)
+        assert (
+            cancel_pipeline(conn, pipeline_id=f"list-pipeline-{waiting}", owner_user_id=waiting)[
+                "status"
+            ]
+            == "CANCELLED"
+        )

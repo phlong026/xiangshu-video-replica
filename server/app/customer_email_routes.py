@@ -541,6 +541,9 @@ def reset_password(
                     "UPDATE users SET password_hash = %s, updated_at = NOW() WHERE id = %s",
                     (encoded, user_id),
                 )
+                from app.tenant_guard import revoke_managed_credentials
+
+                revoke_managed_credentials(conn, user_id)
                 sessions_revoked = _live_session_count(conn, user_id)
                 revoke_session(
                     conn,

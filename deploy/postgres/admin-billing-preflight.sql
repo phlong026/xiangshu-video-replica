@@ -19,7 +19,28 @@ WITH negative AS (
                  AND source_order.package_id IS NULL AND source_order.package_snapshot_json IS NULL
                  AND source_order.amount_fen>0 AND source_order.paid_at IS NOT NULL
                  AND ((source_order.provider='zpay' AND length(trim(source_order.provider_trade_no))>0)
-                   OR (source_order.provider='wechat_native' AND length(trim(source_order.transaction_id))>0))
+                   OR (source_order.provider='wechat_native' AND length(trim(source_order.transaction_id))>0)
+                   OR (
+                      source_order.provider='admin_adjustment' AND source_order.payment_method='offline'
+                      AND source_order.pricing_scope='CUSTOMER_STANDARD' AND EXISTS (
+                          SELECT 1 FROM admin_adjustments receipt
+                          JOIN users owner ON owner.id=receipt.target_user_id
+                          JOIN admin_adjustment_operations op ON op.adjustment_id=receipt.id
+                          JOIN admin_adjustment_operation_keys k ON k.business_identity=op.business_identity
+                          WHERE receipt.recharge_order_id=source_order.id
+                            AND receipt.target_user_id=source_order.user_id
+                            AND owner.role='customer' AND owner.account_type='MASTER'
+                            AND owner.password_hash IS NULL
+                            AND op.response_body::jsonb->>'id'=source_order.user_id
+                            AND receipt.source_document_type='OFFLINE_PAYMENT'
+                            AND length(trim(receipt.source_document_ref))>0
+                            AND receipt.balance_after-receipt.balance_before=source_order.credits
+                            AND starts_with(k.operation_id,'tenant-receipt:')
+                            AND op.response_body::jsonb->>'order_no'=source_order.merchant_order_no
+                            AND op.response_body::jsonb->>'credits'=source_order.credits::text
+                            AND op.response_body::jsonb->>'amount_fen'=source_order.amount_fen::text
+                      )
+                  ))
                  AND proof.source_credits=source_order.credits
                  AND proof.source_credits=source_charge.available_delta
                  AND proof.source_credits=source_lot.credits
@@ -35,8 +56,11 @@ WITH negative AS (
       AND tx.type = 'REFUND' AND tx.available_delta < 0 AND tx.reserved_delta = 0
       AND aa.recharge_order_id IS NULL
 ), reserves AS (
-    SELECT user_id, sum(available_delta) AS available, sum(reserved_delta) AS held
-    FROM wallet_transactions WHERE user_id IS NOT NULL GROUP BY user_id
+    -- 旧库尚无 payer_user_id。迁移后按已冻结的钱包核账，持钥人流水不重复计入。
+    SELECT coalesce(to_jsonb(op)->>'payer_user_id',tx.user_id) AS user_id,
+           sum(tx.available_delta) AS available, sum(tx.reserved_delta) AS held
+    FROM wallet_transactions tx LEFT JOIN billing_operations op ON op.id=tx.billing_operation_id
+    WHERE tx.user_id IS NOT NULL GROUP BY 1
 ), balances AS (
     SELECT w.user_id AS owner, r.user_id AS actor, w.available_credits, w.reserved_credits,
            coalesce(r.available,0) AS available, coalesce(r.held,0) AS held

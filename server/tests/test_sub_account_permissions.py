@@ -72,7 +72,7 @@ PERMISSIONS_DB = "t_sub_account_permission"
 # 20260926T0000 爆款首页策展排行与 20260925T1400 计费触发器追加修复，
 # 再后接 20261223T1000 培训素材外链与 20261224T1000 编排任务短编号，
 # 故链尾为该值。
-_HEAD_REVISION = "20261227T1300_merge_admin_billing"
+_HEAD_REVISION = "20261231T1000_tenants"
 _PRIOR_REVISION = "20260921T1200_sub_account_quotas"
 
 
@@ -995,3 +995,98 @@ def test_publish_account_binding_is_gated_by_the_switch(client) -> None:
     )
     assert imported.status_code == 200, imported.text
     assert imported.json()["platform_user_id"] == "uid-perm"
+
+
+def test_managed_access_and_frozen_wallet(permission_dsn: str) -> None:
+    from app.customer_sub_account_routes import _write_permissions
+    from app.software_licenses import software_license_expired
+    from app.tenant_guard import ledger_actor, require_company_access, spendable
+    from app.usage_billing import finish_operation
+
+    with psycopg.connect(permission_dsn) as pg:
+        pg.execute("UPDATE users SET role='customer'")
+        pg.execute(
+            "INSERT INTO users(id,username,display_name,role) VALUES ('b','b','B','customer')"
+        )
+        pg.execute(
+            "INSERT INTO wallets(user_id,available_credits,reserved_credits) "
+            "VALUES ('m1',100,0),('b',100,60)"
+        )
+        pg.execute("DELETE FROM billing_tariffs WHERE service='asr'")
+        pg.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES ('asr',true,60,1)"
+        )
+        conn = BusinessConnection.postgres(pg)
+        legacy = accept_operation(conn, user_id="s3", service="asr", source_id="before", units=1)
+        pg.execute("UPDATE users SET parent_user_id='b' WHERE id='s3'")
+        for _ in range(2):
+            assert finish_operation(conn, operation_id=legacy, units=0, succeeded=False) == 0
+        balances = pg.execute(
+            "SELECT user_id,available_credits,reserved_credits FROM wallets ORDER BY user_id"
+        ).fetchall()
+        assert [tuple(row) for row in balances] == [("b", 100, 60), ("m1", 100, 0)]
+        pg.execute(
+            "INSERT INTO tenants(id,slug,name,valid_until) "
+            "VALUES ('m1','acme','甲',now()+interval '1 day')"
+        )
+        pg.execute(
+            "INSERT INTO tenant_memberships(tenant_id,user_id,member_type) "
+            "VALUES ('m1','s1','ADMIN'),('m1','s2','EMPLOYEE')"
+        )
+        pg.commit()
+        assert not software_license_expired(pg, "s1")
+        assert software_license_expired(pg, "m1")
+        assert read_sub_account_permissions(pg, "s3") is None
+        with pytest.raises(HTTPException):
+            enforce_sub_account_feature(pg, actor_id="s2", service="asr")
+        with pytest.raises(HTTPException):
+            require_company_access(conn, "s2", publish=True)
+        from app.billing_catalog import SERVICES
+
+        for service, options in SERVICES.items():
+            if options.customer_charge_allowed:
+                with pytest.raises(HTTPException):
+                    accept_operation(
+                        conn,
+                        user_id="s2",
+                        service=service,
+                        source_id="ungranted-" + service,
+                        units=1,
+                    )
+        _write_permissions(
+            pg,
+            sub_account_id="s2",
+            businesses=ALL_BUSINESSES,
+            allow_api_keys=True,
+            allow_publish_accounts=True,
+        )
+        assert read_sub_account_permissions(pg, "s2") is not None
+        require_company_access(conn, "s2", publish=True)
+        assert ledger_actor(pg, "m1", "s2", None) == "s2"
+        with pytest.raises(HTTPException):
+            ledger_actor(pg, "m1", "s2", "s1")
+        op = accept_operation(conn, user_id="s2", service="asr", source_id="after", units=1)
+        assert spendable(pg, "m1", "s1", 40, 60) == (40, 0)
+        assert spendable(pg, "m1", "s2", 40, 60) == (40, 60)
+        for sql in (
+            "UPDATE users SET parent_user_id='b' WHERE id='s2'",
+            "UPDATE users SET account_type='SUB_ADMIN' WHERE id='s1'",
+            "UPDATE billing_operations SET payer_user_id='b' WHERE user_id='s2'",
+            "DELETE FROM tenant_memberships WHERE user_id='s2'",
+        ):
+            with pytest.raises(psycopg.errors.CheckViolation), pg.transaction():
+                pg.execute(sql)
+        pg.execute("UPDATE tenants SET status='SUSPENDED'")
+        with pytest.raises(HTTPException):
+            accept_operation(conn, user_id="s2", service="asr", source_id="denied", units=1)
+        from app.usage_billing import begin_attempt
+
+        with pytest.raises(HTTPException):
+            begin_attempt(conn, operation_id=op, attempt_key="cannot-submit")
+        assert software_license_expired(pg, "s1")
+        assert finish_operation(conn, operation_id=op, units=0, succeeded=False) == 0
+        assert (
+            pg.execute("SELECT available_credits FROM wallets WHERE user_id='m1'").fetchone()[0]
+            == 100
+        )

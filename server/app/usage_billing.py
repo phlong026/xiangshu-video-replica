@@ -22,6 +22,7 @@ from app.billing_catalog import (
 from app.db_portable import BusinessConnection, BusinessRow
 from app.sub_account_permissions import enforce_sub_account_feature
 from app.sub_account_quota import enforce_sub_account_quota
+from app.tenant_guard import require_company_access
 
 _WALLET_OWNER = "COALESCE((SELECT parent_user_id FROM users WHERE id=%s), %s)"
 _logger = logging.getLogger(__name__)
@@ -87,6 +88,7 @@ def accept_operation(
     # The wallet owner is resolved before pricing so the customer's package
     # discount is read from the wallet owner (a sub-account spends the
     # master's wallet and rides the master's discounts, T2.10).
+    require_company_access(conn, user_id, service=service if service.startswith("viral_") else None)
     wallet_owner_id = resolve_wallet_owner(conn, user_id)
     # Feature admission (Phase 3b): restricted sub-accounts cannot use the
     # features their master disabled. Enforced before pricing and
@@ -99,7 +101,16 @@ def accept_operation(
     )
     if snapshot["service"] != service or snapshot["unit"] != SERVICES[service].unit:
         raise ValueError("计价快照科目不匹配")
-    snapshot.update(units=str(amount(units)), credits=credits_from_snapshot(snapshot, units))
+    if "replica_pipeline_id" in snapshot:
+        from app.replica_pipeline_authorization import authorized_operation_credits
+
+        credits = authorized_operation_credits(
+            conn, actor_id=user_id, snapshot=snapshot, units=amount(units)
+        )
+        submission_id = f"replica:{snapshot['replica_pipeline_id']}"
+    else:
+        credits = credits_from_snapshot(snapshot, units)
+    snapshot.update(units=str(amount(units)), credits=credits)
     if SERVICES[service].unit == "second" and amount(units) == 0 and snapshot["enabled"]:
         raise HTTPException(
             422,
@@ -108,7 +119,6 @@ def accept_operation(
                 "message": "缺少有效媒体时长，请重新上传后再提交。",
             },
         )
-    credits = int(str(snapshot["credits"]))
     if "quote_max_credits" in snapshot:
         if (
             snapshot.get("quote_wallet_owner_id") != wallet_owner_id
@@ -145,6 +155,7 @@ def accept_operation(
                 detail={
                     "code": "INSUFFICIENT_CREDITS",
                     "message": f"积分不足，本次需要 {credits} 积分。",
+                    **({"requiredCredits": credits} if "replica_pipeline_id" in snapshot else {}),
                 },
             )
         remaining = credits
@@ -198,8 +209,8 @@ def accept_operation(
         "INSERT INTO billing_operations(id,user_id,service,module,source_id,billing_round,"
         "submission_id,api_key_id,"
         "auth_source,pricing_snapshot_json,unit,budget_units,reserved_credits,funding_json,"
-        "request_fingerprint,collection_batch_id,source_kind) "
-        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        "request_fingerprint,collection_batch_id,source_kind,payer_user_id) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
         (
             operation_id,
             user_id,
@@ -218,6 +229,7 @@ def accept_operation(
             request_fingerprint,
             collection_batch_id,
             source_kind,
+            wallet_owner_id,
         ),
     )
     if credits:
@@ -377,7 +389,11 @@ def finish_operation(
     usage = amount(units) if succeeded else Decimal(0)
     snapshot = json.loads(str(operation["pricing_snapshot_json"]))
     # Actual usage above the accepted budget is borne by the platform, never a hidden rebill.
-    charged = min(int(operation["reserved_credits"]), credits_from_snapshot(snapshot, usage))
+    if operation["service"] == "first_frame" and "replica_pipeline_id" in snapshot:
+        # 单张的累计取整差额在受理时已冻结，向下取整时可能比单独计价多一分。
+        charged = int(operation["reserved_credits"]) if usage >= 1 else 0
+    else:
+        charged = min(int(operation["reserved_credits"]), credits_from_snapshot(snapshot, usage))
     if operation["state"] != "PENDING":
         if operation["state"] != state or Decimal(str(operation["actual_units"])) != usage:
             raise RuntimeError("计费请求已按不同结果结算")
@@ -409,22 +425,27 @@ def finish_operation(
         return charged
 
     # 保持先锁主钱包再写批次和流水的顺序。预留不足时下游无行可写。
-    actor = str(operation["user_id"])
+    payer = operation["payer_user_id"]
+    if not payer:
+        raise RuntimeError("原付款钱包无法确认，请先核对预占和资金批次")
     wallet_sql = (
         "UPDATE wallets SET available_credits=available_credits+%s,"
         "reserved_credits=reserved_credits-%s,updated_at=now() "
-        f"WHERE user_id=(SELECT user_id FROM wallets WHERE user_id={_WALLET_OWNER} FOR UPDATE) "
+        "WHERE user_id=%s "
         "AND reserved_credits>=%s RETURNING user_id"
     )
-    wallet_params: tuple[object, ...] = (refund, reserved, actor, actor, reserved)
+    wallet_params: tuple[object, ...] = (refund, reserved, payer, reserved)
     if returns:
         wallet = conn.execute(wallet_sql, wallet_params).fetchone()
         if wallet is None:
             raise RuntimeError("钱包预留积分不一致")
-        conn.executemany(
-            "UPDATE billing_credit_lots SET remaining_credits=remaining_credits+%s WHERE id=%s",
-            returns,
+        restored = conn.executemany(
+            "UPDATE billing_credit_lots SET remaining_credits=remaining_credits+%s "
+            "WHERE id=%s AND user_id=%s",
+            [(value, lot_id, payer) for value, lot_id in returns],
         )
+        if restored.rowcount != len(returns):
+            raise RuntimeError("退款资金批次与付款钱包不一致")
         wallet_sql, wallet_params = "SELECT %s::text AS user_id", (wallet[0],)
     posted = conn.execute(
         f"WITH wallet AS ({wallet_sql}), posted AS ({_FINISH} FROM wallet "
@@ -478,10 +499,12 @@ def begin_attempt(
     conn: BusinessConnection, *, operation_id: str, attempt_key: str, service: str | None = None
 ) -> str:
     operation = conn.execute(
-        "SELECT service FROM billing_operations WHERE id=%s", (operation_id,)
+        "SELECT service,user_id FROM billing_operations WHERE id=%s", (operation_id,)
     ).fetchone()
     if operation is None:
         raise RuntimeError("成本对应的计费请求不存在")
+    if operation["user_id"]:
+        require_company_access(conn, str(operation["user_id"]), service=str(operation["service"]))
     subject = service or str(operation["service"])
     tariff = read_tariff(conn, subject)
     price = Decimal(0) if subject in {"cos", "zpay"} else tariff.unit_cost_fen if tariff else None
@@ -888,6 +911,7 @@ def reconcile_operations(conn: BusinessConnection, *, limit: int = 100) -> int:
     # Preserve each delivered cache update and release any unperformed remainder.
     stale = conn.execute(
         "SELECT id,COALESCE(actual_units,0) FROM billing_operations WHERE state='PENDING' "
+        "AND (reserved_credits=0 OR payer_user_id IS NOT NULL) "
         "AND service='viral_data' AND user_id IS NOT NULL AND created_at<now()-interval '30 "
         "minutes' "
         "ORDER BY created_at LIMIT %s",
@@ -904,6 +928,7 @@ def reconcile_operations(conn: BusinessConnection, *, limit: int = 100) -> int:
     # credits forever (launch review H-3).
     searches = conn.execute(
         "SELECT id FROM billing_operations WHERE state='PENDING' "
+        "AND (reserved_credits=0 OR payer_user_id IS NOT NULL) "
         "AND service IN ('viral_search', 'viral_search_refresh', 'viral_statistics') "
         "AND user_id IS NOT NULL "
         "AND created_at<now()-interval '30 "
@@ -937,7 +962,10 @@ def reconcile_operations(conn: BusinessConnection, *, limit: int = 100) -> int:
     )
     operations = conn.execute(
         f"""SELECT o.id,o.service,o.source_id FROM billing_task_facts o
-        WHERE o.state='PENDING' AND CASE
+        WHERE o.state='PENDING' AND NOT EXISTS (
+          SELECT FROM billing_operations pending WHERE pending.id=o.id
+          AND pending.reserved_credits>0 AND pending.payer_user_id IS NULL
+        ) AND CASE
           WHEN o.service=ANY(%s) THEN EXISTS (
             SELECT FROM generation_tasks t JOIN generation_batches b ON b.id=t.batch_id
             WHERE t.id=o.source_id AND b.created_by_user_id=o.user_id AND (t.status IN

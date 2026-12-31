@@ -237,10 +237,11 @@ def auto_confirm_authorized_pipeline(conn: BusinessConnection, **kwargs: Any) ->
 
 @dataclass(frozen=True)
 class StageResult:
-    kind: str  # "advanced" | "waiting" | "review" | "failed"
+    kind: str  # "advanced" | "waiting" | "balance" | "review" | "failed"
     failure_code: str = ""
     failure_message: str = ""
     retryable: bool = False
+    required_credits: int = 0
 
 
 ADVANCED = StageResult(kind="advanced")
@@ -631,6 +632,13 @@ def _enqueue_source_analysis(
             if isinstance(exc.detail, dict) and isinstance(exc.detail.get("code"), str):
                 code = exc.detail["code"]
             if code == "INSUFFICIENT_CREDITS":
+                if has_total_authorization(detail) and exc.status_code == 402:
+                    return StageResult(
+                        kind="balance",
+                        required_credits=exc.detail.get("requiredCredits", 1)
+                        if isinstance(exc.detail, dict)
+                        else 1,
+                    )
                 return _failed(code, "可用积分不足，拆解未开始。请核对账户余额。")
             return _failed(code, "素材或生成档位当前不可用，请检查后重试。")
         conn.execute("RELEASE SAVEPOINT replica_analysis_enqueue")
@@ -1283,6 +1291,13 @@ def _enqueue_first_frame_candidate(
         if isinstance(detail_code, dict) and isinstance(detail_code.get("code"), str):
             code = detail_code["code"]
         if code == "INSUFFICIENT_CREDITS":
+            if has_total_authorization(detail) and exc.status_code == 402:
+                return StageResult(
+                    kind="balance",
+                    required_credits=exc.detail.get("requiredCredits", 1)
+                    if isinstance(exc.detail, dict)
+                    else 1,
+                )
             message = "可用积分不足，首帧未生成。请核对账户余额和已结算的拆解费用。"
         elif code == "LONG_DURATION_TIER_DISABLED":
             message = "当前未开放 16–30 秒生成，请转手动处理。"
@@ -1883,6 +1898,11 @@ def _stage_compose(
             if isinstance(exc.detail, dict):
                 code = str(exc.detail.get("code") or code)
                 message = str(exc.detail.get("message") or message)
+            if code == "INSUFFICIENT_CREDITS" and exc.status_code == 402:
+                auth = cast(dict[str, Any], detail["totalAuthorization"])
+                return StageResult(
+                    kind="balance", required_credits=auth["generationSnapshot"]["credits"]
+                )
             return _failed(code, message)
         return ADVANCED
     _save_stage_detail(conn, lease.id, detail)
@@ -1925,6 +1945,7 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
     """worker 侧一次驱动：统一处理阶段结果与租约释放。
 
     - waiting → set_next_poll（退避，等待期不占执行槽）；
+    - balance → 未开工阶段等待余额，保留原授权和已完成产物；
     - review → 待核对并退避，不得按失败结清或重新生成；
     - failed → 业务重试预算内：原子递增 stage_retry_no、清理本阶段子任务引用、
       下一轮同状态重新入队（操作键换新键，首帧域不会重放失败终态）；
@@ -1939,6 +1960,43 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
         rp.mark_suspended(conn, lease.id)
         rp.release_lease(conn, lease)
         return "suspended"
+    detail = _stage_detail(row)
+    if "balanceWait" in detail:
+        # 与放弃操作保持相同锁序；取消先落库时，已领取的轮询也不得再开工。
+        row = rp.lock_owned_pipeline(conn, lease.id, lease.owner_user_id)
+        detail = _stage_detail(row)
+        wait = detail.pop("balanceWait", None)
+        if not isinstance(wait, dict) or row["status"] != lease.status:
+            raise rp.ReplicaPipelineError(409, "REPLICA_PIPELINE_LEASE_LOST", "任务状态已改变。")
+        from app.tenant_guard import require_company_access
+
+        try:
+            require_company_access(conn, lease.owner_user_id)
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            rp.settle_failure(
+                conn,
+                lease,
+                code="COMPANY_ACCESS_DENIED",
+                message="企业授权已变更，待充值任务已停止。",
+            )
+            return "failed"
+        # 余额尚未补足时只读钱包，避免每轮重复编译或创建再回滚子任务。
+        auth = cast(dict[str, Any], detail["totalAuthorization"])
+        wallet = conn.execute(
+            "SELECT available_credits FROM wallets WHERE user_id=%s", (auth["walletOwnerId"],)
+        ).fetchone()
+        if wallet is not None and wallet[0] < wait["requiredCredits"]:
+            rp.set_next_poll(conn, lease)
+            return "waiting"
+        elapsed = rp.effective_elapsed_seconds(row, now=datetime.now(UTC))
+        # 沿用分镜等待的有效时长口径，避免和总开关挂起重复扣除。
+        detail["balanceWaitSeconds"] = float(
+            cast(float, detail.get("balanceWaitSeconds", 0))
+        ) + max(0.0, elapsed - float(wait["startedElapsedSeconds"]))
+        _save_stage_detail(conn, lease.id, detail)
+        row = _load_row(conn, lease)
     # 执行新阶段前检查有效运行时长，避免过期任务继续产生预处理费用。
     if rp.check_deadlines(conn, row, now=datetime.now(UTC)):
         rp.settle_failure(
@@ -1948,7 +2006,24 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
             message="任务执行已超时，请重新发起。",
         )
         return "failed"
+    # 拆解和首帧已有受理保存点。成片还要回滚受理前编译的提示词，避免重复产物。
+    protect_prompt = has_total_authorization(detail) and status == rp.STATUS_COMPOSING
+    if protect_prompt:
+        conn.execute("SAVEPOINT replica_compose")
     result = run_pipeline_stage(conn, lease)
+    if protect_prompt:
+        if result.kind == "balance":
+            conn.execute("ROLLBACK TO SAVEPOINT replica_compose")
+        conn.execute("RELEASE SAVEPOINT replica_compose")
+    if result.kind == "balance":
+        # 只有新子任务预占被拒才等待。已开工子任务报错不能触发自动续作。
+        detail["balanceWait"] = {
+            "startedElapsedSeconds": rp.effective_elapsed_seconds(row, now=datetime.now(UTC)),
+            "requiredCredits": result.required_credits,
+        }
+        _save_stage_detail(conn, lease.id, detail)
+        rp.set_next_poll(conn, lease)
+        return "waiting"
     if result.kind == "review":
         rp.defer_generation_review(conn, lease, code=result.failure_code)
         return "waiting"

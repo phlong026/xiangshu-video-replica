@@ -4829,7 +4829,9 @@ def hold_generation_task_submission(conn: BusinessConnection, *, lease: dict[str
     conn.commit()
 
 
-def cancel_generation_task_on_drain(conn: BusinessConnection, *, lease: dict[str, Any]) -> None:
+def cancel_generation_task_on_drain(
+    conn: BusinessConnection, *, lease: dict[str, Any], access_revoked: bool = False
+) -> None:
     """父编排进入 DRAINING/终态：无意图的确定未发送任务终态并释放预占.
 
     方案 §6 r6#3（Codex r-P1 挂账闭环）：hold 语义只服务可恢复的挂起；生成
@@ -4842,9 +4844,7 @@ def cancel_generation_task_on_drain(conn: BusinessConnection, *, lease: dict[str
         """
         UPDATE generation_tasks
         SET status = 'CANCELLED',
-            error_code = 'REPLICA_PIPELINE_DRAIN_CANCELLED',
-            error_message_redacted =
-                '全自动复刻任务已取消，未产生供应商调用，费用已全额释放；可重新发起。',
+            error_code = %s, error_message_redacted = %s,
             locked_by = NULL, locked_until = NULL,
             next_poll_at = CURRENT_TIMESTAMP,
             submitted_at = NULL, started_at = NULL, completed_at = NULL,
@@ -4852,7 +4852,15 @@ def cancel_generation_task_on_drain(conn: BusinessConnection, *, lease: dict[str
         WHERE id = %s AND status = 'SUBMITTING' AND provider_task_id IS NULL
           AND locked_by = %s AND attempt = %s
         """,
-        (str(lease["id"]), str(lease["locked_by"]), int(lease["attempt"])),
+        (
+            "COMPANY_ACCESS_REVOKED" if access_revoked else "REPLICA_PIPELINE_DRAIN_CANCELLED",
+            "授权已变更，任务未提交，预占已释放。"
+            if access_revoked
+            else "全自动复刻任务已取消，未产生供应商调用，费用已全额释放；可重新发起。",
+            str(lease["id"]),
+            str(lease["locked_by"]),
+            int(lease["attempt"]),
+        ),
     ).rowcount
     if updated != 1:
         conn.rollback()

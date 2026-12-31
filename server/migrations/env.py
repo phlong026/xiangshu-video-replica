@@ -188,7 +188,8 @@ def run_migrations_online() -> None:
         with context.begin_transaction():
             migration = context.get_context()
             from_merge = connection.dialect.name == "postgresql" and (
-                migration.get_current_heads() == ("20261227T1300_merge_admin_billing",)
+                migration.get_current_heads()
+                in {("20261227T1300_merge_admin_billing",), ("20261231T1000_tenants",)}
             )
             context.run_migrations()
             # 本次分叉的账务侧只有一个修订。只拦截它和管理侧并存的状态，

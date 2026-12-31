@@ -76,6 +76,11 @@ def begin_operation_cost(
     """Create the idempotent rate snapshot immediately before a provider call."""
     if not getattr(conn, "is_postgres", False):
         return ""
+    if user_id:
+        from app.billing_catalog import COST_SUBJECTS
+        from app.tenant_guard import require_company_access
+
+        require_company_access(conn, user_id, service=COST_SUBJECTS.get(subject, subject))
     unit, configured_price = _rate(conn, subject)
     price = configured_price if unit_price_fen is None else unit_price_fen
     record_id = str(uuid4())

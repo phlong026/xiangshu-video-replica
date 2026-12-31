@@ -19,7 +19,7 @@
 - ``api_key_routes._mutate_key``：Token 创建 / 默认 / 轮换；
 - ``publish_browser_routes``：发布账号导入（Desktop 导出）与扫码绑定。
 
-母账号（``parent_user_id IS NULL``）与无权限行的子账号一律直通；disabled 的
+只有旧母账号与旧无权限行子账号直通。公司成员缺行时拒绝全部权限；disabled 的
 唯一答案是 403——三个稳定错误码分别对应三类准入。
 """
 
@@ -96,10 +96,11 @@ class SubAccountPermissions:
 # 一条 SQL 同时回答「是否子账号」与「是否有权限行」：母账号（parent NULL）
 # 与无行的子账号（join 全 NULL）都折叠为「无限制」。
 _READ_SQL = (
-    "SELECT u.parent_user_id, p.allowed_businesses, p.allow_api_keys, "
+    "SELECT u.parent_user_id, coalesce(p.allowed_businesses, "
+    "CASE WHEN t.id IS NOT NULL THEN '[]' END), p.allow_api_keys, "
     "p.allow_publish_accounts "
     "FROM users u LEFT JOIN sub_account_permissions p ON p.user_id = u.id "
-    "WHERE u.id = %s"
+    "LEFT JOIN tenants t ON t.id=u.parent_user_id WHERE u.id = %s"
 )
 
 

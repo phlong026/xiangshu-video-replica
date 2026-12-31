@@ -395,3 +395,46 @@ def test_key_listing_org_view_and_consumption_sum(client, org) -> None:
     items = response.json()["items"]
     child_items = [item for item in items if item["token_group_id"] == org["group_b"]]
     assert child_items and child_items[0]["owner_label"] == "子账号一号"
+
+
+def test_company_ledger_blocks_sibling_and_export(client, org) -> None:
+    from app.tenant_brand import router
+
+    client.app.include_router(router)
+    with psycopg.connect(org["dsn"]) as db:
+        db.execute(
+            "UPDATE users SET password_hash=NULL,registration_source='admin_create' WHERE id=%s",
+            (org["master_id"],),
+        )
+        db.execute(
+            "INSERT INTO tenants(id,slug,name,valid_until) "
+            "VALUES (%s,'example','示例公司',now()+interval '10 days')",
+            (org["master_id"],),
+        )
+        db.execute(
+            "INSERT INTO tenant_memberships(tenant_id,user_id,member_type) "
+            "VALUES (%s,%s,'ADMIN'),(%s,%s,'EMPLOYEE')",
+            (org["master_id"], org["sub1"], org["master_id"], org["sub2"]),
+        )
+        name = db.execute("SELECT username FROM users WHERE id=%s", (org["sub2"],)).fetchone()[0]
+    login = _login(client, name, SUB_PASSWORD)
+    assert login.status_code == 200, login.text
+    headers = {"Authorization": "Bearer " + login.json()["session_token"]}
+    for path in (LEDGER_PATH, EXPORT_PATH, "/api/customer/wallet/transactions"):
+        assert (
+            client.get(path, headers=headers, params={"sub_account_id": org["sub1"]}).status_code
+            == 403
+        )
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200, response.text
+        if path == EXPORT_PATH:
+            assert not list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
+        else:
+            assert response.json()["total"] == 0
+    brand = client.get("/api/customer/branding", headers=headers)
+    assert brand.status_code == 200 and brand.json()["name"] == "示例公司"
+    public = client.get("/api/branding/example")
+    assert public.json() == brand.json() and "id" not in public.json()
+    assert "no-store" in public.headers["cache-control"]
+    assert client.get("/api/branding/missing").status_code == 404
+    assert client.get("/api/customer/branding").status_code == 401

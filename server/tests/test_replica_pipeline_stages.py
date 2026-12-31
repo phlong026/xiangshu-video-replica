@@ -3936,3 +3936,196 @@ def test_expired_pipeline_drains_without_new_work_or_losing_reason(
     ).fetchone()
     assert row is not None and row["status"] == rp.STATUS_FAILED
     assert row["stage_detail"] == original_detail and row["finished_at"] is not None
+
+
+@pytest.mark.parametrize(
+    ("rounding", "price", "shares"),
+    [("ceil", "5", [5, 4, 5]), ("floor", "5", [4, 5, 4]), ("floor", "0.1", [1, 0, 0])],
+)
+def test_authorized_frame_cumulative_rounding_release_and_cap(
+    biz: BusinessConnection, rounding: str, price: str, shares: list[int]
+) -> None:
+    from test_usage_billing import credit_lot
+
+    from app.replica_pipeline_authorization import load_total_authorization
+    from app.usage_billing import accept_operation, finish_operation
+
+    slot = f"frame-budget-{rounding}-{price}"
+    actor = f"u-{slot}"
+    pipeline_id, _ = _seed_uploaded_pipeline(
+        biz, slot=slot, status=rp.STATUS_FIRST_FRAMING, seconds=8, credits=0
+    )
+    credit_lot(biz, actor, key=slot, credits=100, amount_fen=100)
+    auth = _total_authorization(pipeline_id, actor)
+    auth["firstFrameSnapshot"].update(
+        unit_credits=price,
+        discount_basis_points=9000,
+        consumption_rounding=rounding,
+        quote_max_credits=sum(shares),
+        credits=sum(shares),
+    )
+    auth["totalCredits"] = 8 + sum(shares) + 16
+    detail = {"totalAuthorization": auth}
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail=%s WHERE id=%s",
+        (json.dumps(detail), pipeline_id),
+    )
+    frozen = load_total_authorization(
+        biz, detail=detail, pipeline_id=pipeline_id, actor_user_id=actor
+    )
+    assert frozen is not None
+
+    def reserve(key: str) -> str:
+        return accept_operation(
+            biz,
+            user_id=actor,
+            service="first_frame",
+            source_id=f"{slot}-{key}",
+            units=1,
+            pricing_snapshot=frozen["firstFrameSnapshot"],
+        )
+
+    # 失败释放原批次，下一张从第一档计价；同单重放不占新的额度。
+    failed = reserve("failed")
+    assert finish_operation(biz, operation_id=failed, units=0, succeeded=False) == 0
+    for index, share in enumerate(shares):
+        op = reserve(str(index))
+        assert reserve(str(index)) == op
+        assert (
+            biz.execute(
+                "SELECT reserved_credits FROM billing_operations WHERE id=%s", (op,)
+            ).fetchone()[0]
+            == share
+        )
+        if index == 2:
+            with pytest.raises(HTTPException) as over:
+                reserve("over-pending")
+            assert over.value.detail["code"] == "QUOTE_LIMIT_EXCEEDED"
+        for _ in range(2):
+            assert finish_operation(biz, operation_id=op, units=1, succeeded=True) == share
+    with pytest.raises(HTTPException):
+        reserve("over-settled")
+    assert biz.execute(
+        "SELECT remaining_credits FROM billing_credit_lots WHERE id=%s", (slot,)
+    ).fetchone()[0] == 100 - sum(shares)
+    wallet = biz.execute(
+        "SELECT available_credits, reserved_credits FROM wallets WHERE user_id=%s", (actor,)
+    ).fetchone()
+    assert (wallet[0], wallet[1]) == (100 - sum(shares), 0)
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_authorized_analysis_waits_without_unfunded_child_and_resumes_once(
+    biz: BusinessConnection, monkeypatch: pytest.MonkeyPatch, disabled: bool
+) -> None:
+    from app.analysis import enqueue_analysis_task
+
+    slot = f"analysis-funds-{disabled}"
+    actor = f"u-{slot}"
+    pipeline_id, _ = _seed_uploaded_pipeline(
+        biz, slot=slot, status=rp.STATUS_IMPORTING, seconds=8, credits=0
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail=stage_detail || %s::jsonb WHERE id=%s",
+        (json.dumps({"totalAuthorization": _total_authorization(pipeline_id, actor)}), pipeline_id),
+    )
+    monkeypatch.setattr(stages, "enqueue_analysis_task", enqueue_analysis_task)
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "waiting"
+    assert (
+        biz.execute(
+            "SELECT count(*) FROM analysis_tasks WHERE project_id=%s", (f"p-{slot}",)
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        biz.execute(
+            "SELECT count(*) FROM billing_operations WHERE user_id=%s", (actor,)
+        ).fetchone()[0]
+        == 0
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET next_poll_at=now(), created_at=now()-interval '2 days' "
+        "WHERE id=%s",
+        (pipeline_id,),
+    )
+    # 余额只补一部分时保留原断点。补足后仍须检查账号资格。
+    biz.execute("UPDATE wallets SET available_credits=7 WHERE user_id=%s", (actor,))
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "waiting"
+    biz.execute("UPDATE replica_pipeline_tasks SET next_poll_at=now() WHERE id=%s", (pipeline_id,))
+    biz.execute("UPDATE wallets SET available_credits=8 WHERE user_id=%s", (actor,))
+    if disabled:
+        biz.execute("UPDATE users SET is_active=0 WHERE id=%s", (actor,))
+        assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "failed"
+        assert (
+            biz.execute(
+                "SELECT count(*) FROM billing_operations WHERE user_id=%s", (actor,)
+            ).fetchone()[0]
+            == 0
+        )
+        return
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "advanced"
+    row = biz.execute("SELECT * FROM replica_pipeline_tasks WHERE id=%s", (pipeline_id,)).fetchone()
+    assert row["status"] == rp.STATUS_ANALYZING and row["analysis_task_id"]
+    assert "balanceWait" not in row["stage_detail"] and row["stage_retry_no"] == 0
+    assert not rp.check_deadlines(biz, row, now=datetime.now(UTC))
+    assert (
+        biz.execute("SELECT reserved_credits FROM wallets WHERE user_id=%s", (actor,)).fetchone()[0]
+        == 8
+    )
+
+
+def test_legacy_paid_candidates_remain_within_original_authorization(
+    biz: BusinessConnection,
+) -> None:
+    from app.replica_pipeline_authorization import load_total_authorization
+    from app.usage_billing import accept_operation, finish_operation
+
+    slot = "legacy-first-frame"
+    actor = f"u-{slot}"
+    pipeline_id, _ = _seed_uploaded_pipeline(
+        biz, slot=slot, status=rp.STATUS_FIRST_FRAMING, seconds=8, credits=100
+    )
+    auth = _total_authorization(pipeline_id, actor)
+    auth["firstFrameSnapshot"].update(
+        unit_credits="5", discount_basis_points=9000, quote_max_credits=14, credits=14
+    )
+    auth["totalCredits"] = 38
+    detail = {"totalAuthorization": auth, "history": ["old-a", "old-a"]}
+    # 升级前已有两笔 5 分的单张账单，没有新归属字段。重复历史 ID 只计一次。
+    for source in ("old-a", "old-b"):
+        biz.execute(
+            "INSERT INTO first_frame_tasks(id,project_id,created_by_user_id,idempotency_key,"
+            "request_hash,request_json,status) VALUES(%s,%s,%s,%s,%s,'{}','SUCCEEDED')",
+            (source, f"p-{slot}", actor, source, source),
+        )
+        op = accept_operation(
+            biz,
+            user_id=actor,
+            service="first_frame",
+            source_id=source,
+            units=1,
+            pricing_snapshot=auth["firstFrameSnapshot"],
+        )
+        assert finish_operation(biz, operation_id=op, units=1, succeeded=True) == 5
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail=%s,first_frame_task_id='old-b' WHERE id=%s",
+        (json.dumps(detail), pipeline_id),
+    )
+    frozen = load_total_authorization(
+        biz, detail=detail, pipeline_id=pipeline_id, actor_user_id=actor
+    )
+    op = accept_operation(
+        biz,
+        user_id=actor,
+        service="first_frame",
+        source_id="new-c",
+        units=1,
+        pricing_snapshot=frozen["firstFrameSnapshot"],
+    )
+    assert finish_operation(biz, operation_id=op, units=1, succeeded=True) == 4
+    assert (
+        biz.execute("SELECT available_credits FROM wallets WHERE user_id=%s", (actor,)).fetchone()[
+            0
+        ]
+        == 86
+    )
