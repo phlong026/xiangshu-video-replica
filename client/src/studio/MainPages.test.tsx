@@ -1695,6 +1695,73 @@ describe("V1.4 任务详情真实成片预览", () => {
     }
   });
 
+  it("待确认费用时正确与错号交替读回：读取次数只随轮询间隔增长", async () => {
+    // 评审 R5-03：报价一到、错号一作废，原本都会让轮询 effect 重建并立刻再读一次——
+    // 正确与错号交替时每条响应都触发下一条请求，绕开 5 秒间隔，确认入口一闪一灭。
+    embeddedReplicaTask({
+      progressLabel: "等待确认费用",
+      backendStatus: "AWAIT_CONFIRM",
+      pendingAction: "confirm_quote",
+    });
+    const awaiting = waitingPipeline({
+      status: "AWAIT_CONFIRM",
+      totalQuoteConfirmed: false,
+      firstFrame: undefined,
+    });
+    const drifted = waitingPipeline({
+      id: "rplc-other",
+      status: "AWAIT_CONFIRM",
+      firstFrame: undefined,
+    });
+    let reads = 0;
+    fetchReplicaPipeline.mockImplementation(async () => {
+      reads += 1;
+      // 前三次读回依次是：本条、错号、本条；之后一直是本条。
+      return reads === 2 ? drifted : awaiting;
+    });
+    quoteReplicaPipeline.mockClear();
+    quoteReplicaPipeline.mockResolvedValue({
+      quoteToken: "qt-1",
+      estimatedCredits: 30,
+      maxCredits: 30,
+      priceTier: "standard",
+      durationSeconds: 8,
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<TaskDetailPage />);
+      expect(
+        await screen.findByRole("button", {
+          name: "确认并生成（预估 30 积分）",
+        }),
+      ).toBeInTheDocument();
+      expect(reads).toBe(1);
+      expect(quoteReplicaPipeline).toHaveBeenCalledTimes(1);
+
+      // 第 5 秒错号（报价作废）、第 10 秒读回本条并重新取价：都只在轮询到点时发生，
+      // 报价变化本身不再触发读取。
+      await vi.advanceTimersByTimeAsync(10_500);
+      expect(reads).toBe(3);
+      expect(quoteReplicaPipeline).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(reads).toBe(5);
+      expect(quoteReplicaPipeline).toHaveBeenCalledTimes(2);
+      expect(
+        await screen.findByRole("button", {
+          name: "确认并生成（预估 30 积分）",
+        }),
+      ).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+      fetchReplicaPipeline.mockImplementation(async () => ({
+        id: "pipeline-upload",
+        projectId: "proj-1",
+        status: "ANALYZING",
+        stage: "analyze",
+      }));
+    }
+  });
+
   it("等客户重新生成首帧时，详情按「去原项目重新生成」说明，不让客户选已失效的候选", async () => {
     // 候选随人物或源画面变化整体失效：没有图可选（评审 F13）。
     embeddedReplicaTask({

@@ -705,6 +705,13 @@ function ReplicaPipelineControl({
   const [progressUnavailable, setProgressUnavailable] = useState(false);
   const terminal = replicaStopsPolling(status?.status ?? "");
   const [quote, setQuote] = useState<ReplicaPipelineQuote | null>(null);
+  // 轮询里只读「当前有没有报价」，不能让它进轮询 effect 的依赖：报价一到、或错号时
+  // 作废，都会让 effect 重建并立刻再读一次——正确与错号交替时每条响应都触发下一条
+  // 请求，完全绕开 5 秒间隔，确认入口随之一闪一灭（评审 R5-03）。
+  const quoteRef = useRef(quote);
+  useEffect(() => {
+    quoteRef.current = quote;
+  }, [quote]);
   const [reviewedVersion, setReviewedVersion] = useState<string>();
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [quoteAgeMs, setQuoteAgeMs] = useState(0);
@@ -866,7 +873,7 @@ function ReplicaPipelineControl({
         if (
           next.status === "AWAIT_CONFIRM" &&
           next.totalQuoteConfirmed !== true &&
-          !quote
+          !quoteRef.current
         ) {
           try {
             const fresh = await quoteReplicaPipeline(pipelineId);
@@ -897,7 +904,7 @@ function ReplicaPipelineControl({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [pipelineId, quote, user.id, busy, terminal]);
+  }, [pipelineId, user.id, busy, terminal]);
 
   // 内嵌在任务详情里：这条流水线一到终态，详情要跟着离开「待处理」，不等下一轮
   // 任务列表轮询。
