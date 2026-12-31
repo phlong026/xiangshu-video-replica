@@ -1,5 +1,5 @@
 name: Desktop installers
-# 自动重试轮 12-31 11:06:等待 macos runner 池恢复,三平台构建重触发。
+# 自动重试轮 12-31 12:28:等待 macos runner 池恢复,三平台构建重触发。
 # 2026-12-31:已停用 45 分钟定时自动重试(其 push 会触发 concurrency 取消排队中的 mac job),本提交为安静重触发。
 # 第五次触发（12-31 凌晨）：第四轮 arm64 再次 0 steps cancelled，继续重试。
 # 第四次触发尝试（2026-12-31 00:09）：待 macos runner 池恢复后重跑三平台。
